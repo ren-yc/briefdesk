@@ -520,13 +520,12 @@ async def fetch_new_embeddings(
 
     水位比较用闭区间 >=：秒级精度下同秒提交的行不会被永久跳过
     （entries 按 key 覆盖天然幂等，代价只是边界行重复拉取一次）。
-    返回 (raw_rows, max_created_at)；raw_rows 含 chunks 字段 + embedding
-    原文，JSON 解析由调用方放到工作线程（避免冻结事件循环）。
+    返回 (raw_rows, max_created_at)；raw_rows 含 chunks 字段、model、created_at 与 embedding 原文，JSON 解析由调用方放到工作线程（避免冻结事件循环）。
     """
 
     sql = (
         "SELECT c.source, c.msg_id, c.session_id, c.group_name, c.sender_name,"
-        " c.msg_time, c.content, c.item_id, c.sender_id, e.embedding, e.created_at"
+        " c.msg_time, c.content, c.item_id, c.sender_id, e.model, e.embedding, e.created_at"
         " FROM rag_chunk_embeddings e"
         " JOIN rag_chunks c ON c.source = e.source AND c.msg_id = e.msg_id"
         " WHERE e.model = ? AND e.created_at >= ?"
@@ -542,29 +541,30 @@ async def fetch_new_embeddings(
 
 def parse_embedding_rows(
     raw_rows: list[dict],
-) -> tuple[list[tuple[ChunkRow, np.ndarray]], list[tuple[str, str]]]:
+) -> tuple[list[tuple[ChunkRow, np.ndarray]], list[tuple[str, str, str, str, str]]]:
     """纯函数：解析向量行为 float32 ndarray（可放工作线程执行）。
 
-    返回 (entries, bad_keys)；脏 JSON 行不进 entries，其键返回给调用方
-    删除（回填反连接下一轮自动重嵌入）。
+    返回 (entries, bad_rows)；脏 JSON 行不进 entries，返回完整快照版本 (source, msg_id, model, created_at, embedding) 供调用方精确删除。
+    ON CONFLICT 会改写模型、时间戳与向量原文；缺少任一字段都可能让锁外解析后的清理误删实时重嵌入的新版本。
     """
 
     entries: list[tuple[ChunkRow, np.ndarray]] = []
-    bad_keys: list[tuple[str, str]] = []
+    bad_rows: list[tuple[str, str, str, str, str]] = []
     for r in raw_rows:
-        key = (r["source"], r["msg_id"])
         try:
             vec = json.loads(r["embedding"])
             if not isinstance(vec, list):
                 raise TypeError("embedding 非数组")
             floats = np.asarray(vec, dtype=np.float32)
         except (json.JSONDecodeError, TypeError, ValueError):
-            bad_keys.append(key)
+            bad_rows.append((
+                r["source"], r["msg_id"], r["model"], r["created_at"], r["embedding"]
+            ))
             continue
         # 与 FTS 腿同一条投影读取器：两条腿返回的身份字段必须同形（sender_id
         # 只加在一侧时，向量命中拿不到身份、只有 FTS 命中能假名化）。
         entries.append((chunk_from_row(r), floats))
-    return entries, bad_keys
+    return entries, bad_rows
 
 
 async def count_status(db: aiosqlite.Connection) -> dict[str, object]:

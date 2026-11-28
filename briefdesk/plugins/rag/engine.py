@@ -589,7 +589,7 @@ class RagEngine:
                     self._vec_applied_invalidations, invalidations
                 )
             return
-        entries, bad_keys = await asyncio.to_thread(parse_embedding_rows, raw_rows)
+        entries, bad_rows = await asyncio.to_thread(parse_embedding_rows, raw_rows)
         # 维度对账：同模型名下供应商原地换维度或历史脏行会让
         # float32 矩阵重组抛 inhomogeneous shape、/api/rag/ask 持续 500 直到
         # 人工清表。以现有缓存维度为基准（无缓存取批内多数维度），不一致的
@@ -638,19 +638,28 @@ class RagEngine:
                 full_rebuild = True
             else:
                 ref_dim = cached_dim
+            row_versions = {
+                (row["source"], row["msg_id"]): (
+                    row["source"], row["msg_id"], row["model"],
+                    row["created_at"], row["embedding"]
+                )
+                for row in raw_rows
+            }
             kept: list[tuple[ChunkRow, np.ndarray]] = []
             for chunk, vec in entries:
                 if vec.shape[0] == ref_dim:
                     kept.append((chunk, vec))
                 else:
-                    bad_keys.append((chunk.source, chunk.msg_id))
+                    bad_rows.append(row_versions[(chunk.source, chunk.msg_id)])
             entries = kept
-        if bad_keys:
-            await self._delete_bad_embeddings(edb, bad_keys)
-            # 删除成功后才逐出，且到矩阵重组之间不再 await，保证删除失败
+        if bad_rows:
+            deleted_keys = await self._delete_bad_embeddings(edb, bad_rows)
+            # 只逐出实际删除的 key，且到矩阵重组之间不再 await，保证删除失败
             # 或取消时保留原缓存与矩阵；坏 key 仍在 fetched_keys 中，
             # 仅差集裁剪会让已删除向量继续检索，补行抵消计数回退也不会自愈。
-            for key in bad_keys:
+            # 被实时替换的行保留缓存；同模型同水位替换靠 >= 增量拾取，
+            # 换模型时清缓存重读，不能被旧快照提前逐出或删除新行。
+            for key in deleted_keys:
                 self._vec_entries.pop(key, None)
         if full_rebuild:
             # 已删的旧维度 key 仍在 fetched_keys，差集裁剪不会逐出其缓存；
@@ -680,18 +689,25 @@ class RagEngine:
 
     @staticmethod
     async def _delete_bad_embeddings(
-        edb: aiosqlite.Connection, bad_keys: list[tuple[str, str]]
-    ) -> None:
-        # 专用连接上逐条原子删除；反连接下一轮自动重嵌入。
+        edb: aiosqlite.Connection, bad_rows: list[tuple[str, str, str, str, str]]
+    ) -> set[tuple[str, str]]:
+        # SQL 快照释放锁后，工作线程解析期间同 key 可被 ON CONFLICT 替换；
+        # 冲突更新也改写 model，必须匹配模型、时间戳与向量原文的完整版本；
+        # 否则同秒同载荷仅换模型的新行也会被误删，新模型刷新将缺失向量。
         # 持共享 embed 连接互斥锁（commit 不与 dedup 的批量写交错）。
+        deleted_keys: set[tuple[str, str]] = set()
         async with get_embed_lock():
-            for key in bad_keys:
+            for row in bad_rows:
                 cursor = await edb.execute(
-                    "DELETE FROM rag_chunk_embeddings WHERE source = ? AND msg_id = ?",
-                    key,
+                    "DELETE FROM rag_chunk_embeddings WHERE source = ? AND msg_id = ? "
+                    "AND model = ? AND created_at = ? AND embedding = ?",
+                    row,
                 )
+                if cursor.rowcount > 0:
+                    deleted_keys.add((row[0], row[1]))
                 await cursor.close()
             await edb.commit()
+        return deleted_keys
 
     def request_backfill(self) -> bool:
         """请求拉起一轮回填循环（reindex/降级自愈）；返回是否已触发。"""

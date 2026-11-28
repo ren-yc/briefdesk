@@ -327,7 +327,7 @@ class TestRagDb:
         entries4, _ = parse_embedding_rows(raw4)
         assert [c.msg_id for c, _ in entries4] == ["m1"]
         assert wm4 == "t1"
-        # 脏 JSON 行：解析报坏键，删除后反连接下一轮自动重嵌入
+        # 脏 JSON 行：返回完整版本以免误删替换行，删除后反连接下一轮自动重嵌入
         cursor = await self.db.execute(
             "UPDATE rag_chunk_embeddings SET embedding='not-json' WHERE msg_id='m1'"
         )
@@ -335,7 +335,7 @@ class TestRagDb:
         await self.db.commit()
         raw5, _ = await fetch_new_embeddings(self.db, "new-model", "")
         entries5, bad5 = parse_embedding_rows(raw5)
-        assert bad5 == [("weflow-legacy", "m1")]
+        assert bad5 == [("weflow-legacy", "m1", "new-model", "t1", "not-json")]
         assert entries5 == []
 
     async def test_gc_orphans_across_connections(self):
@@ -2487,6 +2487,181 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             monkeypatch.setattr(self.engine, "_embed_factory", factory)
             yield reader, write_db
 
+    async def _refresh_with_snapshot_replacement(
+        self, monkeypatch, write_db, key, vector, created_at, model="test-model"
+    ):
+        from briefdesk.db import get_embed_lock
+        from briefdesk.plugins.rag import engine as rag_engine
+        from briefdesk.plugins.rag.db import upsert_embeddings
+
+        parse_started = asyncio.Event()
+        release_parse = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        real_parse = rag_engine.parse_embedding_rows
+        real_delete = self.engine._delete_bad_embeddings
+        deleted_sets = []
+
+        def paused_parse(raw_rows):
+            result = real_parse(raw_rows)
+            loop.call_soon_threadsafe(parse_started.set)
+            asyncio.run_coroutine_threadsafe(
+                asyncio.wait_for(release_parse.wait(), timeout=5), loop
+            ).result(timeout=5)
+            return result
+
+        async def record_delete(edb, bad_rows):
+            deleted_keys = await real_delete(edb, bad_rows)
+            deleted_sets.append(deleted_keys)
+            return deleted_keys
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(rag_engine, "parse_embedding_rows", paused_parse)
+            patcher.setattr(self.engine, "_delete_bad_embeddings", record_delete)
+            refresh = asyncio.create_task(self.engine.warm_vectors(force_full=True))
+            try:
+                await asyncio.wait_for(parse_started.wait(), timeout=5)
+                async with get_embed_lock():
+                    await asyncio.wait_for(upsert_embeddings(
+                        write_db, [key], [vector], model, created_at
+                    ), timeout=5)
+                release_parse.set()
+                await asyncio.wait_for(refresh, timeout=5)
+            finally:
+                release_parse.set()
+                refresh.cancel()
+                await asyncio.wait_for(
+                    asyncio.gather(refresh, return_exceptions=True), timeout=5
+                )
+        assert len(deleted_sets) == 1
+        return deleted_sets[0]
+
+    @pytest.mark.parametrize(("bad_embedding", "replacement", "replacement_model"), [
+        pytest.param("not-json", [0.0, 1.0], "test-model", id="corrupt-json"),
+        pytest.param("[1.0, 0.0, 0.0]", [0.0, 1.0], "test-model", id="wrong-dimension"),
+        pytest.param("[1.0, 0.0, 0.0]", [1.0, 0.0, 0.0], "new-model", id="model-only"),
+    ])
+    async def test_replaced_bad_vector_survives_cleanup(
+        self, monkeypatch, _wal_connections, bad_embedding, replacement, replacement_model
+    ):
+        """锁外解析期间同秒重嵌入不能被旧快照误删或逐出，换模型同载荷也须保留。"""
+        import json
+
+        from briefdesk.plugins.rag import engine as rag_engine
+        from briefdesk.plugins.rag.db import fetch_one
+
+        reader, write_db = _wal_connections
+        cursor = await reader.execute(
+            "UPDATE rag_chunk_embeddings SET embedding = ?, created_at = ? "
+            "WHERE source = ? AND msg_id = ?",
+            (bad_embedding, "t2", *self.key),
+        )
+        await cursor.close()
+        await reader.commit()
+        entry_before = self.engine._vec_entries[self.key]
+
+        assert await self._refresh_with_snapshot_replacement(
+            monkeypatch, write_db, self.key, replacement, "t2", replacement_model
+        ) == set()
+        row = await fetch_one(
+            reader, "SELECT model, created_at, embedding FROM rag_chunk_embeddings "
+            "WHERE source = ? AND msg_id = ?", self.key,
+        )
+        assert row is not None
+        assert dict(row) == {
+            "model": replacement_model, "created_at": "t2",
+            "embedding": json.dumps(replacement),
+        }
+        assert self.engine._vec_entries[self.key] is entry_before
+        assert self.engine._vec_watermark == "t2"
+
+        self.provider.embed_model_name.return_value = replacement_model
+        fetch = AsyncMock(wraps=rag_engine.fetch_new_embeddings)
+        monkeypatch.setattr(rag_engine, "fetch_new_embeddings", fetch)
+        await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
+        fetch.assert_awaited_once()
+        assert fetch.await_args.args[1] == replacement_model
+        assert fetch.await_args.args[2] == ("" if replacement_model != "test-model" else "t2")
+        assert self.engine._vec_model == replacement_model
+        assert self.engine._vec_entries[self.key][1].tolist() == replacement
+        assert self.engine._matrix is not None
+        assert self.engine._matrix_keys == list(self.engine._vec_entries)
+        assert self.engine._matrix_chunks == [
+            entry[0] for entry in self.engine._vec_entries.values()
+        ]
+        assert self.engine._matrix.shape == (len(self.engine._vec_entries), len(replacement))
+        assert self.engine._matrix.tolist() == [
+            entry[1].tolist() for entry in self.engine._vec_entries.values()
+        ]
+        matrix_index = self.engine._matrix_keys.index(self.key)
+        assert self.engine._matrix[matrix_index].tolist() == replacement
+
+    async def test_bad_vector_cleanup_evicts_only_deleted_keys(
+        self, monkeypatch, _wal_connections
+    ):
+        """一行仍匹配旧快照、一行已被替换时，只删除并逐出前者。"""
+        from briefdesk.plugins.rag.db import fetch_one
+
+        reader, write_db = _wal_connections
+        second_key = (self.second.source, self.second.msg_id)
+        cursor = await reader.executemany(
+            "UPDATE rag_chunk_embeddings SET embedding = ?, created_at = ? "
+            "WHERE source = ? AND msg_id = ?",
+            [("not-json", "t2", *key) for key in (self.key, second_key)],
+        )
+        await cursor.close()
+        await reader.commit()
+        second_entry_before = self.engine._vec_entries[second_key]
+
+        assert await self._refresh_with_snapshot_replacement(
+            monkeypatch, write_db, second_key, [1.0, 0.0], "t2"
+        ) == {self.key}
+        assert await fetch_one(
+            reader, "SELECT 1 FROM rag_chunk_embeddings WHERE source = ? AND msg_id = ?",
+            self.key,
+        ) is None
+        row = await fetch_one(
+            reader, "SELECT created_at, embedding FROM rag_chunk_embeddings "
+            "WHERE source = ? AND msg_id = ?", second_key,
+        )
+        assert row is not None
+        assert dict(row) == {"created_at": "t2", "embedding": "[1.0, 0.0]"}
+        assert self.key not in self.engine._vec_entries
+        assert self.engine._vec_entries[second_key] is second_entry_before
+        assert self.engine._matrix_keys == [second_key]
+        assert self.engine._matrix.tolist() == [second_entry_before[1].tolist()]
+
+    @pytest.mark.parametrize("stale_version", [
+        pytest.param(("old-model", "t1", "[1.0, 0.0]"), id="model-only"),
+        pytest.param(("test-model", "t0", "[1.0, 0.0]"), id="timestamp-only"),
+        pytest.param(("test-model", "t1", "[0.0, 1.0]"), id="payload-only"),
+        pytest.param(("test-model", "t0", "[0.0, 1.0]"), id="timestamp-and-payload"),
+    ])
+    async def test_delete_bad_embeddings_matches_snapshot_version(self, stale_version):
+        """模型、时间戳或原文任一变化都使快照失效，不能误删替换行。"""
+        from briefdesk.plugins.rag.db import fetch_one
+
+        sql = (
+            "SELECT model, created_at, embedding FROM rag_chunk_embeddings "
+            "WHERE source = ? AND msg_id = ?"
+        )
+        row = await fetch_one(self.db, sql, self.key)
+        assert row is not None
+        current_version = dict(row)
+        assert await asyncio.wait_for(self.engine._delete_bad_embeddings(
+            self.db, [(*self.key, *stale_version)]
+        ), timeout=5) == set()
+        row = await fetch_one(self.db, sql, self.key)
+        assert row is not None
+        assert dict(row) == current_version
+
+        assert await asyncio.wait_for(self.engine._delete_bad_embeddings(
+            self.db, [(
+                *self.key, current_version["model"], current_version["created_at"],
+                current_version["embedding"],
+            )]
+        ), timeout=5) == {self.key}
+        assert await fetch_one(self.db, sql, self.key) is None
+
     async def test_bad_vector_evicted_from_cache_after_successful_delete(self):
         from briefdesk.plugins.rag.db import (
             fetch_all,
@@ -2552,9 +2727,9 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         deletion_entered = asyncio.Event()
         release_deletion = asyncio.Event()
 
-        async def failed_delete(db, keys):
+        async def failed_delete(db, bad_rows):
             assert db is self.db
-            assert keys == [self.key]
+            assert bad_rows == [(*self.key, "test-model", "t1", "not-json")]
             deletion_entered.set()
             await asyncio.wait_for(release_deletion.wait(), timeout=5)
             raise RuntimeError("injected bad vector deletion failure")
@@ -2662,7 +2837,9 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         fetch.assert_awaited_once()
         assert fetch.await_args.args[2] == ""
         delete.assert_awaited_once()
-        assert set(delete.await_args.args[1]) == set(old_keys)
+        assert set(delete.await_args.args[1]) == {
+            (*key, "test-model", "t1", "[1.0, 0.0]") for key in old_keys
+        }
         assert set(self.engine._vec_entries) == set(new_keys)
         assert set(self.engine._matrix_keys) == set(new_keys)
         assert self.engine._matrix.shape == (2, 3)
@@ -2744,9 +2921,9 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         deletion_entered = asyncio.Event()
         release_deletion = asyncio.Event()
 
-        async def failed_delete(db, keys):
+        async def failed_delete(db, bad_rows):
             assert db is self.db
-            assert keys == [self.key]
+            assert bad_rows == [(*self.key, "test-model", "t1", "[1.0, 0.0]")]
             deletion_entered.set()
             await asyncio.wait_for(release_deletion.wait(), timeout=5)
             raise RuntimeError("injected dimension deletion failure")
