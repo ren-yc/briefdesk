@@ -209,6 +209,7 @@ class TestSuccessPathExitCode:
             "assert_vendor_importable",
             # 安装态别名注册表守卫同理：桩 venv 里没有真解释器，跑真实探针必然失败
             "assert_pseudonym_isolation",
+            "assert_journal_isolation",
             "console_script",
             "free_port",
             "app_env",
@@ -374,6 +375,65 @@ class TestVendorAssertCallSite:
         assert started == [], "vendor 检查失败必须在启动应用之前收口"
         assert scene.exists(), "失败路径保留现场"
         assert "vendor 消费者断言未通过" in capsys.readouterr().err
+
+class TestJournalProbeContract:
+    def test_journal_probe_runs_before_app_with_isolated_venv(self, tmp_path, monkeypatch):
+        module, scene, _, calls = TestVendorAssertCallSite()._stub_with_recorder(monkeypatch, tmp_path)
+
+        def record(*args):
+            calls.append(("journal", args))
+
+        monkeypatch.setattr(module, "assert_journal_isolation", record)
+        assert module.main() == 0
+        invocations = [args for name, args in calls if name == "journal"]
+        assert len(invocations) == 1
+        interpreter, cwd, data_root = invocations[0]
+        assert interpreter is _VENV_PY_SENTINEL
+        assert cwd == scene
+        assert data_root == scene / "data"
+        names = [name for name, _ in calls]
+        assert names.index("install_wheel") < names.index("journal") < names.index("console_script")
+
+    @pytest.mark.parametrize("fault", ["none", "missing-marker", "wrong-path", "missing-file", "installed", "real-write"])
+    def test_journal_probe_checks_writes_and_leaks(self, tmp_path, monkeypatch, fault):
+        import hashlib
+        import json
+        import os
+
+        real_root = tmp_path / "real"
+        data_root = tmp_path / "isolated"
+        identity = os.path.normcase(os.path.realpath(data_root / "data" / "smoke.sqlite"))
+        expected = data_root / "rag" / hashlib.sha256(identity.encode()).hexdigest()[:16] / "pending.json"
+        calls = []
+
+        def fake_run(command, *, env, timeout, cwd):
+            calls.append((command, env.copy(), cwd))
+            if len(calls) == 1:
+                return str(real_root)
+            if fault == "real-write":
+                real_root.mkdir()
+                (real_root / "leaked.json").write_text("{}", encoding="utf-8")
+            payload = {
+                "path": str(real_root / "pending.json" if fault == "wrong-path" else expected),
+                "exists": fault != "missing-file",
+                "installed": ["rag/pending.json"] if fault == "installed" else [],
+            }
+            return "no marker" if fault == "missing-marker" else "JOURNAL-OK " + json.dumps(payload)
+
+        monkeypatch.setattr(wheel_smoke, "run", fake_run)
+        if fault == "none":
+            wheel_smoke.assert_journal_isolation(tmp_path / "python", tmp_path, data_root)
+        else:
+            with pytest.raises(SmokeFailure):
+                wheel_smoke.assert_journal_isolation(tmp_path / "python", tmp_path, data_root)
+        assert len(calls) == 2
+        assert calls[1][0][2] == wheel_smoke.JOURNAL_PROBE
+        assert calls[1][1]["BRIEFDESK_DATA_DIR"] == str(data_root)
+        assert wheel_smoke.JOURNAL_PROBE.startswith(wheel_smoke.INSTALLED_GUARD)
+        tree = ast.parse(wheel_smoke.JOURNAL_PROBE)
+        called = {node.func.attr for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)}
+        assert {"record", "ack", "read"} <= called
+
 
 class TestPseudonymProbeContract:
     """安装态别名注册表探针（assert_pseudonym_isolation）的离线回归。

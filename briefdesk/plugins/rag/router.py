@@ -10,7 +10,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from briefdesk import ai_ports
-from briefdesk.db import get_db
+from briefdesk.db import get_db, storage_lock
 from briefdesk.plugins.rag.db import count_status
 from briefdesk.plugins.rag.engine import RagEngine, get_engine
 
@@ -83,6 +83,10 @@ def _require_active_engine() -> RagEngine:
     engine = _require_engine()
     if engine.embed_settlement_failed:
         raise HTTPException(503, "rag 索引收尾失败，引擎已退役，请重启应用后重试")
+    if not engine.recovery_ready:
+        if engine.recovery_state == "failed":
+            raise HTTPException(503, f"rag 索引恢复失败：{engine.recovery_reason}")
+        raise HTTPException(503, "rag 索引恢复中，请稍后重试")
     return engine
 
 
@@ -105,6 +109,9 @@ async def rag_status() -> dict:
     """索引状态：条数/嵌入模型/FTS 可用性/回填窗口；退役时报不可用。"""
 
     engine = _require_engine()
+    if not engine.schema_ready:
+        async with storage_lock:
+            await engine.prepare()
     db = await get_db()
     st = await count_status(db)
     return {
@@ -113,7 +120,8 @@ async def rag_status() -> dict:
         "fts_tokenizer": st["fts_tokenizer"],
         "model": ai_ports.embed_model_name(),
         "backfill_days": engine.settings.backfill_days,
-        "available": not engine.embed_settlement_failed,
+        "available": not engine.embed_settlement_failed and engine.recovery_ready,
+        "recovery": engine.recovery_state,
     }
 
 

@@ -126,6 +126,37 @@ def _digest(path: Path) -> str:
 
 
 class BenchmarkIsolationTest(unittest.TestCase):
+    def test_rag_journal_sidecar_uses_injected_data_root(self) -> None:
+        from platformdirs import user_data_dir
+
+        from scripts.wheel_smoke import snapshot_tree
+
+        real_root = Path(user_data_dir("briefdesk", appauthor=False))
+        before = snapshot_tree(real_root)
+        with tempfile.TemporaryDirectory() as temporary:
+            data_root = Path(temporary) / "isolated-data"
+            env = dict(os.environ)
+            env.update(BRIEFDESK_DATA_DIR=str(data_root), BRIEFDESK_KEYRING="0", PYTHONIOENCODING="utf-8")
+            code = (
+                "from briefdesk import paths\n"
+                "from briefdesk.plugins.rag.journal import RagJournal\n"
+                "journal = RagJournal(paths.user_data_dir() / 'scratch.sqlite')\n"
+                "journal.record([('bench', 'fictional-message')])\n"
+                "assert journal.read() == [('bench', 'fictional-message', 1)]\n"
+                "print(journal.path)\n"
+            )
+            try:
+                result = subprocess.run([sys.executable, "-c", code], env=env, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False)
+                assert result.returncode == 0, result.stderr
+                actual = Path(result.stdout.strip())
+                identity = os.path.normcase(os.path.realpath(data_root / "scratch.sqlite"))
+                expected = data_root / "rag" / hashlib.sha256(identity.encode()).hexdigest()[:16] / "pending.json"
+                assert actual == expected
+                assert actual.is_file()
+                assert json.loads(actual.read_text(encoding="utf-8"))["keys"] == [["bench", "fictional-message", 1]]
+            finally:
+                assert snapshot_tree(real_root) == before
+
     def test_production_db_unchanged_and_scratch_gets_the_data(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

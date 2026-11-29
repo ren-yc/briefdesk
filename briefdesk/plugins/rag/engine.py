@@ -60,6 +60,7 @@ from briefdesk.plugins.rag.db import (
     upsert_chunks,
     upsert_embeddings,
 )
+from briefdesk.plugins.rag.journal import JournalIOError, JournalLease, RagJournal
 from briefdesk.plugins.rag.prompts import EvidenceNames, build_answer_prompt
 from briefdesk.pseudonym import (
     NameContext,
@@ -165,8 +166,16 @@ class RagEngine:
         settings: RagSettings,
         db_factory: Callable[[], Awaitable[aiosqlite.Connection]] | None = None,
         embed_factory: Callable[[], Awaitable[aiosqlite.Connection]] | None = None,
+        journal: RagJournal | None = None,
     ) -> None:
         self.settings = settings
+        self._journal = journal
+        self.recovery_state = "pending" if journal is not None else "ready"
+        self.recovery_reason = ""
+        self._recovery_lock = asyncio.Lock()
+        # 释放租约失败时保留对象，下一轮先补释放，避免「清单已空」把连接级
+        # 故障直接改写成 ready：租约文件还在磁盘上，别的进程仍会被挡住。
+        self._lease_release_pending: JournalLease | None = None
         # 生产用核心连接单例；测试注入内存库工厂（签名兼容 get_db/get_embed_db）
         self._db_factory = db_factory or (lambda: get_db())
         self._embed_factory = embed_factory or (lambda: get_embed_db())
@@ -200,6 +209,14 @@ class RagEngine:
         self.last_cycle_embed_failed = False
         # 维护循环拉起钩子（plugin.activate 注入；reindex 经此重启循环）
         self.on_backfill_kick: Callable[[], None] | None = None
+
+    @property
+    def recovery_ready(self) -> bool:
+        return self.recovery_state == "ready"
+
+    @property
+    def schema_ready(self) -> bool:
+        return self._schema_ready
 
     @property
     def _vec_cache_dirty(self) -> bool:
@@ -292,13 +309,14 @@ class RagEngine:
         model: str,
         *,
         sender_id_fill_only: bool = False,
+        clear_skipped: bool = True,
     ) -> bool:
         """落库唯一出口：chunks → FTS 同步 → 向量（专用连接）。
 
         实时批次与历史回填共用本方法，令「入了 chunks 却漏同步 FTS」在成功
         路径上不可能发生；chunk 写入与 FTS 同步之间被取消仍可能缺 FTS 行。
-        缺少当前模型 embedding 的行会被反连接选中回填并同步 FTS；已有当前
-        模型 embedding 却缺 FTS 的行不会被选中，仍可能让检索静默少一条腿。
+        写前记录进程外意图，三处提交成功才确认已写向量的键；未完成的键
+        由启动恢复重新嵌入后补齐，避免 raw 被删或仅 FTS 缺失时反连接无法发现。
         model 由调用方传入而非在此现取：回填的反连接谓词已按某个 model 值筛过
         行，落库必须写同一个值，否则下一轮又把这批选回来（空转死循环）。
         返回是否写入了向量，供调用方决定要不要触发自愈回填。
@@ -317,6 +335,14 @@ class RagEngine:
         跳过向量不会形成无退避的重跑，回填在退役态直接拒绝（见 backfill_step），
         缺失向量由重启后的回填补齐。
         """
+        keys = [(row.source, row.msg_id) for row in rows]
+        if keys and self._journal is not None:
+            try:
+                self._journal.record(keys)
+            except JournalIOError:
+                logger.exception("rag: 意图清单写入失败，跳过本批索引写入")
+                self.last_cycle_embed_failed = True
+                return False
         # 缓存成员关系既不能证明行是全新的，也不能证明 SQL 中尚无此行；
         # 按缓存状态筛选只是猜缓存没有的答案，每种猜法都会留下缺口。
         # 水位之上的 embedding 已提交但尚未缓存时，元数据更新可与刷新交错，
@@ -333,7 +359,7 @@ class RagEngine:
         outcome_known = True
         try:
             await upsert_chunks(
-                db, rows, sender_id_fill_only=sender_id_fill_only, clear_skipped=True
+                db, rows, sender_id_fill_only=sender_id_fill_only, clear_skipped=clear_skipped
             )
         except ChunkWriteOutcomeUnknownError:
             outcome_known = False
@@ -363,7 +389,145 @@ class RagEngine:
                 )
                 return False
             await upsert_embeddings(edb, emb_items, emb_vecs, model, now_iso)
+        if self._journal is not None and not self._embed_settle_failed:
+            try:
+                self._journal.ack(emb_items)
+            except JournalIOError:
+                logger.warning("rag: 意图清单确认失败，保留本批键等待恢复", exc_info=True)
         return True
+
+    async def _pending_content(
+        self, db: aiosqlite.Connection, key: tuple[str, str],
+    ) -> tuple[ChunkRow | None, bool]:
+        source, msg_id = key
+        raw = await fetch_one(db, "SELECT * FROM raw_messages WHERE source=? AND msg_id=?", key)
+        chunk = await fetch_one(db, "SELECT * FROM rag_chunks WHERE source=? AND msg_id=?", key)
+        archive = await fetch_one(db, "SELECT content FROM enriched_messages WHERE source=? AND msg_id=?", key)
+        content = _pick_backfill_content(
+            archive["content"] if archive is not None else "",
+            chunk["content"] if chunk is not None else "",
+            raw["content"] if raw is not None else "",
+        )
+        hosted = any(host is not None for host in (raw, chunk))
+        if not hosted or not _indexable(content):
+            return None, hosted
+        metadata = raw if raw is not None else chunk
+        return ChunkRow(
+            source=source, msg_id=msg_id, content=content,
+            session_id=metadata["session_id"] if metadata is not None else "",
+            group_name=metadata["group_name"] if metadata is not None else "",
+            sender_name=metadata["sender_name"] if metadata is not None else "",
+            sender_id=metadata["sender_id"] if metadata is not None else "",
+            msg_time=raw["timestamp"] if raw is not None else chunk["msg_time"] if chunk is not None else 0,
+        ), hosted
+
+    async def _delete_pending_indexes(
+        self, db: aiosqlite.Connection, keys: list[tuple[str, str]],
+    ) -> None:
+        if not keys:
+            return
+        self._vec_invalidations += 1
+        await delete_chunks(db, keys)
+        if self._fts_enabled:
+            cursor = await db.executemany("DELETE FROM rag_fts WHERE source=? AND msg_id=?", keys)
+            await cursor.close()
+            await db.commit()
+        async with get_embed_lock():
+            self._raise_if_retired()
+            edb = await self._embed_factory()
+            cursor = await edb.executemany(
+                "DELETE FROM rag_chunk_embeddings WHERE source=? AND msg_id=?", keys,
+            )
+            await cursor.close()
+            await edb.commit()
+        await clear_skipped(db, keys)
+
+    async def recover_pending(self) -> None:
+        """恢复待办键时一律重嵌入：旧向量无法证明与当前正文同版本。"""
+        async with self._recovery_lock:
+            if self._journal is None:
+                self.recovery_state = "ready"
+                return
+            if self._lease_release_pending is not None:
+                try:
+                    self._lease_release_pending.release()
+                except JournalIOError as exc:
+                    self.recovery_state = "failed"
+                    self.recovery_reason = str(exc)
+                    logger.exception("rag: 恢复租约补释放仍失败")
+                    return
+                self._lease_release_pending = None
+            self.recovery_reason = ""
+            lease = None
+            try:
+                pending = self._journal.read()
+                if not pending:
+                    self.recovery_state = "ready"
+                    return
+                self.recovery_state = "running"
+                self._raise_if_retired()
+                lease = self._journal.acquire_lease()
+                if lease is None:
+                    self.recovery_state = "pending"
+                    self.recovery_reason = "其他进程正在恢复"
+                    return
+                async with storage_lock:
+                    db = await self._ensure_db_ready()
+                model = ai_ports.embed_model_name()
+                for start in range(0, len(pending), self.settings.backfill_batch):
+                    keys = [entry[:2] for entry in pending[start:start + self.settings.backfill_batch]]
+                    rows: list[ChunkRow] = []
+                    async with storage_lock:
+                        self._raise_if_retired()
+                        for key in keys:
+                            row, _ = await self._pending_content(db, key)
+                            if row is not None:
+                                rows.append(row)
+                    vectors = await ai_ports.embed_texts([row.content for row in rows]) if rows else []
+                    if len(vectors) != len(rows):
+                        raise RuntimeError(f"恢复嵌入返回数不符（{len(vectors)}/{len(rows)}）")
+                    async with storage_lock:
+                        self._raise_if_retired()
+                        current_rows: list[ChunkRow] = []
+                        current_vectors: list[list[float]] = []
+                        dropped: list[tuple[str, str]] = []
+                        snapshots = {(row.source, row.msg_id): (row, vector) for row, vector in zip(rows, vectors, strict=True)}
+                        for key in keys:
+                            current, hosted = await self._pending_content(db, key)
+                            if current is None:
+                                dropped.append(key)
+                                if not hosted:
+                                    logger.info("rag: 恢复键已无宿主，删除派生索引：%s", key)
+                            elif key in snapshots and current.content == snapshots[key][0].content:
+                                current_rows.append(current)
+                                current_vectors.append(snapshots[key][1])
+                        await self._delete_pending_indexes(db, dropped)
+                        if dropped:
+                            self._journal.ack(dropped)
+                        if current_rows and not await self._persist_chunks(
+                            db, current_rows, [(row.source, row.msg_id) for row in current_rows],
+                            current_vectors, model, sender_id_fill_only=True, clear_skipped=True,
+                        ):
+                            raise RuntimeError("恢复索引写入未完成")
+                if self._journal.read():
+                    raise RuntimeError("恢复期间正文或清单变化，等待重试")
+                self.recovery_state = "ready"
+            except asyncio.CancelledError:
+                self.recovery_state = "pending"
+                raise
+            except Exception as exc:
+                self.recovery_state = "failed"
+                self.recovery_reason = str(exc)
+                logger.exception("rag: 索引意图恢复失败，等待维护重试")
+            finally:
+                if lease is not None:
+                    try:
+                        lease.release()
+                    except JournalIOError as exc:
+                        self._lease_release_pending = lease
+                        self.recovery_state = "failed"
+                        self.recovery_reason = str(exc)
+                        logger.exception("rag: 恢复租约释放失败")
 
     async def before_run(self, batch: BatchContext) -> None:
         """锁外预嵌入：只允许在这里发生网络调用。
@@ -559,7 +723,7 @@ class RagEngine:
                 model,
                 sender_id_fill_only=True,
             )
-        self.last_cycle_embed_failed = failed
+        self.last_cycle_embed_failed = failed or self.last_cycle_embed_failed
         logger.info("rag: 回填本轮处理 %d 条（含向量 %d 条）", len(rows), paired)
         return len(rows)
 
@@ -958,7 +1122,8 @@ class RagEngine:
                         lambda: asyncio.create_task(settle_transaction())
                     )
                 except BaseException as failure:
-                    # 退役仅阻止本引擎刷新，不隔离其他共享连接用户；重启应用才恢复。
+                    # 退役置位连接级未决标记：本引擎不再刷新，去重持久化与缓存加载同样失败关闭；
+                    # 恢复只有重启应用一条路，不能把解锁当作安全交接。
                     # 放弃后先取消全部收尾任务并在同一截止内等它们真正结束，
                     # 仍未结束只能标记连接未决，不能把解锁误报成安全交接。
                     self._embed_settle_failed = True

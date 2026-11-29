@@ -161,6 +161,26 @@ PSEUDONYM_PROBE = (
 )
 
 
+JOURNAL_PROBE = (
+    INSTALLED_GUARD
+    + "import json, pathlib\n"
+    "import briefdesk\n"
+    "from briefdesk import paths\n"
+    "from briefdesk.plugins.rag.journal import RagJournal\n"
+    "journal = RagJournal(paths.user_data_dir() / 'data' / 'smoke.sqlite')\n"
+    "journal.record([('smoke', 'fictional-message')])\n"
+    "assert journal.read() == [('smoke', 'fictional-message', 1)]\n"
+    "journal.ack([('smoke', 'fictional-message')])\n"
+    "assert journal.read() == []\n"
+    "pkg_root = pathlib.Path(briefdesk.__file__).resolve().parent\n"
+    "leaks = sorted(str(path.relative_to(pkg_root)) for path in pkg_root.rglob('*')\n"
+    "    if path.is_file() and (path.name == 'pending.json' or path.name == 'lease'\n"
+    "    or path.name.startswith('pending.corrupt-')))\n"
+    "print('JOURNAL-OK ' + json.dumps({'path': str(journal.path),\n"
+    "    'exists': journal.path.is_file(), 'installed': leaks}))\n"
+)
+
+
 def run(
     cmd: list[str], *, env: dict[str, str] | None = None, timeout: int = 900, cwd: Path | None = None
 ) -> str:
@@ -630,6 +650,37 @@ def assert_pseudonym_isolation(python: Path, cwd: Path, data_dir: Path) -> None:
     log(f"安装态守卫通过：别名登记落在 {registry.parent}，安装目录零泄漏")
 
 
+def assert_journal_isolation(python: Path, cwd: Path, data_dir: Path) -> None:
+    """真写索引侧车，核对隔离落点与真实用户目录的前后指纹。"""
+    import hashlib
+
+    env = {key: value for key, value in os.environ.items() if key in ENV_ALLOWLIST}
+    real_root = Path(run(
+        [str(python), "-c", "from platformdirs import user_data_dir; print(user_data_dir('briefdesk', appauthor=False))"],
+        env=env, timeout=120, cwd=cwd,
+    ).strip())
+    before = snapshot_tree(real_root)
+    env.update(BRIEFDESK_DATA_DIR=str(data_dir), BRIEFDESK_KEYRING="0", PYTHONIOENCODING="utf-8")
+    try:
+        output = run([str(python), "-c", JOURNAL_PROBE], env=env, timeout=180, cwd=cwd)
+    finally:
+        assert_tree_unchanged(real_root, before, why="RAG 侧车泄漏到真实用户目录")
+    marker = next((line for line in reversed(output.splitlines()) if line.startswith("JOURNAL-OK ")), None)
+    if marker is None:
+        raise SmokeFailure("RAG 侧车探针未输出标记")
+    try:
+        payload = json.loads(marker[len("JOURNAL-OK "):])
+    except ValueError as error:
+        raise SmokeFailure("RAG 侧车探针标记后的 JSON 非法") from error
+    identity = os.path.normcase(os.path.realpath(data_dir / "data" / "smoke.sqlite"))
+    expected = data_dir / "rag" / hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16] / "pending.json"
+    if Path(str(payload.get("path", ""))) != expected or payload.get("exists") is not True:
+        raise SmokeFailure("RAG 侧车未落在注入的数据根目录")
+    if payload.get("installed"):
+        raise SmokeFailure("安装目录出现 RAG 侧车产物")
+    log("安装态守卫通过：RAG 侧车隔离落盘，真实用户目录零改动")
+
+
 def wait_ready(base: str, log_path: Path, timeout: float = 60.0, *, app: Any = None) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -995,6 +1046,7 @@ def main() -> int:
         # 安装态守卫：别名注册表写到注入的数据目录、安装目录零泄漏。放在应用启动前，
         # 失败时报错指向「装坏的新模块 / 落点不对」，而不是后面的 wait_ready 超时。
         assert_pseudonym_isolation(python, tmp, data_dir)
+        assert_journal_isolation(python, tmp, data_dir)
         port = free_port()
         base = f"http://127.0.0.1:{port}"
         env = app_env(data_dir=data_dir, cache_dir=cache_dir, settings_file=settings_file, port=port)
