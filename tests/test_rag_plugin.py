@@ -1,6 +1,7 @@
 """RAG 插件测试：装配自禁用、库层、索引、回填、检索与问答路由。"""
 
 import asyncio
+import json
 import re
 import sqlite3
 import unittest
@@ -15,7 +16,7 @@ import aiosqlite
 import pytest
 
 from briefdesk.config import Settings
-from briefdesk.db import init_schema
+from briefdesk.db import init_schema, mark_message_processed
 from briefdesk.plugin.base import PluginContext, PluginDisabledError
 from briefdesk.plugins.rag.plugin import RagPlugin
 from briefdesk.types import BatchContext
@@ -187,6 +188,61 @@ class TestRagDb:
             await cursor.close()
         assert row["c"] == 1
         assert row["item_id"] == "i9"
+
+    async def test_mark_skipped_keeps_keys_with_existing_chunks(self):
+        from briefdesk.plugins.rag.db import fetch_all, mark_skipped, upsert_chunks
+
+        await upsert_chunks(self.db, [self._row("indexed", content="OCR 富化通知")])
+        await self._seed_raw("placeholder", content="[图片]")
+        keys = [
+            ("weflow-legacy", "indexed"),
+            ("weflow-legacy", "placeholder"),
+            ("other-source", "indexed"),
+        ]
+        await mark_skipped(self.db, keys)
+        await mark_skipped(self.db, keys)
+        skipped = await fetch_all(
+            self.db, "SELECT source, msg_id FROM rag_skipped ORDER BY source, msg_id"
+        )
+        assert [(row["source"], row["msg_id"]) for row in skipped] == [
+            ("other-source", "indexed"), ("weflow-legacy", "placeholder"),
+        ]
+
+    @pytest.mark.parametrize("failure_point", ["cleanup", "commit"])
+    async def test_upsert_chunks_skip_cleanup_rolls_back(self, failure_point):
+        from briefdesk.plugins.rag.db import fetch_all, upsert_chunks
+
+        keys = [("weflow-legacy", "m1"), ("weflow-legacy", "m2")]
+        cursor = await self.db.executemany(
+            "INSERT INTO rag_skipped(source, msg_id) VALUES(?, ?)", keys
+        )
+        await cursor.close()
+        await self.db.commit()
+        original_executemany = self.db.executemany
+
+        async def fail_cleanup(sql, params):
+            if sql.startswith("DELETE FROM rag_skipped"):
+                raise sqlite3.OperationalError("synthetic skip cleanup failure")
+            return await original_executemany(sql, params)
+
+        method = "executemany" if failure_point == "cleanup" else "commit"
+        failure = (
+            AsyncMock(side_effect=fail_cleanup) if failure_point == "cleanup"
+            else AsyncMock(side_effect=sqlite3.OperationalError("synthetic commit failure"))
+        )
+        with (
+            patch.object(self.db, method, new=failure),
+            pytest.raises(sqlite3.OperationalError, match="synthetic"),
+        ):
+            await upsert_chunks(
+                self.db, [self._row("m1"), self._row("m2")], clear_skipped=True
+            )
+        await self.db.commit()
+        assert await fetch_all(self.db, "SELECT * FROM rag_chunks") == []
+        skipped = await fetch_all(
+            self.db, "SELECT source, msg_id FROM rag_skipped ORDER BY msg_id"
+        )
+        assert [(row["source"], row["msg_id"]) for row in skipped] == keys
 
     async def test_upsert_chunks_backfill_empty_item_id_preserves_existing(self):
         """回填重建的 ChunkRow 不带 item_id（空串），冲突覆盖不得
@@ -1228,6 +1284,440 @@ class TestRagBackfill(_MemoryEngineBase):
         assert await self.engine.backfill_step(self.now) == 1
         assert await self._chunk_ids() == ["real"]
         assert await self.engine.backfill_step(self.now) == 0
+
+    @pytest.mark.parametrize("raw_content", ["[图片]", " \t "], ids=["placeholder", "blank"])
+    @pytest.mark.parametrize("existing_chunk", [False, True], ids=["no-chunk", "stale-chunk"])
+    async def test_backfill_prefers_archived_content_over_raw(self, raw_content, existing_chunk):
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import fetch_all, fetch_one
+
+        self.engine.settings = RS(backfill_days=-1)
+        await self._seed("archived", 1, content=raw_content)
+        if existing_chunk:
+            await self._index([_msg("archived", "较旧的索引正文")])
+        archived_content = "OCR 识别出的虚构活动通知"
+        with patch("briefdesk.db.get_db", new=AsyncMock(return_value=self.db)):
+            await mark_message_processed("weflow-legacy", "archived", archived_content)
+        self.provider.embed_model_name = Mock(return_value="next-model")
+        self.provider.embed_texts.reset_mock()
+        assert await self.engine.backfill_step(self.now) == 1
+        chunk = await fetch_one(self.db, "SELECT content FROM rag_chunks WHERE msg_id = 'archived'")
+        assert chunk["content"] == archived_content
+        assert await fetch_all(self.db, "SELECT * FROM rag_skipped") == []
+        raw = await fetch_one(self.db, "SELECT content FROM raw_messages WHERE msg_id = 'archived'")
+        assert raw["content"] == raw_content
+        self.provider.embed_texts.assert_awaited_once_with([archived_content])
+
+    @pytest.mark.parametrize("archived_content", ["[图片]", " \t "], ids=["placeholder", "blank"])
+    async def test_backfill_prefers_indexable_chunk_over_placeholder_archive(
+        self, archived_content
+    ):
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import fetch_all, fetch_one
+
+        self.engine.settings = RS(backfill_days=-1)
+        await self._seed("retry", 1, content="[图片]")
+        enriched_content = "[OCR]\n虚构活动海报中的通知正文"
+        await self._index([_msg("retry", enriched_content)])
+        with patch("briefdesk.db.get_db", new=AsyncMock(return_value=self.db)):
+            await mark_message_processed("weflow-legacy", "retry", archived_content)
+        self.provider.embed_model_name = Mock(return_value="next-model")
+        reembedded_vector = [0.25, 0.75]
+        self.provider.embed_texts = AsyncMock(return_value=[reembedded_vector])
+
+        assert await self.engine.backfill_step(self.now) == 1
+        chunk = await fetch_one(self.db, "SELECT content FROM rag_chunks WHERE msg_id = 'retry'")
+        assert chunk["content"] == enriched_content
+        assert await fetch_all(self.db, "SELECT * FROM rag_skipped") == []
+        embedding = await fetch_one(
+            self.db, "SELECT model, embedding FROM rag_chunk_embeddings WHERE msg_id = 'retry'"
+        )
+        assert embedding["model"] == "next-model"
+        assert json.loads(embedding["embedding"]) == reembedded_vector
+        self.provider.embed_texts.assert_awaited_once_with([enriched_content])
+        assert await self.engine.backfill_step(self.now) == 0
+
+    async def test_skip_ledger_cleared_when_realtime_indexes(self):
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import fetch_all, fetch_one
+
+        self.engine.settings = RS(backfill_days=-1)
+        await self._seed("realtime", 1, content="[图片]")
+        await self._seed("still-placeholder", 2, content="[图片]")
+        await self.engine._ensure_db_ready()
+        cursor = await self.db.executemany(
+            "INSERT INTO rag_skipped(source, msg_id) VALUES(?, ?)",
+            [("weflow-legacy", "realtime"), ("weflow-legacy", "still-placeholder")],
+        )
+        await cursor.close()
+        await self.db.commit()
+
+        enriched_content = "[OCR]\n实时识别的虚构通知正文"
+        await self._index([_msg("realtime", enriched_content)])
+        skipped = await fetch_all(self.db, "SELECT msg_id FROM rag_skipped ORDER BY msg_id")
+        assert [row["msg_id"] for row in skipped] == ["still-placeholder"]
+        self.provider.embed_model_name = Mock(return_value="next-model")
+        reembedded_vector = [0.75, 0.25]
+        self.provider.embed_texts = AsyncMock(return_value=[reembedded_vector])
+
+        assert await self.engine.backfill_step(self.now) == 1
+        chunk = await fetch_one(
+            self.db, "SELECT content FROM rag_chunks WHERE msg_id = 'realtime'"
+        )
+        assert chunk["content"] == enriched_content
+        embedding = await fetch_one(
+            self.db, "SELECT model, embedding FROM rag_chunk_embeddings WHERE msg_id = 'realtime'"
+        )
+        assert embedding["model"] == "next-model"
+        assert json.loads(embedding["embedding"]) == reembedded_vector
+        self.provider.embed_texts.assert_awaited_once_with([enriched_content])
+        assert await self.engine.backfill_step(self.now) == 0
+
+    async def test_gc_prunes_skipped_when_chunk_exists(self):
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import fetch_all, fetch_one
+
+        self.engine.settings = RS(backfill_days=-1)
+        enriched_content = "[OCR]\n既有索引中的虚构通知正文"
+        await self._seed("indexed", 1, content="[图片]")
+        await self._index([_msg("indexed", enriched_content)])
+        cursor = await self.db.execute(
+            "INSERT INTO rag_skipped(source, msg_id) VALUES(?, ?)",
+            ("weflow-legacy", "indexed"),
+        )
+        await cursor.close()
+        await self.db.commit()
+        assert await self.engine.backfill_step(self.now) == 0
+
+        assert await self.engine.maintenance_gc() == 1
+        assert await fetch_all(self.db, "SELECT * FROM rag_skipped") == []
+        self.provider.embed_model_name = Mock(return_value="next-model")
+        reembedded_vector = [0.75, 0.25]
+        self.provider.embed_texts = AsyncMock(return_value=[reembedded_vector])
+
+        assert await self.engine.backfill_step(self.now) == 1
+        chunk = await fetch_one(self.db, "SELECT content FROM rag_chunks WHERE msg_id = 'indexed'")
+        assert chunk["content"] == enriched_content
+        embedding = await fetch_one(
+            self.db, "SELECT model, embedding FROM rag_chunk_embeddings WHERE msg_id = 'indexed'"
+        )
+        assert embedding["model"] == "next-model"
+        assert json.loads(embedding["embedding"]) == reembedded_vector
+        self.provider.embed_texts.assert_awaited_once_with([enriched_content])
+        assert await self.engine.backfill_step(self.now) == 0
+
+    async def test_gc_recovers_skipped_when_archive_is_indexable(self):
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import fetch_all, fetch_one
+
+        self.engine.settings = RS(backfill_days=-1)
+        await self._seed("archived", 1, content="[图片]")
+        assert await self.engine.backfill_step(self.now) == 1
+        assert await self._chunk_ids() == []
+        enriched_content = "[OCR]\n档案中保存的虚构通知正文"
+        with patch("briefdesk.db.get_db", new=AsyncMock(return_value=self.db)):
+            await mark_message_processed("weflow-legacy", "archived", enriched_content)
+        skipped = await fetch_all(self.db, "SELECT msg_id FROM rag_skipped")
+        assert [row["msg_id"] for row in skipped] == ["archived"]
+        assert await self.engine.backfill_step(self.now) == 0
+        self.provider.embed_texts.assert_not_awaited()
+
+        assert await self.engine.maintenance_gc() == 1
+        assert await fetch_all(self.db, "SELECT * FROM rag_skipped") == []
+        assert await self.engine.backfill_step(self.now) == 1
+        chunk = await fetch_one(self.db, "SELECT content FROM rag_chunks WHERE msg_id = 'archived'")
+        assert chunk["content"] == enriched_content
+        embedding = await fetch_one(
+            self.db, "SELECT model, embedding FROM rag_chunk_embeddings WHERE msg_id = 'archived'"
+        )
+        assert embedding["model"] == "test-model"
+        assert json.loads(embedding["embedding"]) == _dynamic_embed([enriched_content])[0]
+        self.provider.embed_texts.assert_awaited_once_with([enriched_content])
+        assert await self.engine.backfill_step(self.now) == 0
+
+    async def test_skipped_recheck_rotates_through_stuck_window(self, monkeypatch):
+        from briefdesk.plugins.rag import engine as rag_engine
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import fetch_all, fetch_one, mark_skipped
+
+        monkeypatch.setattr(rag_engine, "_SKIPPED_RECHECK_BUDGET", 3)
+        self.engine.settings = RS(backfill_days=-1)
+        await self.engine._ensure_db_ready()
+        stuck_ids = ["stuck-1", "stuck-2", "stuck-3", "stuck-4"]
+        recoverable_id = "zz-recoverable"
+        keys = [("weflow-legacy", msg_id) for msg_id in [*stuck_ids, recoverable_id]]
+        enriched_content = "[OCR]\n虚构活动通知的可恢复正文"
+        with patch("briefdesk.db.get_db", new=AsyncMock(return_value=self.db)):
+            for source, msg_id in keys:
+                await self._seed(msg_id, 1, content="[图片]")
+                await mark_message_processed(
+                    source, msg_id,
+                    enriched_content if msg_id == recoverable_id else "[OCR]\n[方括号文本]",
+                )
+        await mark_skipped(self.db, keys)
+        assert self.engine._skipped_recheck_cursor is None
+        assert await self.engine.backfill_step(self.now) == 0
+
+        assert await self.engine.maintenance_gc() == 0
+        assert self.engine._skipped_recheck_cursor == ("weflow-legacy", "stuck-3")
+        assert len(await fetch_all(self.db, "SELECT * FROM rag_skipped")) == 5
+        assert await self.engine.maintenance_gc() == 1
+        assert self.engine._skipped_recheck_cursor is None
+        skipped = await fetch_all(self.db, "SELECT msg_id FROM rag_skipped ORDER BY msg_id")
+        assert [row["msg_id"] for row in skipped] == stuck_ids
+        assert await self.engine.backfill_step(self.now) == 1
+        chunk = await fetch_one(self.db, "SELECT content FROM rag_chunks WHERE msg_id = ?",
+                                (recoverable_id,))
+        assert chunk["content"] == enriched_content
+        assert await self.engine.backfill_step(self.now) == 0
+        self.provider.embed_texts.assert_awaited_once_with([enriched_content])
+
+    @pytest.mark.parametrize(
+        "archived_content", ["[图片]", "[语音通话]", " \t "],
+        ids=["same-placeholder", "different-placeholder", "blank"],
+    )
+    async def test_gc_keeps_skipped_for_placeholder_archive(self, archived_content):
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import fetch_all
+
+        self.engine.settings = RS(backfill_days=-1, backfill_budget_per_cycle=1)
+        await self._seed("placeholder", 1, content="[图片]")
+        assert await self.engine.backfill_step(self.now) == 1
+        with patch("briefdesk.db.get_db", new=AsyncMock(return_value=self.db)):
+            await mark_message_processed("weflow-legacy", "placeholder", archived_content)
+
+        for _cycle in range(2):
+            assert await self.engine.maintenance_gc() == 0
+            skipped = await fetch_all(self.db, "SELECT msg_id FROM rag_skipped")
+            assert [row["msg_id"] for row in skipped] == ["placeholder"]
+            assert await self.engine.backfill_step(self.now) == 0
+        assert await self._chunk_ids() == []
+        self.provider.embed_texts.assert_not_awaited()
+
+    @pytest.mark.parametrize("archived_content", [None, "[图片]", " \t "], ids=["missing", "placeholder", "blank"])
+    async def test_backfill_falls_back_to_chunk_then_raw(self, archived_content):
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import fetch_all
+
+        self.engine.settings = RS(backfill_days=-1)
+        await self._seed("chunk-backed", 1, content="OCR 前的通知原文")
+        await self._index([_msg("chunk-backed", "旧索引中的 OCR 富化正文")])
+        await self._seed("raw-only", 2, content="普通文字通知")
+        if archived_content is not None:
+            with patch("briefdesk.db.get_db", new=AsyncMock(return_value=self.db)):
+                for msg_id in ("chunk-backed", "raw-only"):
+                    await mark_message_processed("weflow-legacy", msg_id, archived_content)
+        self.provider.embed_model_name = Mock(return_value="next-model")
+        self.provider.embed_texts.reset_mock()
+        if archived_content is None:
+            assert await fetch_all(self.db, "SELECT * FROM enriched_messages") == []
+        assert await self.engine.backfill_step(self.now) == 2
+        chunks = await fetch_all(self.db, "SELECT msg_id, content FROM rag_chunks")
+        assert {row["msg_id"]: row["content"] for row in chunks} == {
+            "chunk-backed": "旧索引中的 OCR 富化正文", "raw-only": "普通文字通知",
+        }
+        self.provider.embed_texts.assert_awaited_once_with([
+            "旧索引中的 OCR 富化正文", "普通文字通知",
+        ])
+
+    async def test_backfill_skips_placeholder_without_archive(self):
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import fetch_all
+
+        self.engine.settings = RS(backfill_days=-1, backfill_budget_per_cycle=1)
+        await self._seed("placeholder", 1, content="[图片][图片]")
+        await self._seed("older-text", 2, content="较早的普通文字通知")
+        assert await fetch_all(self.db, "SELECT * FROM enriched_messages") == []
+        assert await self.engine.backfill_step(self.now) == 1
+        assert await self._chunk_ids() == []
+        skipped = await fetch_all(self.db, "SELECT msg_id FROM rag_skipped")
+        assert [row["msg_id"] for row in skipped] == ["placeholder"]
+        self.provider.embed_texts.assert_not_awaited()
+        assert await self.engine.backfill_step(self.now) == 1
+        assert await self._chunk_ids() == ["older-text"]
+        assert await self.engine.backfill_step(self.now) == 0
+        self.provider.embed_texts.assert_awaited_once_with(["较早的普通文字通知"])
+
+    @pytest.mark.parametrize("fts_enabled", [True, False], ids=["fts", "vector-only"])
+    async def test_backfill_drops_unindexable_chunk_and_drains(
+        self, fts_enabled, monkeypatch, caplog
+    ):
+        from briefdesk.plugins.rag import engine as rag_engine
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import (
+            ChunkRow,
+            fetch_all,
+            fetch_one,
+            sync_fts,
+            upsert_chunks,
+            upsert_embeddings,
+        )
+
+        self.engine.settings = RS(backfill_days=-1, backfill_budget_per_cycle=1)
+        if not fts_enabled:
+            monkeypatch.setattr(rag_engine, "ensure_fts", AsyncMock(return_value=False))
+        await self.engine._ensure_db_ready()
+        assert self.engine._fts_enabled is fts_enabled
+        await self._seed("dirty-placeholder", 1, content="[图片]")
+        await self._seed("older-text", 2, content="较早的虚构活动通知")
+        dirty_chunk = ChunkRow(
+            source="weflow-legacy", msg_id="dirty-placeholder", session_id="s1",
+            group_name="测试群", sender_name="测试发送者", msg_time=self.now - self.day,
+            content="[图片]",
+        )
+        await upsert_chunks(self.db, [dirty_chunk])
+        await sync_fts(self.db, [dirty_chunk])
+        await upsert_embeddings(
+            self.db, [(dirty_chunk.source, dirty_chunk.msg_id)], [[0.5, 0.5]],
+            "old-model", "2026-01-01T00:00:00+00:00",
+        )
+        assert await fetch_all(self.db, "SELECT * FROM enriched_messages") == []
+        if fts_enabled:
+            assert await self._fts_ids() == ["dirty-placeholder"]
+        else:
+            assert await fetch_one(
+                self.db, "SELECT 1 FROM sqlite_master WHERE name = 'rag_fts'"
+            ) is None
+
+        first_processed = await self.engine.backfill_step(self.now)
+        first_chunk_ids = await self._chunk_ids()
+        first_skipped = await fetch_all(self.db, "SELECT msg_id FROM rag_skipped")
+        first_fts_ids = await self._fts_ids() if fts_enabled else None
+        assert await self._embed_count_by_model() == {"old-model": 1}
+        self.provider.embed_texts.assert_not_awaited()
+        second_processed = await self.engine.backfill_step(self.now)
+        second_chunk_ids = await self._chunk_ids()
+        third_processed = await self.engine.backfill_step(self.now)
+        assert (first_processed, second_processed, third_processed) == (1, 1, 0)
+        assert first_chunk_ids == []
+        assert [row["msg_id"] for row in first_skipped] == ["dirty-placeholder"]
+        assert second_chunk_ids == ["older-text"]
+        assert "回填清理不可索引的历史 chunk 1 行" in caplog.text
+        if fts_enabled:
+            assert first_fts_ids == []
+            assert await self._fts_ids() == ["older-text"]
+        self.provider.embed_texts.assert_awaited_once_with(["较早的虚构活动通知"])
+        assert await self.engine.maintenance_gc() == 1
+        assert await self._embed_count_by_model() == {"test-model": 1}
+
+    async def test_backfill_keeps_chunk_recovered_during_embed_wait(self):
+        from briefdesk.db import storage_lock
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import (
+            ChunkRow,
+            fetch_one,
+            sync_fts,
+            upsert_chunks,
+        )
+
+        self.engine.settings = RS(backfill_days=-1, backfill_budget_per_cycle=2)
+        await self.engine._ensure_db_ready()
+        assert self.engine._fts_enabled
+        await self._seed("dirty-placeholder", 1, content="[图片]")
+        normal_content = "较早的虚构活动通知"
+        await self._seed("older-text", 2, content=normal_content)
+        dirty_chunk = ChunkRow(
+            source="weflow-legacy", msg_id="dirty-placeholder", session_id="s1",
+            group_name="测试群", sender_name="测试发送者", msg_time=self.now - self.day,
+            content="[图片]",
+        )
+        async with storage_lock:
+            await upsert_chunks(self.db, [dirty_chunk])
+            await sync_fts(self.db, [dirty_chunk])
+        assert await self._embed_count_by_model() == {}
+        embedding_entered = asyncio.Event()
+        release_embedding = asyncio.Event()
+
+        async def paused_embedding(texts):
+            if texts == [normal_content]:
+                embedding_entered.set()
+                await release_embedding.wait()
+            return _dynamic_embed(texts)
+
+        self.provider.embed_texts = AsyncMock(side_effect=paused_embedding)
+        recovered_content = "图片识别恢复出的虚构活动安排"
+        task = asyncio.create_task(self.engine.backfill_step(self.now))
+        try:
+            await asyncio.wait_for(embedding_entered.wait(), timeout=10)
+            batch = BatchContext(
+                messages=[_msg(dirty_chunk.msg_id, recovered_content)], client=Mock()
+            )
+            await self.engine.before_run(batch)
+            async with storage_lock:
+                await self.engine.run(batch)
+            assert await self._embed_count_by_model() == {"test-model": 1}
+            release_embedding.set()
+            assert await asyncio.wait_for(task, timeout=10) == 1
+        finally:
+            release_embedding.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        row = await fetch_one(
+            self.db, "SELECT content FROM rag_chunks WHERE source = ? AND msg_id = ?",
+            (dirty_chunk.source, dirty_chunk.msg_id),
+        )
+        assert row is not None
+        assert row["content"] == recovered_content
+        fts_row = await fetch_one(
+            self.db, "SELECT content FROM rag_fts WHERE source = ? AND msg_id = ?",
+            (dirty_chunk.source, dirty_chunk.msg_id),
+        )
+        assert fts_row is not None
+        assert fts_row["content"] == recovered_content
+        assert await fetch_one(
+            self.db, "SELECT 1 FROM rag_skipped WHERE source = ? AND msg_id = ?",
+            (dirty_chunk.source, dirty_chunk.msg_id),
+        ) is None
+        assert await self._chunk_ids() == ["dirty-placeholder", "older-text"]
+        assert await self._embed_count_by_model() == {"test-model": 2}
+
+    async def test_drop_unindexable_chunks_rechecks_current_content(self, caplog):
+        from briefdesk.db import storage_lock
+        from briefdesk.plugins.rag.db import (
+            ChunkRow,
+            fetch_one,
+            sync_fts,
+            upsert_chunks,
+        )
+
+        await self.engine._ensure_db_ready()
+        assert self.engine._fts_enabled
+        recovered_chunk = ChunkRow(
+            source="weflow-legacy", msg_id="recovered", session_id="s1",
+            group_name="测试群", sender_name="测试发送者", msg_time=self.now - self.day,
+            content="[图片]",
+        )
+        dirty_chunk = replace(recovered_chunk, msg_id="dirty-placeholder")
+        recovered_key = (recovered_chunk.source, recovered_chunk.msg_id)
+        dirty_key = (dirty_chunk.source, dirty_chunk.msg_id)
+        missing_key = ("other-source", recovered_chunk.msg_id)
+        async with storage_lock:
+            await upsert_chunks(self.db, [recovered_chunk, dirty_chunk])
+            await sync_fts(self.db, [recovered_chunk, dirty_chunk])
+            recovered_chunk = replace(recovered_chunk, content="恢复出的虚构活动安排")
+            await upsert_chunks(self.db, [recovered_chunk])
+            await sync_fts(self.db, [recovered_chunk])
+            caplog.clear()
+            changes_before = self.db.total_changes
+            await self.engine._drop_unindexable_chunks(self.db, [recovered_key, missing_key])
+            assert self.db.total_changes == changes_before
+            assert caplog.records == []
+            await self.engine._drop_unindexable_chunks(
+                self.db, [recovered_key, dirty_key, missing_key]
+            )
+
+        assert await self._chunk_ids() == ["recovered"]
+        assert await self._fts_ids() == ["recovered"]
+        row = await fetch_one(
+            self.db, "SELECT content FROM rag_chunks WHERE source = ? AND msg_id = ?",
+            recovered_key,
+        )
+        assert row["content"] == recovered_chunk.content
+        assert [record.getMessage() for record in caplog.records] == [
+            "rag: 回填清理不可索引的历史 chunk 1 行"
+        ]
 
     async def test_short_provider_return_guard(self):
         from briefdesk.plugins.rag.config import RagSettings as RS
@@ -4426,10 +4916,13 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             chunk_written = asyncio.Event()
             release_commit = asyncio.Event()
 
-            async def paused_upsert(db, rows, *, sender_id_fill_only=False):
+            async def paused_upsert(
+                db, rows, *, sender_id_fill_only=False, clear_skipped=False
+            ):
                 assert db is reader
                 assert rows == [self.updated]
                 assert not sender_id_fill_only
+                assert clear_skipped
                 try:
                     cursor = await write_db.execute("BEGIN IMMEDIATE")
                     await cursor.close()
@@ -4521,10 +5014,13 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             chunk_written = asyncio.Event()
             release_commit = asyncio.Event()
 
-            async def paused_upsert(db, rows, *, sender_id_fill_only=False):
+            async def paused_upsert(
+                db, rows, *, sender_id_fill_only=False, clear_skipped=False
+            ):
                 assert db is reader
                 assert rows == [updated]
                 assert not sender_id_fill_only
+                assert clear_skipped
                 try:
                     cursor = await write_db.execute("BEGIN IMMEDIATE")
                     await cursor.close()
@@ -4601,10 +5097,13 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             loop = asyncio.get_running_loop()
             real_parse = rag_engine.parse_embedding_rows
 
-            async def paused_upsert(db, rows, *, sender_id_fill_only=False):
+            async def paused_upsert(
+                db, rows, *, sender_id_fill_only=False, clear_skipped=False
+            ):
                 assert db is reader
                 assert rows == [self.updated]
                 assert not sender_id_fill_only
+                assert clear_skipped
                 try:
                     cursor = await write_db.execute("BEGIN IMMEDIATE")
                     await cursor.close()

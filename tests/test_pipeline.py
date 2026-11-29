@@ -332,6 +332,37 @@ def _pipeline_patches(
         yield
 
 
+class TestDedupMarking(_StageTestBase):
+    @pytest.mark.parametrize("is_duplicate", [True, False], ids=["duplicate", "inserted"])
+    async def test_dedup_marking_archives_enriched_content(self, is_duplicate):
+        message = _pipeline_msg("enriched", content="[图片]")
+        message.content = "[OCR]\n虚构活动通知的富化正文"
+        batch = BatchContext(messages=[message], client=_pipeline_client())
+        batch.outcomes = ClassifyOutcome(
+            results=[ClassifyResult(msg_index=0, category="x", summary="通知标题")], failed=[]
+        )
+        engine = _dedup_engine_mock()
+        engine.check_dedup.return_value = DedupResult(is_duplicate=is_duplicate)
+        plugin = DedupPlugin()
+        plugin._engine = engine
+        await plugin.before_run(batch, self.ctx)
+        with patch(
+            "briefdesk.plugins.dedup.plugin.mark_message_processed", new=AsyncMock()
+        ) as mark, patch(
+            "briefdesk.plugins.dedup.plugin.insert_item", new=AsyncMock(return_value="new-id")
+        ) as insert:
+            await plugin.run(batch, self.ctx)
+        mark.assert_awaited_once_with(message.source, message.msg_id, message.content)
+        if is_duplicate:
+            insert.assert_not_awaited()
+            assert batch.dupes == 1
+            assert batch.inserted == []
+        else:
+            insert.assert_awaited_once()
+            assert batch.dupes == 0
+            assert [row.item_id for row in batch.inserted] == ["new-id"]
+
+
 class TestStoreBatchFailed(_StageTestBase):
     """骨架 + dedup 阶段：failed index 的消息不标记 processed（本轮抛弃、下轮回填）。"""
 
@@ -339,11 +370,11 @@ class TestStoreBatchFailed(_StageTestBase):
         batch = [_pipeline_msg("m0"), _pipeline_msg("m1"), _pipeline_msg("m2")]
         processed: list[str] = []
 
-        async def fake_mark(source, msg_id):
+        async def fake_mark(source, msg_id, content):
             processed.append(msg_id)
 
         async def fake_bulk(rows):
-            processed.extend(msg_id for _source, msg_id in rows)
+            processed.extend(msg_id for _source, msg_id, _content in rows)
 
         _install_dedup_stage(_dedup_engine_mock())
         _install_merge_stage()
@@ -1572,8 +1603,26 @@ class TestMarkSkippedContract:
             await _mark_skipped(bctx, failed_set=set())
         assert bctx.skipped == 2
         bulk.assert_awaited_once_with(
-            [("weflow-legacy", "m1"), ("weflow-legacy", "m2")]
+            [("weflow-legacy", "m1", "c"), ("weflow-legacy", "m2", "c")]
         )
+
+    @pytest.mark.parametrize("has_selection", [False, True], ids=["all-skipped", "selected"])
+    async def test_skip_outcome_archives_enriched_content(self, has_selection):
+        messages = [_pipeline_msg(msg_id, content="[图片]") for msg_id in ("m1", "m2", "m3")]
+        for message in messages:
+            message.content = "OCR 富化正文 " + message.msg_id
+        batch = BatchContext(messages=messages, client=_pipeline_client())
+        batch.outcomes = ClassifyOutcome(
+            results=[ClassifyResult(msg_index=0)] if has_selection else [], failed=[]
+        )
+        skipped_messages = messages[1:2] if has_selection else messages[:2]
+        expected = [
+            (message.source, message.msg_id, message.content) for message in skipped_messages
+        ]
+        with patch("briefdesk.pipeline.mark_messages_processed", new=AsyncMock()) as bulk:
+            await _mark_skipped(batch, failed_set={2})
+        bulk.assert_awaited_once_with(expected)
+        assert batch.skipped == len(expected)
 
 
 class TestVisionWithoutOcrAnnouncement(unittest.IsolatedAsyncioTestCase):

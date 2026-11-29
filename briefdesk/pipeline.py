@@ -111,7 +111,7 @@ async def _mark_skipped(bctx: BatchContext, failed_set: set[int]) -> None:
         return
     if not outcome.results:
         rows = [
-            (msg.source, msg.msg_id)
+            (msg.source, msg.msg_id, msg.content)
             for i, msg in enumerate(bctx.messages)
             if i not in failed_set
         ]
@@ -120,7 +120,7 @@ async def _mark_skipped(bctx: BatchContext, failed_set: set[int]) -> None:
             r.msg_index for r in outcome.results if 0 <= r.msg_index < len(bctx.messages)
         }
         rows = [
-            (msg.source, msg.msg_id)
+            (msg.source, msg.msg_id, msg.content)
             for i, msg in enumerate(bctx.messages)
             if i not in selected and i not in failed_set
         ]

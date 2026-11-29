@@ -116,10 +116,11 @@ _SCHEMA = [
         key   TEXT PRIMARY KEY,
         value TEXT NOT NULL
     )""",
-    # 「永不入索引」记账（纯占位符内容）：这些行永远满足回填反连接
+    # 尚无 chunk 的纯占位符记账：这些行持续满足回填反连接
     # （rag_chunks 无对应行）却永远不被消费，不记账会让它们每轮重新
     # 占满 LIMIT 预算窗口，令更早的真实消息饿死。
-    # raw_messages 内容不可变，跳过判定跨模型/重建恒成立，无需失效机制。
+    # 回填可能早于 OCR 处理，只在没有 chunk 时登记；chunk 落库同事务清账，
+    # 正文进入索引后自动失效，避免换模型时被旧账本永久挡住。
     """CREATE TABLE IF NOT EXISTS rag_skipped (
         source     TEXT NOT NULL,
         msg_id     TEXT NOT NULL,
@@ -229,16 +230,45 @@ async def set_meta(db: aiosqlite.Connection, key: str, value: str) -> None:
 
 
 async def mark_skipped(db: aiosqlite.Connection, keys: list[tuple[str, str]]) -> None:
-    """登记「永不入索引」的行（纯占位符内容），令回填反连接跳过它们。
+    """登记纯占位符且当前没有 chunk 的行，令回填反连接跳过它们。
 
     跳过判定由引擎 `_indexable`（masking.PLACEHOLDER_ONLY_RE 单源）作出；
-    raw_messages 内容不可变，登记恒成立。
+    正文按可索引性从档案 → chunk → raw 择优。raw 可能先于 OCR 处理落库，
+    只有尚无 chunk 时才能登记；upsert_chunks 在正文进入索引时同事务清账，
+    避免早期占位符判定永久阻断后续模型切换的重嵌入。
     """
 
     if not keys:
         return
     cursor = await db.executemany(
-        "INSERT OR IGNORE INTO rag_skipped(source, msg_id) VALUES(?, ?)", keys
+        "INSERT OR IGNORE INTO rag_skipped(source, msg_id) SELECT ?, ? "
+        "WHERE NOT EXISTS (SELECT 1 FROM rag_chunks c "
+        "WHERE c.source = ? AND c.msg_id = ?)",
+        [(source, msg_id, source, msg_id) for source, msg_id in keys],
+    )
+    await cursor.close()
+    await db.commit()
+
+
+async def clear_skipped(db: aiosqlite.Connection, keys: list[tuple[str, str]]) -> None:
+    """清除维护复核中已恢复可索引正文的跳过登记。"""
+
+    if not keys:
+        return
+    cursor = await db.executemany(
+        "DELETE FROM rag_skipped WHERE source = ? AND msg_id = ?", keys
+    )
+    await cursor.close()
+    await db.commit()
+
+
+async def delete_chunks(db: aiosqlite.Connection, keys: list[tuple[str, str]]) -> None:
+    """只删除不可索引的历史脏 chunk，正常删除由 gc_orphans 对账处理。"""
+
+    if not keys:
+        return
+    cursor = await db.executemany(
+        "DELETE FROM rag_chunks WHERE source = ? AND msg_id = ?", keys
     )
     await cursor.close()
     await db.commit()
@@ -428,9 +458,11 @@ async def upsert_chunks(
     rows: list[ChunkRow],
     *,
     sender_id_fill_only: bool = False,
+    clear_skipped: bool = False,
 ) -> None:
     """批量 upsert 索引行；回填仅补空身份，实时重处理仍覆盖为最新身份。
 
+    clear_skipped 时清除同名跳过账本，与本批 chunk 写入同进同退。
     失败或取消只回滚本批保存点，保留此前未提交工作，避免无关提交发布半批身份。
     ROLLBACK TO 成功即已丢弃本批，RELEASE 失败也不改变命运；回滚失败但事务
     已结束时，COMMIT 等终态操作已释放保存点，本批也不再可能晚发布。
@@ -477,6 +509,12 @@ async def upsert_chunks(
             ],
         )
         await cursor.close()
+        if clear_skipped:
+            cursor = await db.executemany(
+                "DELETE FROM rag_skipped WHERE source = ? AND msg_id = ?",
+                [(row.source, row.msg_id) for row in rows],
+            )
+            await cursor.close()
         await db.commit()
     except BaseException as error:
         rolled_back = False
@@ -594,7 +632,7 @@ async def gc_orphans(
     类别删除会级联清 raw_messages 但不发事件（最终一致），维护循环与
     reindex 经此对账。embed_db 提供时向量表在专用连接上清理（与核心
     get_embed_db 隔离约定一致；跨连接子查询读的是同库已提交快照，安全）。
-    rag_skipped 一并对账（其宿主 raw 行消失后登记失去意义）。
+    rag_skipped 一并对账（宿主 raw 行消失或已有 chunk 后登记失去意义）。
     返回清理的总行数：先 COUNT 后 DELETE 显式计数——total_changes 差值
     会把共享连接上其它协程的无关写入一并计入，显著夸大返回值。
     """
@@ -636,6 +674,17 @@ async def gc_orphans(
         "SELECT 1 FROM raw_messages r WHERE r.source = rag_skipped.source "
         "AND r.msg_id = rag_skipped.msg_id)"
     )
+    await cursor.close()
+    # 账本只对尚未入索引的行有意义；chunk 的向量齐备时反连接不选它，
+    # 缺向量或换模型时选它是为了补向量，两种情况都不该被账本挡住。
+    # 旧库遗留的 chunk + 账本污染对经此周期对账收敛。
+    indexed_pred_skipped = (
+        " WHERE EXISTS (SELECT 1 FROM rag_chunks c "
+        "WHERE c.source = rag_skipped.source AND c.msg_id = rag_skipped.msg_id)"
+    )
+    row = await fetch_one(db, "SELECT COUNT(*) AS c FROM rag_skipped" + indexed_pred_skipped)
+    removed += int(row["c"]) if row else 0
+    cursor = await db.execute("DELETE FROM rag_skipped" + indexed_pred_skipped)
     await cursor.close()
     await db.commit()
     if embed_db is not None:

@@ -129,12 +129,12 @@ class DedupPlugin(StagePlugin):
                 )
             if dedup_result.is_duplicate:
                 batch.dupes += 1
-                await mark_message_processed(msg.source, msg.msg_id)
+                await mark_message_processed(msg.source, msg.msg_id, msg.content)
                 continue
             item_id = await insert_item(
                 build_item_input(msg, result, title)
             )
-            await mark_message_processed(msg.source, msg.msg_id)
+            await mark_message_processed(msg.source, msg.msg_id, msg.content)
             # 内存同步追加（含预计算向量、图片集合、源名与原文）；向量落库由 after_run 批量完成
             self._engine.add_to_cache(
                 item_id,

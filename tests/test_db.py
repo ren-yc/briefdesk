@@ -18,6 +18,7 @@ import pytest
 from briefdesk import paths
 from briefdesk.config import config
 from briefdesk.db import (
+    EXPECTED_SCHEMA,
     ItemInput,
     ItemRow,
     RawMsgInput,
@@ -1216,8 +1217,8 @@ class TestSessionWatermark:
         # 按会话分组取最早未处理（源隔离，不含 qqflow 的 50）
         assert await get_oldest_unprocessed_by_session("weflow-legacy") == {"g1": 100, "g2": 200}
         # 标记 g1 全部已处理 → g1 不再出现
-        await mark_message_processed("weflow-legacy", "f1")
-        await mark_message_processed("weflow-legacy", "f2")
+        await mark_message_processed("weflow-legacy", "f1", "x")
+        await mark_message_processed("weflow-legacy", "f2", "x")
         assert await get_oldest_unprocessed_by_session("weflow-legacy") == {"g2": 200}
 
     async def test_chunked_queries_span_multiple_batches(self):
@@ -1250,7 +1251,8 @@ class TestSessionWatermark:
         await self.db.commit()
         # 批量标记（含重复项：INSERT OR IGNORE 幂等）；空表 no-op 不抛
         await mark_messages_processed(
-            [("weflow-legacy", "f1"), ("weflow-legacy", "f2"), ("weflow-legacy", "f2")]
+            [("weflow-legacy", "f1", "x"), ("weflow-legacy", "f2", "x"),
+             ("weflow-legacy", "f2", "x")]
         )
         await mark_messages_processed([])
         assert await get_oldest_unprocessed_by_session("weflow-legacy") == {}
@@ -2054,6 +2056,173 @@ class _InMemoryDbTest:
         }
 
 
+class TestEnrichedMessages(_InMemoryDbTest):
+    async def _rows(self, table):
+        async with self.db.execute(
+            f"SELECT * FROM {table} ORDER BY source, msg_id"
+        ) as cursor:
+            return [dict(row) for row in await cursor.fetchall()]
+
+    @pytest.mark.parametrize("has_raw", [False, True], ids=["without-raw", "with-raw"])
+    async def test_mark_message_processed_archives_content_in_one_transaction(self, has_raw):
+        await self.db.execute("PRAGMA foreign_keys = ON")
+        db_patch, embed_patch = self._patch_db()
+        with db_patch, embed_patch:
+            if has_raw:
+                await bulk_insert_raw_messages([
+                    {
+                        "source": "weflow-legacy", "msg_id": "m1", "session_id": "s1",
+                        "group_name": "测试群", "sender_id": "sender-fictional",
+                        "sender_name": "测试发送者", "content": "[图片]", "timestamp": 100,
+                    }
+                ])
+            raw_before = await self._rows("raw_messages")
+            with patch.object(self.db, "commit", wraps=self.db.commit) as commit:
+                await mark_message_processed("weflow-legacy", "m1", "OCR 富化正文")
+            commit.assert_awaited_once()
+            marker = (await self._rows("processed_messages"))[0]
+            archive = (await self._rows("enriched_messages"))[0]
+            assert archive == {
+                "source": "weflow-legacy", "msg_id": "m1", "content": "OCR 富化正文",
+                "created_at": marker["processed_at"],
+            }
+            assert archive["created_at"]
+            await mark_message_processed("weflow-legacy", "m1", "重复处理的新正文")
+        assert await self._rows("enriched_messages") == [archive]
+        assert await self._rows("processed_messages") == [marker]
+        assert await self._rows("raw_messages") == raw_before
+        assert not self.db.in_transaction
+
+    async def test_mark_messages_processed_bulk_archives_content(self):
+        await self.db.execute("PRAGMA foreign_keys = ON")
+        rows = [
+            ("weflow-legacy", "m1", "富化正文"),
+            ("qqflow", "m1", "另一消息源的富化正文"),
+            ("weflow-legacy", "m1", "重复正文不得覆盖快照"),
+        ]
+        db_patch, embed_patch = self._patch_db()
+        with db_patch, embed_patch, patch.object(
+            self.db, "commit", wraps=self.db.commit
+        ) as commit:
+            await mark_messages_processed(rows)
+        commit.assert_awaited_once()
+        archives = await self._rows("enriched_messages")
+        markers = await self._rows("processed_messages")
+        assert [(row["source"], row["msg_id"], row["content"]) for row in archives] == [
+            ("qqflow", "m1", "另一消息源的富化正文"),
+            ("weflow-legacy", "m1", "富化正文"),
+        ]
+        assert len(markers) == len(archives) == 2
+        assert [row["created_at"] for row in archives] == [
+            row["processed_at"] for row in markers
+        ]
+        assert len({row["created_at"] for row in archives}) == 1
+        assert await self._rows("raw_messages") == []
+        assert not self.db.in_transaction
+        with patch("briefdesk.db.get_db", new=AsyncMock()) as get_connection:
+            await mark_messages_processed([])
+        get_connection.assert_not_awaited()
+
+    @pytest.mark.parametrize("bulk", [False, True], ids=["single", "bulk"])
+    @pytest.mark.parametrize(
+        "failure_type", [RuntimeError, asyncio.CancelledError], ids=["error", "cancel"]
+    )
+    async def test_archive_write_rolls_back_with_marker(self, bulk, failure_type):
+        method = "executemany" if bulk else "execute"
+        original_write = getattr(self.db, method)
+
+        async def reject_archive(sql, params=()):
+            if "INSERT OR IGNORE INTO enriched_messages" in sql:
+                raise failure_type("archive write failed")
+            return await original_write(sql, params)
+
+        db_patch, embed_patch = self._patch_db()
+        with (
+            db_patch, embed_patch,
+            patch.object(self.db, method, new=reject_archive),
+            pytest.raises(failure_type, match="archive write failed"),
+        ):
+            if bulk:
+                await mark_messages_processed([
+                    ("weflow-legacy", "m1", "富化正文"),
+                    ("qqflow", "m2", "另一条富化正文"),
+                ])
+            else:
+                await mark_message_processed("weflow-legacy", "m1", "富化正文")
+        assert not self.db.in_transaction
+        await self.db.commit()
+        assert await self._rows("processed_messages") == []
+        assert await self._rows("enriched_messages") == []
+
+    async def test_archive_optional_table_not_in_expected_schema(self):
+        assert "enriched_messages" not in EXPECTED_SCHEMA
+        await validate_schema(self.db)
+        await self.db.execute("DROP TABLE enriched_messages")
+        await self.db.execute(
+            "INSERT INTO processed_messages(source, msg_id, processed_at) "
+            "VALUES ('weflow-legacy', 'legacy', '2026-01-01T00:00:00+00:00')"
+        )
+        await self.db.commit()
+        await validate_schema(self.db)
+        await init_schema(self.db)
+        await init_schema(self.db)
+        await validate_schema(self.db)
+        assert await self._rows("enriched_messages") == []
+        assert (await self._rows("processed_messages"))[0]["msg_id"] == "legacy"
+
+    @pytest.mark.parametrize(
+        "operation", ["delete_items", "keep_raw", "purge_expired_ignored", "delete_category"]
+    )
+    async def test_archive_rows_removed_with_raw(self, operation):
+        db_patch, embed_patch = self._patch_db()
+        with db_patch, embed_patch:
+            category = await insert_category("档案测试类", "测试提示词", "#123ABC")
+            item_ids = [
+                await insert_item(self._item(category["name"], msg_id))
+                for msg_id in ("m1", "m2")
+            ]
+            keys = [("weflow-legacy", "m1"), ("weflow-legacy", "m2"), ("qqflow", "m1")]
+            await bulk_insert_raw_messages([
+                {
+                    "source": source, "msg_id": msg_id, "session_id": "s1",
+                    "group_name": "测试群", "sender_id": "sender-fictional",
+                    "sender_name": "测试发送者", "content": "[图片]", "timestamp": 100,
+                }
+                for source, msg_id in keys
+            ])
+            await mark_messages_processed([
+                (source, msg_id, "富化正文") for source, msg_id in keys
+            ])
+            if operation == "purge_expired_ignored":
+                await self.db.execute(
+                    "UPDATE items SET is_verified = -1, verified_at = ? WHERE category = ?",
+                    ("2000-01-01T00:00:00+00:00", category["name"]),
+                )
+                await self.db.commit()
+            with patch("briefdesk.db._SQL_VARS_CHUNK", 1), patch(
+                "briefdesk.events.event_bus.publish", new=AsyncMock()
+            ):
+                if operation in ("delete_items", "keep_raw"):
+                    assert await delete_items(
+                        item_ids, keep_raw_messages=operation == "keep_raw"
+                    ) == 2
+                elif operation == "purge_expired_ignored":
+                    assert await purge_expired_ignored(24) == 2
+                else:
+                    deleted_category, deleted_ids = await delete_category(
+                        category["id"], purge_items=True
+                    )
+                    assert deleted_category is not None
+                    assert set(deleted_ids) == set(item_ids)
+        expected = set(keys) if operation == "keep_raw" else {("qqflow", "m1")}
+        for table in ("raw_messages", "enriched_messages"):
+            assert {(row["source"], row["msg_id"]) for row in await self._rows(table)} == expected
+        assert {
+            (row["source"], row["msg_id"]) for row in await self._rows("processed_messages")
+        } == set(keys)
+        assert not self.db.in_transaction
+
+
 class TestCategoryRenameSync(_InMemoryDbTest):
     """类别改名必须在同一事务内同步 items.category——否则旧名卡片失联。"""
 
@@ -2098,7 +2267,7 @@ class TestDeleteCategoryPurgeCascade(_InMemoryDbTest):
                     }
                 ]
             )
-            await mark_message_processed("weflow-legacy", "m1")
+            await mark_message_processed("weflow-legacy", "m1", "原文")
             await upsert_embeddings([(item_id, "embed-model", [0.1, 0.2])])
             row, deleted_ids = await delete_category(cat["id"], purge_items=True)
         assert row is not None
@@ -2500,7 +2669,7 @@ class TestAreMessagesProcessedLargeSet(_InMemoryDbTest):
     async def test_1100_processed_ids_all_found(self):
         with patch("briefdesk.db.get_db", new=AsyncMock(return_value=self.db)):
             for i in range(1100):
-                await mark_message_processed("weflow-legacy", f"m{i}")
+                await mark_message_processed("weflow-legacy", f"m{i}", "测试正文")
             got = await are_messages_processed("weflow-legacy", [f"m{i}" for i in range(1100)])
         assert len(got) == 1100
 

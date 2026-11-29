@@ -43,6 +43,8 @@ from briefdesk.plugins.rag.config import RagSettings
 from briefdesk.plugins.rag.db import (
     ChunkRow,
     ChunkWriteOutcomeUnknownError,
+    clear_skipped,
+    delete_chunks,
     ensure_fts,
     ensure_rag_schema,
     fetch_all,
@@ -50,6 +52,7 @@ from briefdesk.plugins.rag.db import (
     fetch_one,
     fts_search,
     gc_orphans,
+    get_meta,
     mark_skipped,
     parse_embedding_rows,
     scope_sql,
@@ -74,6 +77,7 @@ _VEC_MIN_COS = 0.05  # 向量路最低余弦：低于此视为噪声不入融合
 _EMBED_FAIL_BACKOFF_BASE = 60.0  # 回填失败退避基数（秒）
 _EMBED_FAIL_BACKOFF_CAP = 600.0  # 退避封顶（秒）
 _EMBED_SETTLEMENT_TIMEOUT = 5.0
+_SKIPPED_RECHECK_BUDGET = 200
 
 
 def embed_fail_backoff(step: int) -> float:
@@ -95,6 +99,15 @@ def _indexable(content: str) -> bool:
 
     text = content.strip()
     return bool(text) and not PLACEHOLDER_ONLY_RE.match(text)
+
+
+def _pick_backfill_content(*candidates: str) -> str:
+    """按档案 → chunk → raw 的顺序取第一个可索引正文，都不可索引时取第一个非空白正文。"""
+
+    for content in candidates:
+        if _indexable(content):
+            return content
+    return next((content for content in candidates if content.strip()), "")
 
 
 @dataclass
@@ -161,6 +174,7 @@ class RagEngine:
         self._fts_enabled: bool | None = None
         self._schema_ready = False
         self._schema_lock = asyncio.Lock()
+        self._skipped_recheck_cursor: tuple[str, str] | None = None
         # 向量缓存：created_at 水位增量填充；模型切换/行数回退全量重建
         self._vec_model: str | None = None
         self._vec_watermark = ""
@@ -318,7 +332,9 @@ class RagEngine:
             self._vec_unsettled_writes += 1
         outcome_known = True
         try:
-            await upsert_chunks(db, rows, sender_id_fill_only=sender_id_fill_only)
+            await upsert_chunks(
+                db, rows, sender_id_fill_only=sender_id_fill_only, clear_skipped=True
+            )
         except ChunkWriteOutcomeUnknownError:
             outcome_known = False
             raise
@@ -445,24 +461,26 @@ class RagEngine:
             return 0
         model = ai_ports.embed_model_name()
         # 作用域谓词与检索侧共用单源（这里过滤 raw_messages，别名 r）；
-        # NOT EXISTS 排除已登记 skipped 的「永不入索引」行——占位符消息永远
+        # NOT EXISTS 排除已登记 skipped 的无 chunk 占位符行——这些消息持续
         # 满足反连接却永远不被消费，不排除会每轮占满预算窗口，令更早的
         # 真实消息饿死
         scope, scope_params = scope_sql(self.settings.group_only, alias="r")
-        # 内容以既有 chunk 优先：raw_messages 在管道入口（OCR 之前）落库，而实时
-        # 索引写入的是 OCR 增强后的文本；换嵌入模型回填时若用原文覆盖，会把 OCR
-        # 文本从索引里抹掉，纯图片消息的原文还是占位符（_indexable 为假 → 登记
-        # rag_skipped），旧向量永不更新。
+        # 只按来源优先会让一次 OCR 失败的档案遮蔽更早成功写入的 chunk 正文，
+        # 把可索引行误判为占位符；三个来源分别读取，按可索引性择优。
         sql = (
             "SELECT r.source, r.msg_id, r.session_id, r.group_name, "
             "r.sender_name, r.sender_id, r.timestamp AS msg_time, "
-            "COALESCE(c.content, r.content) AS content "
+            "a.content AS archived_content, c.content AS chunk_content, "
+            "r.content AS raw_content "
             "FROM raw_messages r "
+            "LEFT JOIN enriched_messages a ON a.source = r.source AND a.msg_id = r.msg_id "
             "LEFT JOIN rag_chunks c ON c.source = r.source AND c.msg_id = r.msg_id "
             "LEFT JOIN rag_chunk_embeddings e ON e.source = r.source "
             "AND e.msg_id = r.msg_id "
             "WHERE (c.msg_id IS NULL OR e.msg_id IS NULL OR e.model <> ?)"
-            " AND trim(COALESCE(c.content, r.content), ' ' || char(9)) <> ''"
+            " AND (trim(COALESCE(a.content, ''), ' ' || char(9)) <> ''"
+            " OR trim(COALESCE(c.content, ''), ' ' || char(9)) <> ''"
+            " OR trim(COALESCE(r.content, ''), ' ' || char(9)) <> '')"
             " AND NOT EXISTS (SELECT 1 FROM rag_skipped k "
             "WHERE k.source = r.source AND k.msg_id = r.msg_id)"
             + scope
@@ -475,29 +493,38 @@ class RagEngine:
         sql += " ORDER BY r.timestamp DESC LIMIT ?"
         params.append(self.settings.backfill_budget_per_cycle)
         raw_rows = await fetch_all(db, sql, params)
-        rows = [
-            ChunkRow(
-                source=r["source"], msg_id=r["msg_id"],
-                session_id=r["session_id"], group_name=r["group_name"],
-                sender_name=r["sender_name"], msg_time=r["msg_time"],
-                content=r["content"], sender_id=r["sender_id"],
+        rows: list[ChunkRow] = []
+        skipped_keys: list[tuple[str, str]] = []
+        unindexable_chunk_keys: list[tuple[str, str]] = []
+        for raw_row in raw_rows:
+            content = _pick_backfill_content(
+                raw_row["archived_content"] or "",
+                raw_row["chunk_content"] or "",
+                raw_row["raw_content"] or "",
             )
-            for r in raw_rows
-            if _indexable(r["content"])
-        ]
-        # 被过滤的「永不入索引」行登记 skipped（消费一次即永久出队）。
+            if _indexable(content):
+                rows.append(ChunkRow(
+                    source=raw_row["source"], msg_id=raw_row["msg_id"],
+                    session_id=raw_row["session_id"], group_name=raw_row["group_name"],
+                    sender_name=raw_row["sender_name"], msg_time=raw_row["msg_time"],
+                    content=content, sender_id=raw_row["sender_id"],
+                ))
+            else:
+                skipped_keys.append((raw_row["source"], raw_row["msg_id"]))
+                if raw_row["chunk_content"] is not None:
+                    unindexable_chunk_keys.append((raw_row["source"], raw_row["msg_id"]))
+        # 无可索引正文的行登记 skipped（无 chunk 时出队，正文入索引即清账）。
         # 登记 commit 与落库同持存储锁，此处仅计算键。
-        skipped_keys = [
-            (r["source"], r["msg_id"])
-            for r in raw_rows
-            if not _indexable(r["content"])
-        ]
         if not rows:
             async with storage_lock:
+                await self._drop_unindexable_chunks(db, unindexable_chunk_keys)
                 await mark_skipped(db, skipped_keys)
             return len(skipped_keys)
         # 分批嵌入 + 逐批数量守卫：供应商短返回时截断到已对齐前缀，
         # 防错位向量静默落库（反连接无法纠正的错误数据）
+        # 锁外嵌入期间实时批次仍可改写 chunk，回填随后写回旧正文与自洽向量；
+        # 可索引档案是不可变权威，既有竞态限于无档案的未处理重试窗口，
+        # 此处只修正文择优与账本失效，不扩展既有正文并发写入契约。
         vectors: list[list[float]] = []
         failed = False
         batch_size = self.settings.backfill_batch
@@ -521,6 +548,7 @@ class RagEngine:
         # 其余行仍入 chunks（反连接下轮按缺向量重新选回）
         paired = min(len(vectors), len(rows))
         async with storage_lock:
+            await self._drop_unindexable_chunks(db, unindexable_chunk_keys)
             if skipped_keys:
                 await mark_skipped(db, skipped_keys)
             await self._persist_chunks(
@@ -536,6 +564,66 @@ class RagEngine:
         return len(rows)
 
     # ------------------------------------------------------------ 维护循环 --
+
+    async def _drop_unindexable_chunks(
+        self, db: aiosqlite.Connection, keys: list[tuple[str, str]]
+    ) -> None:
+        """持 storage_lock 清理脏 chunk 与 FTS，向量留给 gc_orphans。"""
+
+        # 不可索引的旧 chunk 会阻止账本登记，反复占用预算令维护循环无法排空。
+        if not keys:
+            return
+        # 锁外快照可能与实时写入交错，删除判据必须在持锁后按当前正文复核；
+        # 否则会删掉已经恢复可索引的 chunk，并让该键被跳过账本挡住。
+        placeholders = ", ".join("(?, ?)" for _ in keys)
+        rows = await fetch_all(
+            db,
+            "SELECT source, msg_id, content FROM rag_chunks "
+            f"WHERE (source, msg_id) IN (VALUES {placeholders})",
+            [value for key in keys for value in key],
+        )
+        keys = [(row["source"], row["msg_id"]) for row in rows if not _indexable(row["content"])]
+        if not keys:
+            return
+        await delete_chunks(db, keys)
+        if await get_meta(db, "fts_tokenizer"):
+            cursor = await db.executemany(
+                "DELETE FROM rag_fts WHERE source = ? AND msg_id = ?", keys
+            )
+            await cursor.close()
+            await db.commit()
+        logger.warning("rag: 回填清理不可索引的历史 chunk %d 行", len(keys))
+
+    async def _recover_skipped_with_content(self, db: aiosqlite.Connection) -> int:
+        """限额复核无 chunk 的跳过登记，仅为可索引档案重新开放回填。"""
+
+        # 档案与 raw 相同的占位符不再取出，避免反复占用复核窗口；
+        # 与 raw 不同仍可能是占位符，删除前必须复用 _indexable 判定。
+        # 固定窗口会被不可索引的档案永久占满，按稳定键轮转才能复核后续候选。
+        sql = (
+            "SELECT k.source, k.msg_id, a.content FROM rag_skipped k "
+            "JOIN enriched_messages a ON a.source = k.source AND a.msg_id = k.msg_id "
+            "WHERE NOT EXISTS (SELECT 1 FROM rag_chunks c "
+            "WHERE c.source = k.source AND c.msg_id = k.msg_id) "
+            "AND trim(a.content) <> '' "
+            "AND trim(a.content) <> trim(COALESCE(("
+            "SELECT r.content FROM raw_messages r "
+            "WHERE r.source = k.source AND r.msg_id = k.msg_id), '')) "
+        )
+        params: list[object] = []
+        if self._skipped_recheck_cursor is not None:
+            sql += "AND (k.source, k.msg_id) > (?, ?) "
+            params.extend(self._skipped_recheck_cursor)
+        sql += "ORDER BY k.source, k.msg_id LIMIT ?"
+        params.append(_SKIPPED_RECHECK_BUDGET)
+        rows = await fetch_all(db, sql, params)
+        keys = [(row["source"], row["msg_id"]) for row in rows if _indexable(row["content"])]
+        await clear_skipped(db, keys)
+        self._skipped_recheck_cursor = (
+            (rows[-1]["source"], rows[-1]["msg_id"])
+            if len(rows) == _SKIPPED_RECHECK_BUDGET else None
+        )
+        return len(keys)
 
     async def maintenance_gc(self) -> int:
         """孤儿对账：chunks/FTS 在主连接清，向量在专用连接清。
@@ -557,9 +645,14 @@ class RagEngine:
             # 等锁期间可能刚退役：拿到锁不等于连接已收尾
             self._raise_if_retired()
             removed = await gc_orphans(db, edb)
+            # 维护循环先排空回填再 GC；清账后下一维护周期会选中档案正文。
+            # 重启或实时 chunk 写入失败留下的跳过登记由此恢复，无须重处理消息。
+            recovered = await self._recover_skipped_with_content(db)
         if removed:
             logger.info("rag: GC 清理孤儿索引 %d 行", removed)
-        return removed
+        if recovered:
+            logger.info("rag: GC 恢复可索引档案的跳过登记 %d 行", recovered)
+        return removed + recovered
 
     async def warm_vectors(self, force_full: bool = False) -> None:
         """填充/刷新向量缓存；force_full 用于维护周期整表重扫（覆盖删除）。

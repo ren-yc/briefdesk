@@ -1040,6 +1040,19 @@ async def init_schema(db: aiosqlite.Connection) -> None:
         )
     """)
 
+    # raw_messages 保存 OCR 前的原文，索引重建需要处理时的富化正文快照。
+    # 可选表不进 EXPECTED_SCHEMA：旧库启动先严格校验，缺表不能被拦成 FATAL。
+    # 不加外键：测试、隔离基准或插件可能标记尚未落 raw 的消息。
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS enriched_messages (
+            source     TEXT NOT NULL,
+            msg_id     TEXT NOT NULL,
+            content    TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (source, msg_id)
+        )
+    """)
+
     await _seed_default_categories(db)
     await _backfill_default_categories(db)
     await _migrate_activity_notice_prompt(db)
@@ -1530,12 +1543,12 @@ async def update_items_verify(ids: list[str], verified: int) -> int:
 
 
 async def delete_items(ids: list[str], *, keep_raw_messages: bool = False) -> int:
-    """批量删除卡片：item_embeddings → (raw_messages) → items（单事务）。
+    """批量删除卡片：item_embeddings → (raw_messages/档案) → items（单事务）。
 
     raw_messages 先于 items 删除（子查询依赖 items 中尚未删除的行）；
     保留 processed_messages，避免消息在回填窗口内被重新处理
     （同 purge_expired_ignored / delete_category）。
-    keep_raw_messages=True 时保留原文行：会话合并吸收的片段卡仍属于
+    keep_raw_messages=True 时保留原文与档案行：会话合并吸收的片段卡仍属于
     对话上下文（/api/context 引用展示），与闲聊消息的 raw 行保留语义一致。
     返回删除的卡片数。
     """
@@ -1554,6 +1567,14 @@ async def delete_items(ids: list[str], *, keep_raw_messages: bool = False) -> in
             await _execute_chunked(
                 db,
                 "DELETE FROM raw_messages WHERE (source, msg_id) IN ("
+                "SELECT source, source_msg_id FROM items WHERE id IN ({placeholders}))",
+                ids,
+                chunk_size=_SQL_VARS_CHUNK,
+                fetch=False,
+            )
+            await _execute_chunked(
+                db,
+                "DELETE FROM enriched_messages WHERE (source, msg_id) IN ("
                 "SELECT source, source_msg_id FROM items WHERE id IN ({placeholders}))",
                 ids,
                 chunk_size=_SQL_VARS_CHUNK,
@@ -1966,10 +1987,10 @@ async def get_subject_count(subject: str) -> int:
 
 
 async def purge_expired_ignored(expiry_hours: int) -> int:
-    """删除被忽略超过 expiry_hours 的条目（items 及对应 raw_messages）。
+    """删除被忽略超过 expiry_hours 的条目（items 及对应 raw_messages/档案）。
 
     保留 processed_messages：避免同一条消息在回填窗口内被重新处理、重新入库。
-    先删 raw_messages（子查询依赖 items 中尚未删除的行），再删 items。
+    先删 raw_messages 与档案（子查询依赖 items 中尚未删除的行），再删 items。
     注：verified_at 为 NULL 的旧行（迁移前入库）不匹配任何比较，不会被清理。
     """
     db = await get_db()
@@ -1994,6 +2015,12 @@ async def purge_expired_ignored(expiry_hours: int) -> int:
         )
         await db.execute(
             "DELETE FROM raw_messages WHERE (source, msg_id) IN ("
+            "SELECT source, source_msg_id FROM items WHERE is_verified = -1 AND verified_at <= ?"
+            ")",
+            (cutoff,),
+        )
+        await db.execute(
+            "DELETE FROM enriched_messages WHERE (source, msg_id) IN ("
             "SELECT source, source_msg_id FROM items WHERE is_verified = -1 AND verified_at <= ?"
             ")",
             (cutoff,),
@@ -2039,19 +2066,30 @@ async def are_messages_processed(source: str, msg_ids: list[str]) -> set[str]:
     return {row["msg_id"] for row in rows}
 
 
-async def mark_message_processed(source: str, msg_id: str) -> None:
+async def mark_message_processed(source: str, msg_id: str, content: str) -> None:
+    """标记与富化正文档案必须同进同退，只提交一次。
+
+    两条语句不同事务会留下「标记为已处理但没有档案」的消息，索引重建时
+    只能退回 OCR 前的原文，处理时的 OCR 文本永久丢失。
+    """
     db = await get_db()
     now = datetime.now(UTC).isoformat()
-    await db.execute(
-        "INSERT OR IGNORE INTO processed_messages (source, msg_id, processed_at) VALUES (?, ?, ?)",
-        (source, msg_id, now),
-    )
-    await db.commit()
+    async with atomic_transaction(db):
+        await db.execute(
+            "INSERT OR IGNORE INTO processed_messages (source, msg_id, processed_at) VALUES (?, ?, ?)",
+            (source, msg_id, now),
+        )
+        await db.execute(
+            "INSERT OR IGNORE INTO enriched_messages (source, msg_id, content, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (source, msg_id, content, now),
+        )
 
 
-async def mark_messages_processed(rows: list[tuple[str, str]]) -> None:
-    """批量标记已处理（闲聊跳过路径）：executemany + 单次 commit，入参
-    [(source, msg_id)]。
+async def mark_messages_processed(rows: list[tuple[str, str, str]]) -> None:
+    """批量标记已处理并保存富化正文档案（闲聊跳过路径），入参
+    [(source, msg_id, content)]。两次 executemany 同事务、单次 commit，
+    失败或取消时标记与档案一起回滚，避免已处理消息在索引重建时丢失 OCR 文本。
 
     逐条 commit 在大回填时每条一次 fsync（Windows NTFS 单次 5-20ms，数千
     条串行拉长存储锁窗口、阻塞实时批）；INSERT OR IGNORE 幂等，与逐条
@@ -2061,12 +2099,18 @@ async def mark_messages_processed(rows: list[tuple[str, str]]) -> None:
         return
     db = await get_db()
     now = datetime.now(UTC).isoformat()
-    cursor = await db.executemany(
-        "INSERT OR IGNORE INTO processed_messages (source, msg_id, processed_at) VALUES (?, ?, ?)",
-        [(source, msg_id, now) for source, msg_id in rows],
-    )
-    await cursor.close()
-    await db.commit()
+    async with atomic_transaction(db):
+        cursor = await db.executemany(
+            "INSERT OR IGNORE INTO processed_messages (source, msg_id, processed_at) VALUES (?, ?, ?)",
+            [(source, msg_id, now) for source, msg_id, _content in rows],
+        )
+        await cursor.close()
+        cursor = await db.executemany(
+            "INSERT OR IGNORE INTO enriched_messages (source, msg_id, content, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            [(source, msg_id, content, now) for source, msg_id, content in rows],
+        )
+        await cursor.close()
 
 
 # ── 会话水位（增量轮询）──
@@ -2365,7 +2409,7 @@ async def delete_category(
     """删除类别；返回 (被删行, 级联删除的 item_id 列表)。
 
     purge_items=True 时级联删除该类别全部卡片：顺序为 item_embeddings →
-    raw_messages → items → categories（item_embeddings 无外键须显式删；
+    raw_messages → enriched_messages → items → categories（无外键表须显式删；
     raw 先于 items，因子查询依赖 items 中尚未删除的行）。不动
     processed_messages，避免消息在回填窗口内被重新处理（同 purge_expired_ignored）。
     """
@@ -2395,6 +2439,14 @@ async def delete_category(
                 await _execute_chunked(
                     db,
                     "DELETE FROM raw_messages WHERE (source, msg_id) IN ("
+                    "SELECT source, source_msg_id FROM items WHERE id IN ({placeholders}))",
+                    deleted_ids,
+                    chunk_size=_SQL_VARS_CHUNK,
+                    fetch=False,
+                )
+                await _execute_chunked(
+                    db,
+                    "DELETE FROM enriched_messages WHERE (source, msg_id) IN ("
                     "SELECT source, source_msg_id FROM items WHERE id IN ({placeholders}))",
                     deleted_ids,
                     chunk_size=_SQL_VARS_CHUNK,

@@ -28,6 +28,9 @@
 
 ### 修复
 
+- RAG 回填删除不可索引的历史脏 chunk 与可选 FTS 行，再登记跳过账本，让维护循环排空并推进到更早的真实消息；档案复核按稳定键轮转，避免不可索引的档案永久占满窗口、饿死后续可恢复行。脏 chunk 的删除判据在持锁后按当前正文复核，锁外快照只用于挑候选，避免误删实时管道已恢复的 chunk 与 FTS、再被跳过账本阻断。回归：`test_backfill_drops_unindexable_chunk_and_drains`、`test_skipped_recheck_rotates_through_stuck_window`、`test_backfill_keeps_chunk_recovered_during_embed_wait`、`test_drop_unindexable_chunks_rechecks_current_content`。
+- 富化正文档案与 processed 标记同事务保存，RAG 回填按可索引性从档案 → chunk → raw 择优，不让 OCR 失败的占位符档案遮蔽已有富化正文；可用档案在 chunk 丢失时仍能恢复 OCR 正文，保留 raw 写入语义，删除 raw 时同步清理档案。回归：`test_archive_write_rolls_back_with_marker`、`test_backfill_prefers_archived_content_over_raw`、`test_backfill_prefers_indexable_chunk_over_placeholder_archive`、`test_backfill_falls_back_to_chunk_then_raw`、`test_dedup_marking_archives_enriched_content`、`test_archive_rows_removed_with_raw`。
+- RAG 跳过账本只登记尚无 chunk 的占位符，chunk 落库时同保存点清除同名账本；GC 周期复核清除已有 chunk 的旧登记，以及无 chunk 但档案已恢复可索引正文的登记，修复实时写入失败或重启后账本永久阻断回填、模型切换重嵌的问题。仍不可索引的占位符继续只占一次预算窗口。回归：`test_mark_skipped_keeps_keys_with_existing_chunks`、`test_skip_ledger_cleared_when_realtime_indexes`、`test_upsert_chunks_skip_cleanup_rolls_back`、`test_backfill_skips_placeholder_without_archive`、`test_gc_prunes_skipped_when_chunk_exists`、`test_gc_recovers_skipped_when_archive_is_indexable`、`test_gc_keeps_skipped_for_placeholder_archive`。
 - 源侧透传的异常时间戳不再进入前端属性插值：`InternalMessage` 构造即把非 int（含 bool）时间戳归 0，堵住字符串时间戳经 SQLite 宽类型落库、再被分组模板插进 `data-msgtime` 属性的路径；三处分组模板的时间戳属性与单卡口径统一走 `escAttr`。回归：`InternalMessageTimestampCoercionTest`。
 - 别名还原不再把一个人换成另一个人：本请求已写回过的显示名整体受保护，落在其中的片段不再被当成别名二次替换。回归：`test_produced_display_name_is_never_reinterpreted`、`test_protected_display_name_survives_inside_sentence`。
 - 注册表读取失败不再被当成「文件不存在」而静默重建：需要读写注册表时，损坏、缺盐与版本不支持会拒绝出站，避免一次重盐让历史化名永久失效。回归：`test_read_registry_rejects_non_alias_values`、`test_version_error_does_not_echo_value`。
