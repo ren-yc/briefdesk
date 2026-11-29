@@ -73,11 +73,24 @@ def _require_engine() -> RagEngine:
     return engine
 
 
+def _require_active_engine() -> RagEngine:
+    """问答与索引维护只在引擎未退役时放行。
+
+    退役表示坏向量清理的结算没能确认共享嵌入连接已收尾，继续读写会发布
+    未决删除；恢复路径只有重启应用，所以这里给出重启提示而不是重试建议。
+    """
+
+    engine = _require_engine()
+    if engine.embed_settlement_failed:
+        raise HTTPException(503, "rag 索引收尾失败，引擎已退役，请重启应用后重试")
+    return engine
+
+
 @router.post("/api/rag/ask", response_model=AskResponse)
 async def rag_ask(req: AskRequest) -> AskResponse:
     """检索式问答：带原文引用、低置信诚实拒答。"""
 
-    engine = _require_engine()
+    engine = _require_active_engine()
     # question 已由 _question_not_blank 校验器 strip 过，无需再 strip
     result = await engine.ask(req.question, req.session_id, req.history)
     return AskResponse(
@@ -89,7 +102,7 @@ async def rag_ask(req: AskRequest) -> AskResponse:
 
 @router.get("/api/rag/status")
 async def rag_status() -> dict:
-    """索引状态：条数/嵌入模型/FTS 可用性/回填窗口。"""
+    """索引状态：条数/嵌入模型/FTS 可用性/回填窗口；退役时报不可用。"""
 
     engine = _require_engine()
     db = await get_db()
@@ -100,7 +113,7 @@ async def rag_status() -> dict:
         "fts_tokenizer": st["fts_tokenizer"],
         "model": ai_ports.embed_model_name(),
         "backfill_days": engine.settings.backfill_days,
-        "available": True,
+        "available": not engine.embed_settlement_failed,
     }
 
 
@@ -108,7 +121,7 @@ async def rag_status() -> dict:
 async def rag_reindex() -> dict:
     """孤儿对账清理（GC）并触发新一轮补齐回填（有界、可续跑）。"""
 
-    engine = _require_engine()
+    engine = _require_active_engine()
     removed = await engine.maintenance_gc()
     kicked = engine.request_backfill()
     return {"removed": removed, "kicked": kicked}

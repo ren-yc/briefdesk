@@ -523,6 +523,31 @@ def get_embed_lock() -> asyncio.Lock:
 
     return _embed_lock
 
+# 共享嵌入连接的未确认终态：坏向量清理的结算没能确认连接已收尾时置位，
+# 队列里可能仍有未执行的 DELETE 或 COMMIT。此后所有使用者都必须失败关闭，
+# 恢复只有重启应用；判定集中在这里，避免各插件各自漏判。
+_embed_connection_unresolved = False
+
+
+def mark_embed_connection_unresolved() -> None:
+    """标记共享嵌入连接状态未确认（只进不退，重启才恢复）。"""
+
+    global _embed_connection_unresolved
+    _embed_connection_unresolved = True
+
+
+def embed_connection_unresolved() -> bool:
+    """共享嵌入连接是否已进入未确认终态。"""
+
+    return _embed_connection_unresolved
+
+
+def _require_embed_connection_usable() -> None:
+    if _embed_connection_unresolved:
+        raise RuntimeError(
+            "共享嵌入连接状态未确认（坏向量清理结算失败），请重启应用"
+        )
+
 
 async def get_embed_db() -> aiosqlite.Connection:
     """向量持久化专用连接（与主连接隔离，WAL + busy_timeout）。
@@ -543,6 +568,7 @@ async def get_embed_db() -> aiosqlite.Connection:
     表结构用 init_schema 幂等补建（同文件，正常启动时主连接已建好）。
     """
     global _embed_db
+    _require_embed_connection_usable()
     if _db_closed:
         # 关闭后拒绝重建，与主连接同口径
         raise RuntimeError("数据库已关闭（应用退出中），拒绝重建连接")
@@ -2644,8 +2670,11 @@ async def load_embeddings(model: str) -> dict[str, list[float]]:
     走向量专用连接并用 _embed_lock 串行（连接与锁的动机见 get_embed_db）：
     不占用主连接，也不与向量写入交错产生活动语句。
     """
+    _require_embed_connection_usable()
     db = await get_embed_db()
     async with _embed_lock:
+        # 等锁期间可能刚置位：拿到锁不等于连接已收尾
+        _require_embed_connection_usable()
         rows = await _fetchall(
             db,
             "SELECT item_id, embedding FROM item_embeddings WHERE model = ?",
@@ -2666,6 +2695,7 @@ async def upsert_embeddings(rows: list[tuple[str, str, list[float]]]) -> None:
     """
     if not rows:
         return
+    _require_embed_connection_usable()
     db = await get_embed_db()
     now = datetime.now(UTC).isoformat()
     params = [
@@ -2673,6 +2703,8 @@ async def upsert_embeddings(rows: list[tuple[str, str, list[float]]]) -> None:
     ]
     for attempt in range(3):
         async with _embed_lock:
+            # 拿到锁后复查：等锁期间 RAG 可能已退役并置位
+            _require_embed_connection_usable()
             cursor = await db.executemany(
                 "INSERT OR REPLACE INTO item_embeddings "
                 "(item_id, model, embedding, created_at) VALUES (?, ?, ?, ?)",

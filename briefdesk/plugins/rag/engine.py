@@ -31,7 +31,13 @@ import numpy as np
 
 from briefdesk import ai_ports
 from briefdesk.config import config
-from briefdesk.db import get_db, get_embed_db, get_embed_lock, storage_lock
+from briefdesk.db import (
+    get_db,
+    get_embed_db,
+    get_embed_lock,
+    mark_embed_connection_unresolved,
+    storage_lock,
+)
 from briefdesk.masking import PLACEHOLDER_ONLY_RE
 from briefdesk.plugins.rag.config import RagSettings
 from briefdesk.plugins.rag.db import (
@@ -67,6 +73,7 @@ _RRF_K = 60  # RRF 平滑常数（论文默认，抑制单路名次噪声）
 _VEC_MIN_COS = 0.05  # 向量路最低余弦：低于此视为噪声不入融合
 _EMBED_FAIL_BACKOFF_BASE = 60.0  # 回填失败退避基数（秒）
 _EMBED_FAIL_BACKOFF_CAP = 600.0  # 退避封顶（秒）
+_EMBED_SETTLEMENT_TIMEOUT = 5.0
 
 
 def embed_fail_backoff(step: int) -> float:
@@ -159,6 +166,9 @@ class RagEngine:
         self._vec_watermark = ""
         self._vec_count_seen = 0
         self._vec_full_retry = False
+        # 退役表示清理事务无法确认收尾，继续读共享连接会发布未决删除；
+        # 清缓存或 teardown 不能恢复它，共享连接不可假定安全，必须重启应用。
+        self._embed_settle_failed = False
         self._vec_invalidations = 0
         self._vec_applied_invalidations = 0
         self._vec_unsettled_writes = 0
@@ -180,6 +190,30 @@ class RagEngine:
     @property
     def _vec_cache_dirty(self) -> bool:
         return self._vec_applied_invalidations != self._vec_invalidations
+
+    @property
+    def embed_settlement_failed(self) -> bool:
+        """退役标志：坏向量清理结算失败后共享嵌入连接不可假定安全。
+
+        只读给路由层做可见性（状态接口报不可用、问答与索引维护停止），
+        恢复方式是重启应用而不是原地清标志。
+        """
+
+        return self._embed_settle_failed
+
+    def _raise_if_retired(self) -> None:
+        """退役后拒绝共享嵌入连接上的读写，连接状态尚未确认。
+
+        调用点覆盖缓存刷新、孤儿对账与回填：只挡路由层挡不住维护循环，
+        它同样在这条连接上删除并提交，会把未决删除发布出去。连接级标记
+        由退役时置位，去重等其它使用者的写入与读取也一并失败关闭。
+        """
+
+        if self._embed_settle_failed:
+            raise RuntimeError(
+                "RAG 引擎已退役：坏向量清理事务收尾失败，"
+                "共享嵌入连接不可假定安全，请重启应用"
+            )
 
     async def teardown(self) -> None:
         self._vec_entries.clear()
@@ -262,6 +296,12 @@ class RagEngine:
         backfill_step 自行持锁）；本方法对共享 embed 连接的写统一持
         db.get_embed_lock()——dedup 的向量落库共用同一条连接，语句级互斥
         防止一方的 commit 把另一方未完成的批量写入提前提交。
+
+        退役后本方法只跳过向量：共享嵌入连接状态未确认，继续写可能把未决删除
+        一并提交；但 chunks 与 FTS 必须照常落库，因为 raw_messages 存的是 OCR
+        之前的文本，丢掉这批写入会让纯图片消息在重启后只剩占位符可索引。
+        跳过向量不会形成无退避的重跑，回填在退役态直接拒绝（见 backfill_step），
+        缺失向量由重启后的回填补齐。
         """
         # 缓存成员关系既不能证明行是全新的，也不能证明 SQL 中尚无此行；
         # 按缓存状态筛选只是猜缓存没有的答案，每种猜法都会留下缺口。
@@ -289,9 +329,23 @@ class RagEngine:
             await sync_fts(db, rows)
         if not emb_items:
             return False
+        if self._embed_settle_failed:
+            # 退役后不碰共享连接，但富化文本必须落库：raw 存的是 OCR 前的
+            # 文本，这里跳过 chunks 会让纯图片消息在重启后只剩占位符可索引。
+            logger.warning(
+                "rag: 引擎已退役，本批 %d 条向量留待重启后回填", len(emb_items)
+            )
+            return False
         now_iso = datetime.now(UTC).isoformat(timespec="seconds")
         edb = await self._embed_factory()
         async with get_embed_lock():
+            # 等锁期间可能刚退役：拿到锁不等于连接已收尾
+            if self._embed_settle_failed:
+                logger.warning(
+                    "rag: 等待嵌入锁期间引擎退役，本批 %d 条向量留待回填",
+                    len(emb_items),
+                )
+                return False
             await upsert_embeddings(edb, emb_items, emb_vecs, model, now_iso)
         return True
 
@@ -382,6 +436,9 @@ class RagEngine:
         """
 
         self.last_cycle_embed_failed = False
+        # 退役态直接拒绝：缺向量的行会被反连接每轮重新选中，继续跑就是
+        # 无退避的重复消费；重启后由首轮回填补齐。
+        self._raise_if_retired()
         # 先建表再判 days=0：维护循环在全新库上也要能安全空转（GC/预热依赖表）
         db = await self._ensure_db_ready()
         if self.settings.backfill_days == 0:
@@ -488,11 +545,17 @@ class RagEngine:
         主连接上的 DELETE+commit 若与管道/删除路径的隐式多语句事务交叉，
         会把对方半程写入提前提交；embed 锁的必要性：
         gc_orphans 直接在专用连接上写而不自持锁，互斥须由调用方给出。
+
+        退役后直接拒绝：对账同样在共享连接上删除并提交，未决删除可能随这次
+        提交一起发布；缺失的对账在重启后的首轮维护补齐。
         """
 
+        self._raise_if_retired()
         db = await self._db_factory()
         edb = await self._embed_factory()
         async with storage_lock, get_embed_lock():
+            # 等锁期间可能刚退役：拿到锁不等于连接已收尾
+            self._raise_if_retired()
             removed = await gc_orphans(db, edb)
         if removed:
             logger.info("rag: GC 清理孤儿索引 %d 行", removed)
@@ -542,6 +605,7 @@ class RagEngine:
         )
 
     async def _refresh_vector_cache(self, *, force_full: bool = False) -> None:
+        self._raise_if_retired()
         # 首个 await 前同时捕获世代与收尾状态，未收尾写入及刷新中的新登记
         # 不能随旧快照消账；退出时不重读收尾计数。
         invalidations = self._vec_invalidations
@@ -655,7 +719,8 @@ class RagEngine:
         if bad_rows:
             deleted_keys = await self._delete_bad_embeddings(edb, bad_rows)
             # 只逐出实际删除的 key，且到矩阵重组之间不再 await，保证删除失败
-            # 或取消时保留原缓存与矩阵；坏 key 仍在 fetched_keys 中，
+            # 或取消且版本仍在库中时保留原缓存与矩阵；异常收尾由清理方法
+            # 回读已提交版本，逐出消失版本并重组矩阵。坏 key 仍在 fetched_keys 中，
             # 仅差集裁剪会让已删除向量继续检索，补行抵消计数回退也不会自愈。
             # 被实时替换的行保留缓存；同模型同水位替换靠 >= 增量拾取，
             # 换模型时清缓存重读，不能被旧快照提前逐出或删除新行。
@@ -687,26 +752,178 @@ class RagEngine:
                 self._vec_applied_invalidations, invalidations
             )
 
-    @staticmethod
     async def _delete_bad_embeddings(
-        edb: aiosqlite.Connection, bad_rows: list[tuple[str, str, str, str, str]]
+        self, edb: aiosqlite.Connection,
+        bad_rows: list[tuple[str, str, str, str, str]],
     ) -> set[tuple[str, str]]:
         # SQL 快照释放锁后，工作线程解析期间同 key 可被 ON CONFLICT 替换；
         # 冲突更新也改写 model，必须匹配模型、时间戳与向量原文的完整版本；
         # 否则同秒同载荷仅换模型的新行也会被误删，新模型刷新将缺失向量。
-        # 持共享 embed 连接互斥锁（commit 不与 dedup 的批量写交错）。
+        # 清理独占共享嵌入连接的事务，提交或回滚必须在锁内收尾；否则遗留
+        # 写锁会阻塞主连接，下一次刷新还可能读到尚未提交的删除。
         deleted_keys: set[tuple[str, str]] = set()
         async with get_embed_lock():
-            for row in bad_rows:
-                cursor = await edb.execute(
-                    "DELETE FROM rag_chunk_embeddings WHERE source = ? AND msg_id = ? "
-                    "AND model = ? AND created_at = ? AND embedding = ?",
-                    row,
-                )
-                if cursor.rowcount > 0:
-                    deleted_keys.add((row[0], row[1]))
-                await cursor.close()
-            await edb.commit()
+            try:
+                for row in bad_rows:
+                    cursor = await edb.execute(
+                        "DELETE FROM rag_chunk_embeddings WHERE source = ? AND msg_id = ? "
+                        "AND model = ? AND created_at = ? AND embedding = ?",
+                        row,
+                    )
+                    if cursor.rowcount > 0:
+                        deleted_keys.add((row[0], row[1]))
+                    await cursor.close()
+                await edb.commit()
+            except BaseException:
+                # 排队语句是否真的执行过只有收尾任务跑完才能确认：工作线程
+                # 卡住时 DELETE 可能已入队却从未执行，此时 in_transaction
+                # 读到的仍是旧状态（假），据此宣告安全交接会把未决删除放行。
+                drain_confirmed = False
+
+                async def settle_statements() -> None:
+                    nonlocal drain_confirmed
+                    # aiosqlite 取消等待不撤回已排队的 COMMIT；同连接查询先
+                    # 排空此前操作，再在锁内结束仍打开的事务，不能交给下一位
+                    # 锁持有者回滚，也不能让它读到尚未提交的删除。
+                    cursor = await edb.execute("SELECT 1")
+                    await cursor.close()
+                    if edb.in_transaction:
+                        await edb.rollback()
+                    if edb.in_transaction:
+                        raise RuntimeError("坏向量清理回滚后事务仍未结束")
+                    # 同连接查询返回且事务已结束，才证明此前排队的 DELETE 与
+                    # COMMIT 都已执行完；取消或超时都会跳过这里。
+                    drain_confirmed = True
+                    # 事务结束也可能是 SQLite 自动回滚，rowcount 只说明执行过
+                    # DELETE，不证明提交；逐键回读完整版本的已提交状态，替换
+                    # 后的旧版本也须逐出，新向量由下一次增量刷新拾取。
+                    gone_keys: set[tuple[str, str]] = set()
+                    for row in bad_rows:
+                        count = await fetch_one(
+                            edb,
+                            "SELECT COUNT(*) AS c FROM rag_chunk_embeddings "
+                            "WHERE source = ? AND msg_id = ? AND model = ? "
+                            "AND created_at = ? AND embedding = ?",
+                            row,
+                        )
+                        if count is None:
+                            raise RuntimeError("坏向量版本查询未返回计数")
+                        if count["c"] == 0:
+                            gone_keys.add((row[0], row[1]))
+                    if gone_keys:
+                        # 所有回读完成后才同步逐出并只重组一次，中间不 await，
+                        # 避免检索看到缓存与矩阵分别属于不同的已提交状态。
+                        for key in gone_keys:
+                            self._vec_entries.pop(key, None)
+                        self._rebuild_matrix()
+
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + _EMBED_SETTLEMENT_TIMEOUT
+                settlement_deadline = deadline - _EMBED_SETTLEMENT_TIMEOUT / 5
+                cancellation_retries = 0
+                giving_up = False
+                settlements: set[asyncio.Task[None]] = set()
+
+                async def shield_settlement(
+                    start: Callable[[], asyncio.Task[None]],
+                ) -> None:
+                    nonlocal cancellation_retries
+                    settlement = start()
+                    settlements.add(settlement)
+                    while True:
+                        try:
+                            finished, _ = await asyncio.wait(
+                                {settlement},
+                                timeout=max(0.0, settlement_deadline - loop.time()),
+                            )
+                            if not finished:
+                                raise TimeoutError("坏向量清理事务收尾超过截止时间")
+                            settlement.result()
+                            return
+                        except asyncio.CancelledError as cancellation:
+                            if giving_up:
+                                raise
+                            cancellation_retries += 1
+                            if cancellation_retries > 3:
+                                raise RuntimeError(
+                                    "坏向量清理事务收尾取消重试耗尽"
+                                ) from cancellation
+                            if settlement.cancelled():
+                                settlement = start()
+                                settlements.add(settlement)
+
+                async def settle_transaction() -> None:
+                    # 两层 wait 都不将父任务取消传给子任务，子任务取消则重启幂等收尾。
+                    # 共享重试额度与总截止时间，预留最后一段时间确认取消完成；
+                    # wait 的超时不依赖收到取消，工作线程挂住也能进入退役路径。
+                    await shield_settlement(
+                        lambda: asyncio.create_task(settle_statements())
+                    )
+
+                try:
+                    await shield_settlement(
+                        lambda: asyncio.create_task(settle_transaction())
+                    )
+                except BaseException as failure:
+                    # 退役仅阻止本引擎刷新，不隔离其他共享连接用户；重启应用才恢复。
+                    # 放弃后先取消全部收尾任务并在同一截止内等它们真正结束，
+                    # 仍未结束只能标记连接未决，不能把解锁误报成安全交接。
+                    self._embed_settle_failed = True
+                    # 这条连接不只 RAG 在用：dedup 的向量落库与缓存加载都要跟着失败关闭
+                    mark_embed_connection_unresolved()
+                    giving_up = True
+                    logger.exception(
+                        "rag: 坏向量清理事务收尾失败，引擎已退役：%s；请重启应用",
+                        type(failure).__name__,
+                    )
+                    pending = {task for task in settlements if not task.done()}
+                    for task in pending:
+                        task.cancel()
+                    while pending:
+                        try:
+                            _, pending = await asyncio.wait(
+                                pending, timeout=max(0.0, deadline - loop.time()),
+                            )
+                            break
+                        except asyncio.CancelledError:
+                            if loop.time() >= deadline:
+                                break
+                    for task in settlements:
+                        if not task.done():
+                            task.add_done_callback(
+                                lambda finished: (
+                                    None if finished.cancelled() else finished.exception()
+                                )
+                            )
+                        elif not task.cancelled():
+                            task.exception()
+                    # 收尾任务被取消或没跑完时已排队的语句无从确认，未完成排水
+                    # 按未决处理；连接对象可能已关闭，状态读取本身会抛错，读错
+                    # 同样按未决处理，且不能让读取异常顶掉上面的原始失败。
+                    unresolved = not drain_confirmed
+                    if not unresolved:
+                        try:
+                            unresolved = edb.in_transaction
+                        except Exception as status_error:  # noqa: BLE001 — 连接已关闭时属性读取即抛错
+                            logger.warning(
+                                "rag: 共享嵌入连接状态不可读（%s），按未决处理",
+                                type(status_error).__name__,
+                            )
+                            unresolved = True
+                    if pending:
+                        logger.error(
+                            "rag: 结算取消后仍有 %d 个收尾任务未结束，"
+                            "共享嵌入连接仍未决，去重持久化、回填与 GC "
+                            "均不可假定安全，请重启应用",
+                            len(pending),
+                        )
+                    elif unresolved:
+                        logger.error(
+                            "rag: 结算未能确认排水完成，共享嵌入连接仍未决"
+                            "（事务可能仍打开），去重持久化、回填与 GC "
+                            "均不可假定安全，请重启应用"
+                        )
+                raise
         return deleted_keys
 
     def request_backfill(self) -> bool:

@@ -1065,6 +1065,82 @@ class TestCloseDbLatch:
         with pytest.raises(RuntimeError):
             await get_embed_db()
 
+    async def test_embed_connection_quarantine_rejects_shared_users(self):
+        """连接进入未确认终态后，取连接、读向量与写向量都失败关闭。
+
+        去重批尾的向量落库与缓存加载不经过 RAG 引擎，只挡引擎内部挡不住它们：
+        这条连接上的未决 DELETE 可能随它们的 commit 一起发布。
+        """
+
+        from briefdesk import db as db_module
+        from briefdesk.db import get_embed_db
+
+        saved = db_module._embed_connection_unresolved
+        db_module._embed_connection_unresolved = False
+        try:
+            db_module.mark_embed_connection_unresolved()
+            assert db_module.embed_connection_unresolved()
+            with pytest.raises(RuntimeError, match="重启应用"):
+                await get_embed_db()
+            with pytest.raises(RuntimeError, match="重启应用"):
+                await load_embeddings("test-model")
+            with pytest.raises(RuntimeError, match="重启应用"):
+                await upsert_embeddings([("i1", "test-model", [1.0])])
+        finally:
+            db_module._embed_connection_unresolved = saved
+
+    async def test_embed_connection_quarantined_after_waiting_for_lock(
+        self, monkeypatch
+    ):
+        """已取得连接、等锁期间才置位时，写入也必须被拒。
+
+        只在接口入口检查的实现会在这里照旧 executemany 并 commit，把未确认
+        连接上的未决删除一并发布。门闩替身让「写入已停在等锁处」可确定观察，
+        不靠 sleep 赌调度。
+        """
+
+        from briefdesk import db as db_module
+        from briefdesk.db import get_db, get_embed_db, upsert_embeddings
+
+        class _GateLock:
+            def __init__(self) -> None:
+                self.entered = asyncio.Event()
+                self.release = asyncio.Event()
+
+            async def __aenter__(self) -> None:
+                self.entered.set()
+                await self.release.wait()
+
+            async def __aexit__(self, *exc: object) -> bool:
+                return False
+
+        gate = _GateLock()
+        saved = db_module._embed_connection_unresolved
+        db_module._embed_connection_unresolved = False
+        try:
+            with patch.object(config, "db_path", self._db_path):
+                await get_db()  # 建表
+                embed_db = await get_embed_db()
+                monkeypatch.setattr(db_module, "_embed_lock", gate)
+                write = asyncio.create_task(
+                    upsert_embeddings([("i1", "test-model", [0.1, 0.2])])
+                )
+                await asyncio.wait_for(gate.entered.wait(), timeout=5)
+                db_module.mark_embed_connection_unresolved()
+                gate.release.set()
+                with pytest.raises(RuntimeError, match="重启应用"):
+                    await asyncio.wait_for(write, timeout=5)
+                cursor = await embed_db.execute(
+                    "SELECT COUNT(*) AS c FROM item_embeddings"
+                )
+                try:
+                    assert (await cursor.fetchone())["c"] == 0
+                finally:
+                    await cursor.close()
+        finally:
+            await close_db()
+            db_module._embed_connection_unresolved = saved
+
 
 class TestGetItemTextsByIds:
     """按 id 取卡片文本（unverify 回加去重缓存的数据源）。"""

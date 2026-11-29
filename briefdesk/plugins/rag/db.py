@@ -348,18 +348,20 @@ async def sync_fts(db: aiosqlite.Connection, rows: list[ChunkRow]) -> None:
 
     if not await get_meta(db, "fts_tokenizer"):
         return
-    for row in rows:
-        cursor = await db.execute(
-            "DELETE FROM rag_fts WHERE source = ? AND msg_id = ?",
-            (row.source, row.msg_id),
-        )
-        await cursor.close()
-        cursor = await db.execute(
-            "INSERT INTO rag_fts(content, sender_name, group_name, source, msg_id) "
-            "VALUES(?, ?, ?, ?, ?)",
-            (row.content, row.sender_name, row.group_name, row.source, row.msg_id),
-        )
-        await cursor.close()
+    # upsert_chunks 可能保留库中身份，调用方快照不是落库结果；只使用去重键，
+    # 每批 INSERT ... SELECT 从 rag_chunks 取值，避免逐行回读和身份分叉。
+    keys = list(dict.fromkeys((row.source, row.msg_id) for row in rows))
+    cursor = await db.executemany(
+        "DELETE FROM rag_fts WHERE source = ? AND msg_id = ?", keys,
+    )
+    await cursor.close()
+    cursor = await db.executemany(
+        "INSERT INTO rag_fts(content, sender_name, group_name, source, msg_id) "
+        "SELECT content, sender_name, group_name, source, msg_id FROM rag_chunks "
+        "WHERE source = ? AND msg_id = ?",
+        keys,
+    )
+    await cursor.close()
     await db.commit()
 
 
@@ -446,7 +448,7 @@ async def upsert_chunks(
             "VALUES(?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(source, msg_id) DO UPDATE SET "
             "session_id=excluded.session_id, group_name=excluded.group_name, "
-            "sender_name=excluded.sender_name, msg_time=excluded.msg_time, "
+            "msg_time=excluded.msg_time, "
             "content=excluded.content, "
             # item_id 条件覆盖：回填（backfill）重建的 ChunkRow 不携带 item_id
             # （空串），无条件覆盖会把运行期已写入的「消息→卡片」引用永久清空
@@ -456,6 +458,11 @@ async def upsert_chunks(
             # 回填在锁外等待嵌入，快照中的非空身份也可能落后于实时重索引；
             # 只补空值才能保住实时身份，实时写入则仍允许非空新值覆盖旧值。
             # 两种模式都不让空输入擦掉已知身份，避免假名化退化为显示名猜测。
+            # 仅在保留非空既有 ID 时保留姓名，避免化名与还原姓名来自不同的人；
+            # 两侧 ID 都空时必须更新姓名，否则缺 ID 的发送者改名后永远用旧名。
+            "sender_name=CASE WHEN rag_chunks.sender_id<>'' "
+            "AND (excluded.sender_id='' OR ?) THEN rag_chunks.sender_name "
+            "ELSE excluded.sender_name END, "
             "sender_id=CASE WHEN excluded.sender_id='' "
             "OR (? AND rag_chunks.sender_id<>'') THEN rag_chunks.sender_id "
             "ELSE excluded.sender_id END",
@@ -463,6 +470,7 @@ async def upsert_chunks(
                 (
                     r.source, r.msg_id, r.session_id, r.group_name,
                     r.sender_name, r.msg_time, r.content, r.item_id, r.sender_id,
+                    sender_id_fill_only,
                     sender_id_fill_only,
                 )
                 for r in rows
