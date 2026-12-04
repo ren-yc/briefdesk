@@ -59,7 +59,7 @@ class RagJournal:
         self.directory = paths.user_data_dir() / "rag" / db_key
         self.path = self.directory / "pending.json"
         self._lock = RLock()
-        self._pending_directory_syncs: set[Path] = set()
+        self._directory_chain_synced = False
 
     @staticmethod
     def _sync_directory(directory: Path) -> None:
@@ -73,21 +73,16 @@ class RagJournal:
             os.close(descriptor)
 
     def _ensure_directory(self) -> None:
-        for directory in sorted(self._pending_directory_syncs, key=lambda path: (len(path.parts), str(path))):
-            self._sync_directory(directory)
-        self._pending_directory_syncs.clear()
-        missing: list[Path] = []
-        directory = self.directory
-        while not directory.exists():
-            missing.append(directory)
-            directory = directory.parent
-        self.directory.mkdir(parents=True, exist_ok=True)
         try:
-            for directory in reversed(missing):
-                self._sync_directory(directory.parent)
-        except OSError:
-            self._pending_directory_syncs.update(directory.parent for directory in missing)
-            raise
+            self.directory.mkdir(parents=True, exist_ok=True)
+            if not self._directory_chain_synced:
+                # 目录已存在不代表祖先目录项已持久化；重启后新实例必须重做整条同步链。
+                # 全部成功才置位，同实例失败后重试；回归见 test_directory_chain_failure_retries_after_restart。
+                for directory in (self.directory, self.directory.parent, self.directory.parent.parent):
+                    self._sync_directory(directory)
+                self._directory_chain_synced = True
+        except OSError as exc:
+            raise JournalIOError(str(exc)) from exc
 
     def _load(self) -> tuple[int, list[PendingKey]]:
         try:
@@ -233,6 +228,21 @@ class RagJournal:
         finally:
             os.close(descriptor)
 
+    @staticmethod
+    def _cleanup_failed_lease(path: Path, created: os.stat_result | None) -> None:
+        # 先按年龄保留可能已被接管的过期文件；fstat 成功时还必须核对设备号与 inode。
+        # fstat 失败没有身份快照，守卫内按未过期年龄清理，避免空租约阻塞重试。
+        try:
+            current = os.stat(path)
+            if time.time() - current.st_mtime > LEASE_SECONDS:
+                logger.warning("rag: 失败租约可能已过期，保留文件交由后续抢占")
+            elif created is None or (created.st_ino, created.st_dev) == (current.st_ino, current.st_dev):
+                path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            logger.warning("rag: 失败租约清理失败", exc_info=True)
+
     def acquire_lease(self) -> JournalLease | None:
         path = self.directory / "lease"
         try:
@@ -263,17 +273,7 @@ class RagJournal:
                         finally:
                             os.close(descriptor)
                     except OSError:
-                        # 年龄与文件身份比较作为纵深防御，保留可能过期或被替换的文件。
-                        try:
-                            current = os.stat(path)
-                            if time.time() - current.st_mtime > LEASE_SECONDS:
-                                logger.warning("rag: 失败租约可能已过期，保留文件交由后续抢占")
-                            elif created is not None and (created.st_ino, created.st_dev) == (current.st_ino, current.st_dev):
-                                path.unlink()
-                        except FileNotFoundError:
-                            pass
-                        except OSError:
-                            logger.warning("rag: 失败租约清理失败", exc_info=True)
+                        self._cleanup_failed_lease(path, created)
                         raise
             return None
         except OSError as exc:

@@ -17,6 +17,7 @@
 
 ### 变更
 
+- `platformdirs` 依赖下限从 `>=4` 提升到 `>=4.11.0`，确保隔离探针依赖的平台默认目录覆盖变量在 macOS 与 Windows 可用。回归：`test_rag_journal_sidecar_uses_injected_data_root`、`test_journal_probe_verifies_subprocess_default_root`。
 - 远端端点的分类与问答请求默认替换展示名，模型输出里的别名在落库前还原为真名；本地端点输入保持不变。回归：`test_same_sender_id_uses_same_alias_in_sysb_and_sysc`、`test_quote_and_key_alias_restored_at_parse`。
 - RAG 证据行的群名与发送者名改按「实际派发端点」判定是否替换：供应商没有专用问答通道、override 被丢弃并回退主端点时，按主端点判定。回归：`test_rag_fallback_pseudonymizes_for_actual_main_endpoint`。
 - 分类批的展示名准备改为请求级一次并发准备，sysb / sysc / 摘要三次请求共用同一份请求内逆映射；准备失败整批进 failed 回填，不发明文。回归：`test_prepare_failure_fails_batch_without_sending`。
@@ -29,6 +30,7 @@
 
 ### 修复
 
+- RAG 清单每个实例首次写入前同步侧车目录、`rag` 目录与数据根，祖先同步失败后同实例或重启后的新实例均重试，成功后不重复同步整条链。租约创建时 `fstat` 失败也按年龄清理本次未过期的文件，保留过期文件并告警。回归：`test_directory_chain_syncs_for_new_instance`、`test_directory_chain_failure_retries_after_restart`、`test_failed_lease_creation_cleans_up_when_fstat_fails`、`test_failed_lease_creation_preserves_stale_when_fstat_fails`。
 - 去重新增卡片、处理标记与富化正文档案同事务提交，档案失败或取消不再留下无法进入缓存的卡片，其它卡片写入口保持原提交行为。回归：`test_new_card_archive_failure_rolls_back_and_retries`、`test_insert_item_with_marker_commits_once_and_keeps_real_id`。
 - RAG 恢复在嵌入前与写回前复核启用会话及群聊范围，范围外的键清理派生索引后确认，不再因恢复发送正文；历史脏 chunk 按键块复核，避免超过 SQLite 变量上限。回归：`test_recovery_drops_out_of_scope_without_embedding`、`test_recovery_rechecks_scope_after_embedding`、`test_drop_unindexable_chunks_respects_sqlite_variable_limit`。
 - 索引清单在 POSIX 原子替换及创建目录链后同步目录，目录链同步失败后重试祖先，成功后不增加常态写入的同步次数；超限丢弃新键时拒绝本批索引写入；租约协议通过独立锁文件跨进程互斥，串行化过期抢占、创建及失败清理，避免检查后长时间挂起导致误删竞争者租约；租约写入失败仍同时核对文件年龄、设备号与 inode 后清理，保留可能已过期或被接管的文件并 WARNING。回归：`test_posix_directory_fsync_orders_and_errors`、`test_directory_sync_retries_ancestors_after_failure`、`test_journal_limit_skips_entire_index_write`、`test_failed_lease_creation_removes_owned_file`、`test_failed_lease_creation_preserves_replacement`、`test_failed_lease_creation_preserves_stale_replacement`、`test_lease_guard_serializes_takeover`、`test_lease_guard_released_on_error`、`test_lease_guard_platform_protocol`、`test_lease_guard_failure_closes_descriptor`。

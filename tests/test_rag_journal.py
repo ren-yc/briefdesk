@@ -24,6 +24,36 @@ def journal(tmp_path, monkeypatch):
     return RagJournal(tmp_path / "database.sqlite")
 
 
+@pytest.fixture
+def directory_fsyncs(monkeypatch):
+    synced = []
+    descriptors = {}
+    real_open, real_fsync, real_close = os.open, os.fsync, os.close
+    proxy = SimpleNamespace(**vars(os))
+    proxy.name = "posix"
+
+    def open_directory(path, flags, *args, **kwargs):
+        if flags == os.O_RDONLY and Path(path).is_dir():
+            descriptor = 1000000 + len(descriptors)
+            descriptors[descriptor] = Path(path)
+            return descriptor
+        return real_open(path, flags, *args, **kwargs)
+
+    def fsync(descriptor):
+        if descriptor in descriptors:
+            synced.append(descriptors[descriptor])
+        else:
+            real_fsync(descriptor)
+
+    def close(descriptor):
+        if descriptor not in descriptors:
+            real_close(descriptor)
+
+    proxy.open, proxy.fsync, proxy.close = open_directory, fsync, close
+    monkeypatch.setattr(journal_module, "os", proxy)
+    return synced
+
+
 def test_atomic_write_and_roundtrip(journal, tmp_path):
     events = []
     real_fsync = os.fsync
@@ -442,7 +472,7 @@ def test_posix_directory_fsync_orders_and_errors(journal, tmp_path, monkeypatch,
     else:
         journal.record([("source", "fictional")])
         assert [value for event, value in events if event == "open"] == [
-            tmp_path, tmp_path / "data", tmp_path / "data" / "rag", journal.directory,
+            journal.directory, tmp_path / "data" / "rag", tmp_path / "data", journal.directory,
         ]
         assert [event for event, _ in events][-4:] == ["replace", "open", "directory-fsync", "close"]
         assert journal.read() == [("source", "fictional", 1)]
@@ -507,12 +537,107 @@ def test_directory_sync_retries_ancestors_after_failure(journal, tmp_path, monke
     fail = False
     synced.clear()
     journal._write(1, [("source", "fictional", 1)])
-    assert synced == [tmp_path, failing_ancestor, tmp_path / "data" / "rag", journal.directory]
+    assert synced == [journal.directory, tmp_path / "data" / "rag", failing_ancestor, journal.directory]
     assert journal.read() == [("source", "fictional", 1)]
 
     synced.clear()
     journal._write(2, [("source", "fictional", 2)])
     assert synced == [journal.directory]
+
+
+def test_directory_chain_syncs_for_new_instance(journal, tmp_path, directory_fsyncs):
+    journal.record([("source", "before-restart")])
+    restarted = RagJournal(tmp_path / "database.sqlite")
+    directory_fsyncs.clear()
+
+    restarted.record([("source", "after-restart")])
+    assert directory_fsyncs == [
+        restarted.directory, restarted.directory.parent, restarted.directory.parent.parent, restarted.directory,
+    ]
+    assert restarted.read() == [("source", "before-restart", 1), ("source", "after-restart", 2)]
+
+    directory_fsyncs.clear()
+    restarted.record([("source", "same-instance")])
+    assert directory_fsyncs == [restarted.directory]
+
+
+def test_directory_chain_failure_retries_after_restart(journal, tmp_path, directory_fsyncs, monkeypatch):
+    real_fsync = journal_module.os.fsync
+
+    def fail_ancestor(descriptor):
+        real_fsync(descriptor)
+        if directory_fsyncs[-1] == journal.directory.parent.parent:
+            raise OSError("虚构祖先同步失败")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(journal_module.os, "fsync", fail_ancestor)
+        with pytest.raises(JournalIOError, match="虚构祖先同步失败"):
+            journal.record([("source", "fictional")])
+    assert directory_fsyncs == [journal.directory, journal.directory.parent, journal.directory.parent.parent]
+    assert journal.directory.is_dir()
+    assert not journal.path.exists()
+
+    restarted = RagJournal(tmp_path / "database.sqlite")
+    directory_fsyncs.clear()
+    restarted.record([("source", "fictional")])
+    assert directory_fsyncs == [
+        restarted.directory, restarted.directory.parent, restarted.directory.parent.parent, restarted.directory,
+    ]
+    assert restarted.read() == [("source", "fictional", 1)]
+
+
+def test_failed_lease_creation_cleans_up_when_fstat_fails(journal, monkeypatch):
+    lease_path = journal.directory / "lease"
+    real_fstat = os.fstat
+    failures = []
+
+    def fail_lease_fstat(descriptor):
+        current = real_fstat(descriptor)
+        if lease_path.exists() and not failures:
+            lease_stat = os.stat(lease_path)
+            if (current.st_ino, current.st_dev) == (lease_stat.st_ino, lease_stat.st_dev):
+                assert current.st_size == 0
+                failures.append(descriptor)
+                raise OSError("虚构租约 fstat 失败")
+        return current
+
+    monkeypatch.setattr(journal_module.os, "fstat", fail_lease_fstat)
+    with pytest.raises(JournalIOError, match="虚构租约 fstat 失败"):
+        journal.acquire_lease()
+    assert len(failures) == 1
+    assert not lease_path.exists()
+    lease = journal.acquire_lease()
+    assert lease is not None
+    lease.release()
+
+
+def test_failed_lease_creation_preserves_stale_when_fstat_fails(journal, monkeypatch, caplog):
+    lease_path = journal.directory / "lease"
+    real_fstat = os.fstat
+    failures = []
+
+    def fail_lease_fstat(descriptor):
+        current = real_fstat(descriptor)
+        if lease_path.exists() and not failures:
+            lease_stat = os.stat(lease_path)
+            if (current.st_ino, current.st_dev) == (lease_stat.st_ino, lease_stat.st_dev):
+                assert current.st_size == 0
+                stale = time.time() - journal_module.LEASE_SECONDS - 1
+                os.utime(lease_path, (stale, stale))
+                failures.append(descriptor)
+                raise OSError("虚构租约 fstat 失败")
+        return current
+
+    monkeypatch.setattr(journal_module.os, "fstat", fail_lease_fstat)
+    with caplog.at_level(logging.WARNING), pytest.raises(JournalIOError, match="虚构租约 fstat 失败"):
+        journal.acquire_lease()
+    assert len(failures) == 1
+    assert lease_path.is_file()
+    assert time.time() - lease_path.stat().st_mtime > journal_module.LEASE_SECONDS
+    assert any(
+        record.levelno == logging.WARNING and "可能已过期，保留文件交由后续抢占" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 @pytest.mark.parametrize("replacement_timing", ["before-stat", "after-stat"])
