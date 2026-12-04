@@ -472,7 +472,7 @@ def test_posix_directory_fsync_orders_and_errors(journal, tmp_path, monkeypatch,
     else:
         journal.record([("source", "fictional")])
         assert [value for event, value in events if event == "open"] == [
-            journal.directory, tmp_path / "data" / "rag", tmp_path / "data", journal.directory,
+            tmp_path, tmp_path / "data", tmp_path / "data" / "rag", journal.directory, journal.directory,
         ]
         assert [event for event, _ in events][-4:] == ["replace", "open", "directory-fsync", "close"]
         assert journal.read() == [("source", "fictional", 1)]
@@ -533,16 +533,131 @@ def test_directory_sync_retries_ancestors_after_failure(journal, tmp_path, monke
         journal._write(1, [("source", "fictional", 1)])
     assert journal.directory.is_dir()
     assert not journal.path.exists()
+    # 失败后保留整条待同步链：目录已经建出来了，只按存在性重算会漏掉从未同步过的目录项。
+    assert journal._pending_directory_sync == [
+        tmp_path, failing_ancestor, journal.directory.parent, journal.directory,
+    ]
 
     fail = False
     synced.clear()
     journal._write(1, [("source", "fictional", 1)])
-    assert synced == [journal.directory, tmp_path / "data" / "rag", failing_ancestor, journal.directory]
+    assert synced == [
+        tmp_path, failing_ancestor, journal.directory.parent, journal.directory, journal.directory,
+    ]
+    assert journal._pending_directory_sync == []
     assert journal.read() == [("source", "fictional", 1)]
 
     synced.clear()
     journal._write(2, [("source", "fictional", 2)])
     assert synced == [journal.directory]
+
+
+def test_directory_chain_syncs_created_ancestors_only(tmp_path, directory_fsyncs, monkeypatch):
+    data_root = tmp_path / "deep" / "nested" / "data"
+    monkeypatch.setenv("BRIEFDESK_DATA_DIR", str(data_root))
+    journal = RagJournal(tmp_path / "database.sqlite")
+    assert not data_root.exists()
+
+    journal.record([("source", "fictional")])
+    # 新建了几层就同步几层父目录项，而且只在创建处向上推进到既有祖先为止。
+    assert directory_fsyncs == [
+        tmp_path, tmp_path / "deep", data_root.parent, data_root, data_root / "rag", journal.directory,
+        journal.directory,
+    ]
+    assert tmp_path.parent not in directory_fsyncs
+    assert journal.read() == [("source", "fictional", 1)]
+
+
+def test_journal_skips_unreadable_ancestor_above_data_root(journal, tmp_path, monkeypatch):
+    data_root = journal.directory.parent.parent
+    data_root.mkdir(parents=True)
+    synced = []
+
+    def sync_directory(directory):
+        if directory == tmp_path:
+            raise PermissionError("虚构祖先不可读")
+        synced.append(directory)
+
+    monkeypatch.setattr(journal, "_sync_directory", sync_directory)
+    journal.record([("source", "fictional")])
+    # 数据根已存在时不再打开它之上的祖先：只可穿越、不可读的安装位置仍然可用。
+    assert synced == [data_root, data_root / "rag", journal.directory, journal.directory]
+    assert journal.read() == [("source", "fictional", 1)]
+
+
+def test_mkdir_failure_keeps_chain_for_retry(tmp_path, directory_fsyncs, monkeypatch):
+    data_root = tmp_path / "deep" / "nested" / "data"
+    monkeypatch.setenv("BRIEFDESK_DATA_DIR", str(data_root))
+    journal = RagJournal(tmp_path / "database.sqlite")
+    real_mkdir = Path.mkdir
+
+    def partial_mkdir(self, mode=0o777, parents=False, exist_ok=False):
+        # 递归建目录建到一半才失败：这次创建的目录留在盘上，重试时按存在性重算会漏掉它们。
+        if not (tmp_path / "deep").exists():
+            real_mkdir(tmp_path / "deep", mode, True, True)
+            raise OSError("虚构建目录失败")
+        return real_mkdir(self, mode, parents, exist_ok)
+
+    with monkeypatch.context() as failure:
+        failure.setattr(Path, "mkdir", partial_mkdir)
+        with pytest.raises(JournalIOError, match="虚构建目录失败"):
+            journal.record([("source", "fictional")])
+    assert (tmp_path / "deep").is_dir()
+    assert not data_root.exists()
+    assert directory_fsyncs == []
+    assert journal._pending_directory_sync == [
+        tmp_path, tmp_path / "deep", data_root.parent, data_root, data_root / "rag", journal.directory,
+    ]
+
+    journal.record([("source", "fictional")])
+    # 同一实例重试时仍同步首次算出的整条链，包含建目录失败前就已建好的那一层。
+    assert directory_fsyncs == [
+        tmp_path, tmp_path / "deep", data_root.parent, data_root, data_root / "rag", journal.directory,
+        journal.directory,
+    ]
+    assert journal._pending_directory_sync == []
+    assert journal.read() == [("source", "fictional", 1)]
+
+
+def test_relative_data_root_anchors_to_absolute_path(tmp_path, directory_fsyncs, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BRIEFDESK_DATA_DIR", "relative-data")
+    journal = RagJournal(tmp_path / "database.sqlite")
+    expected = tmp_path / "relative-data" / "rag" / journal.directory.name
+    assert journal.directory == expected
+
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path / "elsewhere")
+    journal.record([("source", "fictional")])
+    # 构造后 chdir 不改变清单位置：否则同步链会落在另一个目录上。
+    assert directory_fsyncs == [
+        tmp_path, tmp_path / "relative-data", tmp_path / "relative-data" / "rag", journal.directory,
+        journal.directory,
+    ]
+    assert journal.read() == [("source", "fictional", 1)]
+    assert (expected / "pending.json").is_file()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="符号链接需要额外权限")
+def test_symlinked_data_root_syncs_through_alias(tmp_path, directory_fsyncs, monkeypatch):
+    target_root = tmp_path / "target"
+    data_root = target_root / "data"
+    data_root.mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(target_root, target_is_directory=True)
+    monkeypatch.setenv("BRIEFDESK_DATA_DIR", str(link / "data"))
+    journal = RagJournal(tmp_path / "database.sqlite")
+    assert journal.directory == link / "data" / "rag" / journal.directory.name
+
+    journal.record([("source", "fictional")])
+    # 只同步经别名建出的那几层：目标位置更上层的既有祖先不在同步范围。
+    assert directory_fsyncs == [
+        journal.directory.parent.parent, journal.directory.parent, journal.directory, journal.directory,
+    ]
+    assert tmp_path not in directory_fsyncs
+    assert tmp_path / "target" not in directory_fsyncs
+    assert journal.read() == [("source", "fictional", 1)]
+    assert (data_root / "rag" / journal.directory.name / "pending.json").is_file()
 
 
 def test_directory_chain_syncs_for_new_instance(journal, tmp_path, directory_fsyncs):
@@ -561,21 +676,28 @@ def test_directory_chain_syncs_for_new_instance(journal, tmp_path, directory_fsy
     assert directory_fsyncs == [restarted.directory]
 
 
-def test_directory_chain_failure_retries_after_restart(journal, tmp_path, directory_fsyncs, monkeypatch):
+def test_directory_chain_failure_retries_after_restart(tmp_path, directory_fsyncs, monkeypatch):
+    data_root = tmp_path / "deep" / "nested" / "data"
+    monkeypatch.setenv("BRIEFDESK_DATA_DIR", str(data_root))
+    journal = RagJournal(tmp_path / "database.sqlite")
+    assert not data_root.exists()
     real_fsync = journal_module.os.fsync
 
     def fail_ancestor(descriptor):
         real_fsync(descriptor)
-        if directory_fsyncs[-1] == journal.directory.parent.parent:
+        if directory_fsyncs[-1] == data_root:
             raise OSError("虚构祖先同步失败")
 
     with monkeypatch.context() as failure:
         failure.setattr(journal_module.os, "fsync", fail_ancestor)
         with pytest.raises(JournalIOError, match="虚构祖先同步失败"):
             journal.record([("source", "fictional")])
-    assert directory_fsyncs == [journal.directory, journal.directory.parent, journal.directory.parent.parent]
+    assert directory_fsyncs == [tmp_path, tmp_path / "deep", data_root.parent, data_root]
     assert journal.directory.is_dir()
     assert not journal.path.exists()
+    assert journal._pending_directory_sync == [
+        tmp_path, tmp_path / "deep", data_root.parent, data_root, data_root / "rag", journal.directory,
+    ]
 
     restarted = RagJournal(tmp_path / "database.sqlite")
     directory_fsyncs.clear()
@@ -583,6 +705,7 @@ def test_directory_chain_failure_retries_after_restart(journal, tmp_path, direct
     assert directory_fsyncs == [
         restarted.directory, restarted.directory.parent, restarted.directory.parent.parent, restarted.directory,
     ]
+    assert restarted._pending_directory_sync == []
     assert restarted.read() == [("source", "fictional", 1)]
 
 
