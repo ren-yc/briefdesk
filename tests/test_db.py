@@ -56,6 +56,7 @@ from briefdesk.db import (
     init_schema,
     insert_category,
     insert_item,
+    insert_item_with_marker,
     item_is_expired,
     load_embeddings,
     mark_message_processed,
@@ -2057,6 +2058,27 @@ class _InMemoryDbTest:
 
 
 class TestEnrichedMessages(_InMemoryDbTest):
+    async def test_insert_item_with_marker_commits_once_and_keeps_real_id(self):
+        db_patch, embed_patch = self._patch_db()
+        with db_patch, embed_patch:
+            await insert_category("虚构类别", "", "")
+            item = self._item("虚构类别")
+            with patch.object(self.db, "commit", wraps=self.db.commit) as commit:
+                first = await insert_item_with_marker(item, item["source"], "m1", "虚构富化正文")
+                commit.assert_awaited_once()
+            with patch.object(self.db, "commit", wraps=self.db.commit) as commit:
+                repeated = await insert_item_with_marker(item, item["source"], "m1", "重复正文")
+                commit.assert_awaited_once()
+            assert repeated == first
+            async with self.db.execute("SELECT id FROM items") as cursor:
+                assert [row[0] for row in await cursor.fetchall()] == [first]
+            assert (await self._rows("enriched_messages"))[0]["content"] == "虚构富化正文"
+            assert len(await self._rows("processed_messages")) == 1
+            with patch.object(self.db, "commit", wraps=self.db.commit) as commit:
+                await insert_item(self._item("虚构类别", "m2"))
+                commit.assert_awaited_once()
+            assert len(await self._rows("processed_messages")) == 1
+
     async def _rows(self, table):
         async with self.db.execute(
             f"SELECT * FROM {table} ORDER BY source, msg_id"

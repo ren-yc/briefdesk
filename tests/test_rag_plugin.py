@@ -247,9 +247,14 @@ class TestRagJournalRecovery:
         assert self.journal.read() == []
 
     async def test_journal_drops_keys_without_host(self):
-        from briefdesk.plugins.rag.db import sync_fts, upsert_embeddings
+        from briefdesk.plugins.rag.db import upsert_embeddings
 
-        await sync_fts(self.db, [self.row])
+        await self.db.execute(
+            "INSERT INTO rag_fts(content,sender_name,group_name,source,msg_id) VALUES(?,?,?,?,?)",
+            (self.row.content, self.row.sender_name, self.row.group_name, *self.key),
+        )
+        await self.db.commit()
+        assert len(await self._rows("rag_fts")) == 1
         await upsert_embeddings(self.db, [self.key], [[1.0, 0.0]], "journal-model", "old")
         self.journal.record([self.key])
         await self.engine.recover_pending()
@@ -258,6 +263,79 @@ class TestRagJournalRecovery:
             assert not await self._rows(table)
         assert self.journal.read() == []
         self.embed.assert_not_awaited()
+
+    @pytest.mark.parametrize("host", ["raw", "chunk"])
+    @pytest.mark.parametrize("scope", ["disabled", "ungrouped", "missing", "other-source"])
+    async def test_recovery_drops_out_of_scope_without_embedding(self, host, scope):
+        from briefdesk.plugins.rag.db import sync_fts, upsert_chunks, upsert_embeddings
+
+        await upsert_chunks(self.db, [self.row])
+        await sync_fts(self.db, [self.row])
+        await upsert_embeddings(self.db, [self.key], [[1.0, 0.0]], "journal-model", "old")
+        if host == "raw":
+            await self.db.execute(
+                "INSERT INTO raw_messages(source,msg_id,session_id,group_name,sender_id,sender_name,content,timestamp) VALUES(?,?,?,?,?,?,?,?)",
+                (*self.key, "s1", "虚构群", "fictional-sender", "虚构成员", self.row.content, 1700000000),
+            )
+        await self.db.execute("INSERT INTO enriched_messages VALUES(?,?,?,?)", (*self.key, self.row.content, "fictional-time"))
+        await self.db.execute("INSERT INTO rag_skipped VALUES(?,?)", self.key)
+        if scope == "disabled":
+            await self.db.execute("UPDATE sessions SET enabled=0")
+        elif scope == "ungrouped":
+            await self.db.execute("UPDATE sessions SET is_group=0")
+        else:
+            await self.db.execute("DELETE FROM sessions")
+            if scope == "other-source":
+                await _seed_session(self.db, source="other-source")
+        await self.db.commit()
+        assert len(await self._rows("rag_fts")) == 1
+        self.journal.record([self.key])
+        await self.engine.recover_pending()
+        assert self.engine.recovery_ready
+        self.embed.assert_not_awaited()
+        for table in ("rag_chunks", "rag_fts", "rag_chunk_embeddings", "rag_skipped"):
+            assert not await self._rows(table)
+        assert len(await self._rows("raw_messages")) == (host == "raw")
+        assert (await self._rows("enriched_messages"))[0]["content"] == self.row.content
+        assert self.journal.read() == []
+
+    @pytest.mark.parametrize("change", ["enabled=0", "is_group=0"])
+    async def test_recovery_rechecks_scope_after_embedding(self, change):
+        from briefdesk.plugins.rag.db import sync_fts, upsert_chunks, upsert_embeddings
+
+        await upsert_chunks(self.db, [self.row])
+        await sync_fts(self.db, [self.row])
+        await upsert_embeddings(self.db, [self.key], [[0.0, 1.0]], "journal-model", "old")
+        await self.db.execute("INSERT INTO rag_skipped VALUES(?,?)", self.key)
+        await self.db.commit()
+        self.journal.record([self.key])
+
+        async def change_scope(texts):
+            assert texts == [self.row.content]
+            await self.db.execute(f"UPDATE sessions SET {change}")
+            await self.db.commit()
+            return [[1.0, 0.0]]
+
+        self.embed.side_effect = change_scope
+        await self.engine.recover_pending()
+        assert self.engine.recovery_ready
+        self.embed.assert_awaited_once_with([self.row.content])
+        for table in ("rag_chunks", "rag_fts", "rag_chunk_embeddings", "rag_skipped"):
+            assert not await self._rows(table)
+        assert self.journal.read() == []
+
+    async def test_recovery_allows_enabled_direct_session_when_group_only_off(self):
+        from briefdesk.plugins.rag.db import upsert_chunks
+
+        self.engine.settings = self.settings.model_copy(update={"group_only": False})
+        await upsert_chunks(self.db, [self.row])
+        await self.db.execute("UPDATE sessions SET is_group=0")
+        await self.db.commit()
+        self.journal.record([self.key])
+        await self.engine.recover_pending()
+        assert self.engine.recovery_ready
+        self.embed.assert_awaited_once_with([self.row.content])
+        assert len(await self._rows("rag_chunk_embeddings")) == 1
 
     async def test_journal_retired_write_keeps_intent(self):
         self.engine._embed_settle_failed = True
@@ -283,6 +361,25 @@ class TestRagJournalRecovery:
             assert not await self._rows(table)
         assert self.engine._vec_unsettled_writes == 0
         assert "跳过本批索引写入" in caplog.text
+
+    async def test_journal_limit_skips_entire_index_write(self, monkeypatch):
+        from briefdesk.plugins.rag import journal as journal_module
+
+        monkeypatch.setattr(journal_module, "MAX_KEYS", 1)
+        self.journal.record([("other-source", "oldest")])
+        assert not await self.engine._persist_chunks(self.db, [self.row], [self.key], [[1.0, 0.0]], "journal-model")
+        for table in ("rag_chunks", "rag_fts", "rag_chunk_embeddings"):
+            assert not await self._rows(table)
+        assert self.engine.last_cycle_embed_failed
+        assert self.engine._vec_unsettled_writes == 0
+        assert self.journal.read() == [("other-source", "oldest", 1)]
+
+    async def test_directory_sync_failure_skips_index_write(self):
+        with patch.object(self.journal, "_sync_directory", side_effect=OSError("虚构目录同步失败")):
+            assert not await self.engine._persist_chunks(self.db, [self.row], [self.key], [[1.0, 0.0]], "journal-model")
+        for table in ("rag_chunks", "rag_fts", "rag_chunk_embeddings"):
+            assert not await self._rows(table)
+        assert self.engine.last_cycle_embed_failed
 
     async def test_journal_keeps_intent_when_no_vectors(self):
         from briefdesk.plugins.rag import router as rag_router
@@ -618,12 +715,17 @@ class TestRagJournalRecovery:
         assert (await self._rows("rag_chunks"))[0]["content"] == self.row.content
 
     async def test_recovery_drops_archive_only_key(self):
-        from briefdesk.plugins.rag.db import sync_fts, upsert_embeddings
+        from briefdesk.plugins.rag.db import upsert_embeddings
 
         await self.db.execute("INSERT INTO enriched_messages VALUES(?,?,?,?)", (*self.key, self.row.content, "fictional-time"))
         await self.db.execute("INSERT INTO rag_skipped VALUES(?,?)", self.key)
         await self.db.commit()
-        await sync_fts(self.db, [self.row])
+        await self.db.execute(
+            "INSERT INTO rag_fts(content,sender_name,group_name,source,msg_id) VALUES(?,?,?,?,?)",
+            (self.row.content, self.row.sender_name, self.row.group_name, *self.key),
+        )
+        await self.db.commit()
+        assert len(await self._rows("rag_fts")) == 1
         await upsert_embeddings(self.db, [self.key], [[1.0, 0.0]], "journal-model", "old")
         assert not await self._rows("raw_messages")
         assert not await self._rows("rag_chunks")
@@ -2294,6 +2396,35 @@ class TestRagBackfill(_MemoryEngineBase):
         assert await self._chunk_ids() == ["dirty-placeholder", "older-text"]
         assert await self._embed_count_by_model() == {"test-model": 2}
 
+    async def test_drop_unindexable_chunks_respects_sqlite_variable_limit(self):
+        import sqlite3
+
+        from briefdesk.db import storage_lock
+        from briefdesk.plugins.rag.db import ChunkRow, sync_fts, upsert_chunks
+
+        await self.engine.prepare()
+        rows = [
+            ChunkRow("weflow-legacy", f"bounded-{index:04}", "s1", "虚构群", "虚构成员", self.now,
+                     "虚构有效正文" if index in (0, 400, 804) else "[图片]")
+            for index in range(805)
+        ]
+        await upsert_chunks(self.db, rows)
+        await sync_fts(self.db, rows)
+        previous_limit = await self.db._execute(
+            self.db._conn.setlimit, sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999,
+        )
+        try:
+            async with storage_lock:
+                await self.engine._drop_unindexable_chunks(
+                    self.db, [(row.source, row.msg_id) for row in rows] + [("other-source", "missing")],
+                )
+        finally:
+            await self.db._execute(
+                self.db._conn.setlimit, sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, previous_limit,
+            )
+        assert await self._chunk_ids() == ["bounded-0000", "bounded-0400", "bounded-0804"]
+        assert await self._fts_ids() == ["bounded-0000", "bounded-0400", "bounded-0804"]
+
     async def test_drop_unindexable_chunks_rechecks_current_content(self, caplog):
         from briefdesk.db import storage_lock
         from briefdesk.plugins.rag.db import (
@@ -2392,18 +2523,28 @@ class TestRagBackfill(_MemoryEngineBase):
         assert await self._fts_ids() == ["h1", "h2"]
 
         # 端到端：只有 FTS 真的写进去了，纯关键词问题才检索得到
+        from briefdesk.plugins.rag.db import fts_search
+
+        keyword_hits = await fts_search(self.db, "辩论社", 10, enabled_group_only=True)
+        assert [row.msg_id for row in keyword_hits] == ["h2"]
         hits = await self.engine.retrieve("辩论社")
         assert hits is not None
         assert "h2" in [h.chunk.msg_id for h in hits]
 
-    async def test_backfill_without_fts_still_indexes_chunks(self):
+    async def test_backfill_without_fts_still_indexes_chunks(self, monkeypatch):
         """FTS 不可用（降级纯向量）时回填照常入 chunks，不因缺 FTS 中断。"""
+        from briefdesk.plugins.rag import engine as rag_engine
         from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import fetch_one
 
-        self.engine._fts_enabled = False
+        monkeypatch.setattr(rag_engine, "ensure_fts", AsyncMock(return_value=False))
         self.engine.settings = RS(backfill_days=-1)
         await self._seed("n1", 1)
         assert await self.engine.backfill_step(self.now) == 1
+        assert not self.engine._fts_enabled
+        assert await fetch_one(
+            self.db, "SELECT name FROM sqlite_master WHERE name = 'rag_fts'",
+        ) is None
         assert await self._chunk_ids() == ["n1"]
         assert await self._embed_count_by_model() == {"test-model": 1}
 

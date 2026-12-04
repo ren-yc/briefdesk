@@ -290,7 +290,7 @@ class TestPipelineSyncProgressCounts:
         ), patch(
             "briefdesk.pipeline.publish_items_updated", new=AsyncMock()
         ), patch(
-            "briefdesk.plugins.dedup.plugin.insert_item",
+            "briefdesk.plugins.dedup.plugin.insert_item_with_marker",
             new=AsyncMock(return_value="fake-id"),
         ), patch(
             "briefdesk.plugins.dedup.plugin.mark_message_processed",

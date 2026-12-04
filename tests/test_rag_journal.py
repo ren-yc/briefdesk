@@ -4,14 +4,18 @@ import hashlib
 import json
 import logging
 import os
+import stat
+import sys
 import time
 from pathlib import Path
+from threading import Event, Thread, local
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from briefdesk.plugins.rag import journal as journal_module
-from briefdesk.plugins.rag.journal import JournalIOError, RagJournal
+from briefdesk.plugins.rag.journal import JournalIOError, JournalLease, RagJournal
 
 
 @pytest.fixture
@@ -26,6 +30,10 @@ def test_atomic_write_and_roundtrip(journal, tmp_path):
     real_replace = os.replace
 
     def fsync(descriptor):
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            real_fsync(descriptor)
+            events.append("directory-fsync")
+            return
         assert os.fstat(descriptor).st_size > 0
         real_fsync(descriptor)
         events.append("fsync")
@@ -39,7 +47,9 @@ def test_atomic_write_and_roundtrip(journal, tmp_path):
     with patch.object(journal_module.os, "fsync", fsync), patch.object(journal_module.os, "replace", replace):
         journal.append([("source-a", "虚构消息"), ("source-a", "虚构消息")])
         journal.append([("source-a", "虚构消息"), ("source-b", "second")])
-    assert events == ["fsync", "replace", "fsync", "replace"]
+    assert [event for event in events if event != "directory-fsync"] == ["fsync", "replace", "fsync", "replace"]
+    if os.name == "posix":
+        assert events[-1] == "directory-fsync"
     assert RagJournal(tmp_path / "database.sqlite").read() == [
         ("source-a", "虚构消息", 1), ("source-b", "second", 2),
     ]
@@ -62,8 +72,8 @@ def test_ack_keeps_empty_manifest(journal, tmp_path):
 
 def test_limit_keeps_oldest_and_warns(journal, caplog):
     journal.append([("source", "oldest")])
-    with caplog.at_level(logging.WARNING):
-        journal.append([("source", f"new-{index}") for index in range(journal_module.MAX_KEYS + 2)])
+    with caplog.at_level(logging.WARNING), pytest.raises(JournalIOError, match="超限.*丢弃 3"):
+        journal.record([("source", f"new-{index}") for index in range(journal_module.MAX_KEYS + 2)])
     assert len(journal.read()) == journal_module.MAX_KEYS
     assert journal.read()[0] == ("source", "oldest", 1)
     assert journal.read()[-1][1] == f"new-{journal_module.MAX_KEYS - 2}"
@@ -126,6 +136,414 @@ def test_lease_competition_and_stale_takeover(journal, tmp_path):
     final.release()
 
 
+def test_lease_release_uses_guard(journal, monkeypatch):
+    """释放也走互斥：mtime 检查与删除之间的挂起不能误删竞争者租约。"""
+    from contextlib import contextmanager
+
+    lease = journal.acquire_lease()
+    assert lease is not None
+    assert lease._guard is not None
+    events: list[str] = []
+    inside = {"active": False}
+    real_guard = journal._lease_guard
+
+    @contextmanager
+    def recording_guard():
+        events.append("enter")
+        inside["active"] = True
+        try:
+            with real_guard():
+                yield
+        finally:
+            inside["active"] = False
+        events.append("exit")
+
+    real_unlink = Path.unlink
+    unlink_inside: list[bool] = []
+
+    def tracking_unlink(self, *args, **kwargs):
+        unlink_inside.append(inside["active"])
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", tracking_unlink)
+    lease._guard = recording_guard
+    lease.release()
+    assert events == ["enter", "exit"]
+    assert unlink_inside == [True]
+    assert not lease.path.exists()
+
+
+def test_lease_release_is_idempotent(journal):
+    """文件已被清掉时重复释放静默返回，不把补释放路径卡成失败。"""
+    lease = journal.acquire_lease()
+    assert lease is not None
+    lease.release()
+    lease.release()
+    assert not lease.path.exists()
+
+
+def test_lease_guard_does_not_wrap_body_errors(journal):
+    """守卫只转换自己的加锁失败，正文异常原样上抛。"""
+    journal._ensure_directory()
+    with pytest.raises(FileNotFoundError), journal._lease_guard():
+        raise FileNotFoundError("synthetic missing lease")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="字节锁初始化只在 Windows 分支执行")
+def test_lease_guard_tolerates_concurrent_byte_init(journal, monkeypatch):
+    """首个并发初始化时写入首字节可能被竞争者的锁挡住，不应升级为恢复失败。"""
+    state = {"failed": False}
+    real_write = os.write
+
+    def flaky_write(descriptor, data):
+        if not state["failed"]:
+            state["failed"] = True
+            raise OSError(13, "synthetic access denied")
+        return real_write(descriptor, data)
+
+    monkeypatch.setattr(os, "write", flaky_write)
+    journal._ensure_directory()
+    with journal._lease_guard():
+        pass
+    assert state["failed"]
+
+
+def test_lease_guard_serializes_takeover(journal, tmp_path, monkeypatch):
+    journal._ensure_directory()
+    lease_path = journal.directory / "lease"
+    lease_path.write_text("fictional previous owner", encoding="utf-8")
+    stale = time.time() - journal_module.LEASE_SECONDS - 1
+    os.utime(lease_path, (stale, stale))
+    other = RagJournal(tmp_path / "database.sqlite")
+    owner = local()
+    expired_checked, resume_first, second_started, second_entered = (Event() for _ in range(4))
+    results = {}
+    real_open, real_unlink = os.open, Path.unlink
+    proxy = SimpleNamespace(**vars(os))
+    proxy.getpid = lambda: owner.pid
+
+    def open_lease(path, *args, **kwargs):
+        if getattr(owner, "pid", None) == 202:
+            if Path(path) == journal.directory / "lease.lock":
+                second_started.set()
+            elif Path(path) == lease_path:
+                second_entered.set()
+        return real_open(path, *args, **kwargs)
+
+    def unlink(path, *args, **kwargs):
+        if path == lease_path and getattr(owner, "pid", None) == 101:
+            expired_checked.set()
+            assert resume_first.wait(10)
+        return real_unlink(path, *args, **kwargs)
+
+    def acquire(candidate, pid):
+        owner.pid = pid
+        try:
+            results[pid] = candidate.acquire_lease()
+        except (OSError, AssertionError) as exc:
+            results[pid] = exc
+
+    proxy.open = open_lease
+    monkeypatch.setattr(journal_module, "os", proxy)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    first = Thread(target=acquire, args=(journal, 101), daemon=True)
+    second = Thread(target=acquire, args=(other, 202), daemon=True)
+    first.start()
+    try:
+        assert expired_checked.wait(10)
+        second.start()
+        assert second_started.wait(10)
+        entered_before_release = second_entered.wait(1)
+    finally:
+        resume_first.set()
+        for worker in (first, second):
+            if worker.ident is not None:
+                worker.join(10)
+    assert not first.is_alive() and not second.is_alive()
+    assert not entered_before_release
+    assert sum(isinstance(result, JournalLease) for result in results.values()) == 1
+    assert list(results.values()).count(None) == 1
+    winner = results[101]
+    assert isinstance(winner, JournalLease)
+    assert winner.path == lease_path and winner.path.is_file()
+    assert winner.path.read_text(encoding="utf-8") == "101"
+    assert winner.stamp == lease_path.stat().st_mtime_ns
+    winner.release()
+
+
+def test_lease_guard_released_on_error(journal, tmp_path, monkeypatch):
+    journal._ensure_directory()
+    lease_path = journal.directory / "lease"
+    other = RagJournal(tmp_path / "database.sqlite")
+    owner = local()
+    creation_failed, resume_first, second_started, second_entered = (Event() for _ in range(4))
+    results = {}
+    real_open, real_utime = os.open, os.utime
+    proxy = SimpleNamespace(**vars(os))
+    proxy.getpid = lambda: owner.pid
+
+    def open_lease(path, *args, **kwargs):
+        if getattr(owner, "pid", None) == 202:
+            if Path(path) == journal.directory / "lease.lock":
+                second_started.set()
+            elif Path(path) == lease_path:
+                second_entered.set()
+        return real_open(path, *args, **kwargs)
+
+    def fail_creation(path, *args, **kwargs):
+        if Path(path) == lease_path and getattr(owner, "pid", None) == 101:
+            stale = time.time() - journal_module.LEASE_SECONDS - 1
+            real_utime(path, (stale, stale))
+            creation_failed.set()
+            assert resume_first.wait(10)
+            raise OSError("虚构租约创建失败")
+        return real_utime(path, *args, **kwargs)
+
+    def acquire(candidate, pid):
+        owner.pid = pid
+        try:
+            results[pid] = candidate.acquire_lease()
+        except (OSError, AssertionError) as exc:
+            results[pid] = exc
+
+    proxy.open, proxy.utime = open_lease, fail_creation
+    monkeypatch.setattr(journal_module, "os", proxy)
+    first = Thread(target=acquire, args=(journal, 101), daemon=True)
+    second = Thread(target=acquire, args=(other, 202), daemon=True)
+    first.start()
+    try:
+        assert creation_failed.wait(10)
+        second.start()
+        assert second_started.wait(10)
+        entered_before_release = second_entered.wait(1)
+    finally:
+        resume_first.set()
+        for worker in (first, second):
+            if worker.ident is not None:
+                worker.join(10)
+    assert not first.is_alive() and not second.is_alive()
+    assert not entered_before_release
+    assert isinstance(results[101], JournalIOError)
+    assert "虚构租约创建失败" in str(results[101])
+    replacement = results[202]
+    assert isinstance(replacement, JournalLease)
+    assert replacement.path == lease_path and replacement.path.is_file()
+    assert replacement.path.read_text(encoding="utf-8") == "202"
+    assert replacement.stamp == lease_path.stat().st_mtime_ns
+    replacement.release()
+
+
+@pytest.mark.parametrize("platform", ["posix", "nt"])
+def test_lease_guard_platform_protocol(journal, monkeypatch, platform):
+    journal._ensure_directory()
+    proxy = SimpleNamespace(**vars(os))
+    proxy.name = platform
+    events = []
+    descriptors = []
+
+    def lock(descriptor, operation, *length):
+        descriptors.append(descriptor)
+        assert os.fstat(descriptor).st_size == (1 if platform == "nt" else 0)
+        if platform == "nt":
+            assert length == (1,)
+            assert os.lseek(descriptor, 0, os.SEEK_CUR) == 0
+        events.append(operation)
+
+    monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace(flock=lock, LOCK_EX=1, LOCK_UN=2))
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(locking=lock, LK_LOCK=1, LK_UNLCK=2))
+    monkeypatch.setattr(journal_module, "os", proxy)
+    with journal._lease_guard():
+        assert events == [1]
+    assert events == [1, 2]
+    assert descriptors[0] == descriptors[1]
+    with pytest.raises(OSError):
+        os.fstat(descriptors[0])
+    assert (journal.directory / "lease.lock").is_file()
+    assert not (journal.directory / "lease").exists()
+
+
+@pytest.mark.parametrize("platform", ["posix", "nt", "unsupported"])
+@pytest.mark.parametrize("failure", ["locking", "import"])
+def test_lease_guard_failure_closes_descriptor(journal, monkeypatch, platform, failure):
+    journal._ensure_directory()
+    proxy = SimpleNamespace(**vars(os))
+    proxy.name = platform
+    descriptors = []
+
+    def open_lock(*args, **kwargs):
+        descriptor = os.open(*args, **kwargs)
+        descriptors.append(descriptor)
+        return descriptor
+
+    def fail_lock(*args):
+        raise OSError("虚构租约互斥失败")
+
+    proxy.open = open_lock
+    monkeypatch.setitem(sys.modules, "fcntl", None if failure == "import" else SimpleNamespace(
+        flock=fail_lock, LOCK_EX=1, LOCK_UN=2,
+    ))
+    monkeypatch.setitem(sys.modules, "msvcrt", None if failure == "import" else SimpleNamespace(
+        locking=fail_lock, LK_LOCK=1, LK_UNLCK=2,
+    ))
+    monkeypatch.setattr(journal_module, "os", proxy)
+    with pytest.raises(JournalIOError):
+        journal.acquire_lease()
+    assert len(descriptors) == 1
+    with pytest.raises(OSError):
+        os.fstat(descriptors[0])
+    assert not (journal.directory / "lease").exists()
+
+
 def test_missing_manifest_does_not_create_files(journal):
     assert journal.read() == []
     assert not journal.directory.exists()
+
+
+@pytest.mark.parametrize("failure", [None, "creation", "replace"])
+def test_posix_directory_fsync_orders_and_errors(journal, tmp_path, monkeypatch, failure):
+    events = []
+    directory_descriptor = 1000000
+    real_open, real_fsync, real_close, real_replace = os.open, os.fsync, os.close, os.replace
+    proxy = SimpleNamespace(**vars(os))
+    proxy.name = "posix"
+
+    def open_directory(path, flags, *args, **kwargs):
+        if flags == os.O_RDONLY and Path(path).is_dir():
+            events.append(("open", Path(path)))
+            return directory_descriptor
+        return real_open(path, flags, *args, **kwargs)
+
+    def fsync(descriptor):
+        if descriptor != directory_descriptor:
+            events.append(("file-fsync", None))
+            return real_fsync(descriptor)
+        events.append(("directory-fsync", None))
+        replaced = any(event[0] == "replace" for event in events)
+        if (failure == "creation" and not replaced) or (failure == "replace" and replaced):
+            raise OSError("虚构目录同步失败")
+
+    def close(descriptor):
+        if descriptor == directory_descriptor:
+            events.append(("close", None))
+        else:
+            real_close(descriptor)
+
+    def replace(source, destination):
+        real_replace(source, destination)
+        events.append(("replace", None))
+
+    proxy.open, proxy.fsync, proxy.close, proxy.replace = open_directory, fsync, close, replace
+    monkeypatch.setattr(journal_module, "os", proxy)
+    if failure:
+        with pytest.raises(JournalIOError, match="虚构目录同步失败"):
+            journal.record([("source", "fictional")])
+        assert events[-1][0] == "close"
+        assert any(event[0] == "replace" for event in events) == (failure == "replace")
+    else:
+        journal.record([("source", "fictional")])
+        assert [value for event, value in events if event == "open"] == [
+            tmp_path, tmp_path / "data", tmp_path / "data" / "rag", journal.directory,
+        ]
+        assert [event for event, _ in events][-4:] == ["replace", "open", "directory-fsync", "close"]
+        assert journal.read() == [("source", "fictional", 1)]
+
+
+@pytest.mark.parametrize("operation", ["write", "utime"])
+def test_failed_lease_creation_removes_owned_file(journal, operation):
+    if operation == "write":
+        with patch.object(journal_module.os, "fdopen") as fdopen:
+            fdopen.return_value.__enter__.return_value.write.side_effect = OSError("虚构租约写失败")
+            with pytest.raises(JournalIOError, match="虚构租约写失败"):
+                journal.acquire_lease()
+    else:
+        with (
+            patch.object(journal_module.os, "utime", side_effect=OSError("虚构租约写失败")),
+            pytest.raises(JournalIOError, match="虚构租约写失败"),
+        ):
+            journal.acquire_lease()
+    assert not (journal.directory / "lease").exists()
+    lease = journal.acquire_lease()
+    assert lease is not None
+    lease.release()
+
+
+@pytest.mark.parametrize("changed", ["st_ino", "st_dev"])
+def test_failed_lease_creation_preserves_replacement(journal, changed):
+    real_stat = os.stat
+
+    def replacement_stat(path, *args, **kwargs):
+        current = real_stat(path, *args, **kwargs)
+        if Path(path) != journal.directory / "lease":
+            return current
+        identity = {"st_ino": current.st_ino, "st_dev": current.st_dev, "st_mtime": current.st_mtime}
+        identity[changed] += 1
+        return SimpleNamespace(**identity)
+
+    with (
+        patch.object(journal_module.os, "stat", replacement_stat),
+        patch.object(journal_module.os, "utime", side_effect=OSError("虚构竞争故障")),
+        pytest.raises(JournalIOError, match="虚构竞争故障"),
+    ):
+        journal.acquire_lease()
+    assert (journal.directory / "lease").is_file()
+
+
+def test_directory_sync_retries_ancestors_after_failure(journal, tmp_path, monkeypatch):
+    synced = []
+    failing_ancestor = tmp_path / "data"
+    fail = True
+
+    def sync_directory(directory):
+        synced.append(directory)
+        if directory == failing_ancestor and fail:
+            raise OSError("虚构祖先同步失败")
+
+    monkeypatch.setattr(journal, "_sync_directory", sync_directory)
+    with pytest.raises(JournalIOError, match="虚构祖先同步失败"):
+        journal._write(1, [("source", "fictional", 1)])
+    assert journal.directory.is_dir()
+    assert not journal.path.exists()
+
+    fail = False
+    synced.clear()
+    journal._write(1, [("source", "fictional", 1)])
+    assert synced == [tmp_path, failing_ancestor, tmp_path / "data" / "rag", journal.directory]
+    assert journal.read() == [("source", "fictional", 1)]
+
+    synced.clear()
+    journal._write(2, [("source", "fictional", 2)])
+    assert synced == [journal.directory]
+
+
+@pytest.mark.parametrize("replacement_timing", ["before-stat", "after-stat"])
+def test_failed_lease_creation_preserves_stale_replacement(journal, monkeypatch, caplog, replacement_timing):
+    real_stat, real_utime = os.stat, os.utime
+    lease_path = journal.directory / "lease"
+    now = time.time()
+    identities = []
+
+    def stat_during_cleanup(path, *args, **kwargs):
+        current = real_stat(path, *args, **kwargs)
+        if Path(path) != lease_path:
+            return current
+        replacement_path = journal.directory / "competitor-lease"
+        replacement_path.write_text("fictional competitor", encoding="utf-8")
+        stale = now - journal_module.LEASE_SECONDS - 1
+        real_utime(replacement_path, (stale, stale))
+        replacement = real_stat(replacement_path)
+        identities.append((current.st_ino, replacement.st_ino))
+        os.replace(replacement_path, lease_path)
+        return current if replacement_timing == "after-stat" else replacement
+
+    monkeypatch.setattr(journal_module.time, "time", lambda: now + journal_module.LEASE_SECONDS + 5)
+    with (
+        caplog.at_level(logging.WARNING),
+        patch.object(journal_module.os, "stat", stat_during_cleanup),
+        patch.object(journal_module.os, "utime", side_effect=OSError("虚构租约更新时间失败")),
+        pytest.raises(JournalIOError, match="虚构租约更新时间失败"),
+    ):
+        journal.acquire_lease()
+    assert identities and all(owned != replacement for owned, replacement in identities)
+    assert lease_path.read_text(encoding="utf-8") == "fictional competitor"
+    assert time.time() - lease_path.stat().st_mtime > journal_module.LEASE_SECONDS
+    assert "可能已过期，保留文件交由后续抢占" in caplog.text

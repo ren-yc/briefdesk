@@ -165,8 +165,10 @@ JOURNAL_PROBE = (
     INSTALLED_GUARD
     + "import json, pathlib\n"
     "import briefdesk\n"
+    "from platformdirs import user_data_dir\n"
     "from briefdesk import paths\n"
     "from briefdesk.plugins.rag.journal import RagJournal\n"
+    "default_root = user_data_dir('briefdesk', appauthor=False)\n"
     "journal = RagJournal(paths.user_data_dir() / 'data' / 'smoke.sqlite')\n"
     "journal.record([('smoke', 'fictional-message')])\n"
     "assert journal.read() == [('smoke', 'fictional-message', 1)]\n"
@@ -177,7 +179,7 @@ JOURNAL_PROBE = (
     "    if path.is_file() and (path.name == 'pending.json' or path.name == 'lease'\n"
     "    or path.name.startswith('pending.corrupt-')))\n"
     "print('JOURNAL-OK ' + json.dumps({'path': str(journal.path),\n"
-    "    'exists': journal.path.is_file(), 'installed': leaks}))\n"
+    "    'exists': journal.path.is_file(), 'installed': leaks, 'default_root': default_root}))\n"
 )
 
 
@@ -651,20 +653,24 @@ def assert_pseudonym_isolation(python: Path, cwd: Path, data_dir: Path) -> None:
 
 
 def assert_journal_isolation(python: Path, cwd: Path, data_dir: Path) -> None:
-    """真写索引侧车，核对隔离落点与真实用户目录的前后指纹。"""
+    """真写索引侧车，默认落点使用测试独占目录，避免应用并发写入造成误报。"""
     import hashlib
 
     env = {key: value for key, value in os.environ.items() if key in ENV_ALLOWLIST}
-    real_root = Path(run(
+    platform_root = cwd / "journal-platform-default"
+    env["WIN_PD_OVERRIDE_LOCAL_APPDATA" if os.name == "nt" else "XDG_DATA_HOME"] = str(platform_root)
+    default_root = Path(run(
         [str(python), "-c", "from platformdirs import user_data_dir; print(user_data_dir('briefdesk', appauthor=False))"],
         env=env, timeout=120, cwd=cwd,
     ).strip())
-    before = snapshot_tree(real_root)
+    if not default_root.resolve().is_relative_to(platform_root.resolve()):
+        raise SmokeFailure(f"子进程平台默认根未落在测试独占目录：{default_root}")
     env.update(BRIEFDESK_DATA_DIR=str(data_dir), BRIEFDESK_KEYRING="0", PYTHONIOENCODING="utf-8")
     try:
         output = run([str(python), "-c", JOURNAL_PROBE], env=env, timeout=180, cwd=cwd)
     finally:
-        assert_tree_unchanged(real_root, before, why="RAG 侧车泄漏到真实用户目录")
+        if any(path.is_file() for path in (default_root / "rag").rglob("*")):
+            raise SmokeFailure("RAG 侧车泄漏到测试独占的平台默认目录")
     marker = next((line for line in reversed(output.splitlines()) if line.startswith("JOURNAL-OK ")), None)
     if marker is None:
         raise SmokeFailure("RAG 侧车探针未输出标记")
@@ -672,13 +678,15 @@ def assert_journal_isolation(python: Path, cwd: Path, data_dir: Path) -> None:
         payload = json.loads(marker[len("JOURNAL-OK "):])
     except ValueError as error:
         raise SmokeFailure("RAG 侧车探针标记后的 JSON 非法") from error
+    if Path(str(payload.get("default_root", ""))).resolve() != default_root.resolve():
+        raise SmokeFailure("RAG 侧车子进程的平台默认根与独占目录不一致")
     identity = os.path.normcase(os.path.realpath(data_dir / "data" / "smoke.sqlite"))
     expected = data_dir / "rag" / hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16] / "pending.json"
     if Path(str(payload.get("path", ""))) != expected or payload.get("exists") is not True:
         raise SmokeFailure("RAG 侧车未落在注入的数据根目录")
     if payload.get("installed"):
         raise SmokeFailure("安装目录出现 RAG 侧车产物")
-    log("安装态守卫通过：RAG 侧车隔离落盘，真实用户目录零改动")
+    log("安装态守卫通过：RAG 侧车隔离落盘，独占默认目录零泄漏")
 
 
 def wait_ready(base: str, log_path: Path, timeout: float = 60.0, *, app: Any = None) -> None:

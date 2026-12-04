@@ -1141,6 +1141,23 @@ async def _backfill_default_categories(db: aiosqlite.Connection) -> None:
 
 async def insert_item(item: ItemInput) -> str:
     db = await get_db()
+    return await _insert_item(db, item, commit=True)
+
+
+async def insert_item_with_marker(
+    item: ItemInput, source: str, msg_id: str, content: str,
+) -> str:
+    """新卡、标记与富化档案同进同退，避免档案失败留下无法进入缓存的卡片。"""
+    db = await get_db()
+    async with atomic_transaction(db):
+        item_id = await _insert_item(db, item)
+        await _mark_message_processed(db, source, msg_id, content)
+    return item_id
+
+
+async def _insert_item(
+    db: aiosqlite.Connection, item: ItemInput, *, commit: bool = False,
+) -> str:
     item_id = str(uuid.uuid4())
     created_at = datetime.now(UTC).isoformat()
     # INSERT OR IGNORE + RETURNING：唯一键 (source, source_msg_id) 冲突时
@@ -1178,7 +1195,8 @@ async def insert_item(item: ItemInput) -> str:
             created_at,
         ),
     )
-    await db.commit()
+    if commit:
+        await db.commit()
     if row is not None:
         return str(row["id"])
     # 冲突路径：返回冲突行的**真实 id**——这正是为了避免把未插入的新 uuid
@@ -2073,17 +2091,23 @@ async def mark_message_processed(source: str, msg_id: str, content: str) -> None
     只能退回 OCR 前的原文，处理时的 OCR 文本永久丢失。
     """
     db = await get_db()
-    now = datetime.now(UTC).isoformat()
     async with atomic_transaction(db):
-        await db.execute(
-            "INSERT OR IGNORE INTO processed_messages (source, msg_id, processed_at) VALUES (?, ?, ?)",
-            (source, msg_id, now),
-        )
-        await db.execute(
-            "INSERT OR IGNORE INTO enriched_messages (source, msg_id, content, created_at) "
-            "VALUES (?, ?, ?, ?)",
-            (source, msg_id, content, now),
-        )
+        await _mark_message_processed(db, source, msg_id, content)
+
+
+async def _mark_message_processed(
+    db: aiosqlite.Connection, source: str, msg_id: str, content: str,
+) -> None:
+    now = datetime.now(UTC).isoformat()
+    await db.execute(
+        "INSERT OR IGNORE INTO processed_messages (source, msg_id, processed_at) VALUES (?, ?, ?)",
+        (source, msg_id, now),
+    )
+    await db.execute(
+        "INSERT OR IGNORE INTO enriched_messages (source, msg_id, content, created_at) "
+        "VALUES (?, ?, ?, ?)",
+        (source, msg_id, content, now),
+    )
 
 
 async def mark_messages_processed(rows: list[tuple[str, str, str]]) -> None:

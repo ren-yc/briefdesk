@@ -79,6 +79,7 @@ _EMBED_FAIL_BACKOFF_BASE = 60.0  # 回填失败退避基数（秒）
 _EMBED_FAIL_BACKOFF_CAP = 600.0  # 退避封顶（秒）
 _EMBED_SETTLEMENT_TIMEOUT = 5.0
 _SKIPPED_RECHECK_BUDGET = 200
+_INDEX_KEYS_CHUNK = 400
 
 
 def embed_fail_backoff(step: int) -> float:
@@ -398,6 +399,7 @@ class RagEngine:
 
     async def _pending_content(
         self, db: aiosqlite.Connection, key: tuple[str, str],
+        allowed: set[tuple[str, str]],
     ) -> tuple[ChunkRow | None, bool]:
         source, msg_id = key
         raw = await fetch_one(db, "SELECT * FROM raw_messages WHERE source=? AND msg_id=?", key)
@@ -409,9 +411,13 @@ class RagEngine:
             raw["content"] if raw is not None else "",
         )
         hosted = any(host is not None for host in (raw, chunk))
+        metadata = raw if raw is not None else chunk
+        if metadata is not None and (source, metadata["session_id"]) not in allowed:
+            # 恢复不授予重新出境权限；已退出索引范围的正文不得发给嵌入供应商。
+            # 返回不可索引让调用方删除派生索引后 ack，写回前同样复查当前范围。
+            return None, hosted
         if not hosted or not _indexable(content):
             return None, hosted
-        metadata = raw if raw is not None else chunk
         return ChunkRow(
             source=source, msg_id=msg_id, content=content,
             session_id=metadata["session_id"] if metadata is not None else "",
@@ -479,8 +485,9 @@ class RagEngine:
                     rows: list[ChunkRow] = []
                     async with storage_lock:
                         self._raise_if_retired()
+                        allowed = await self._allowed_sessions(db, self.settings.group_only, None)
                         for key in keys:
-                            row, _ = await self._pending_content(db, key)
+                            row, _ = await self._pending_content(db, key, allowed)
                             if row is not None:
                                 rows.append(row)
                     vectors = await ai_ports.embed_texts([row.content for row in rows]) if rows else []
@@ -488,12 +495,13 @@ class RagEngine:
                         raise RuntimeError(f"恢复嵌入返回数不符（{len(vectors)}/{len(rows)}）")
                     async with storage_lock:
                         self._raise_if_retired()
+                        allowed = await self._allowed_sessions(db, self.settings.group_only, None)
                         current_rows: list[ChunkRow] = []
                         current_vectors: list[list[float]] = []
                         dropped: list[tuple[str, str]] = []
                         snapshots = {(row.source, row.msg_id): (row, vector) for row, vector in zip(rows, vectors, strict=True)}
                         for key in keys:
-                            current, hosted = await self._pending_content(db, key)
+                            current, hosted = await self._pending_content(db, key, allowed)
                             if current is None:
                                 dropped.append(key)
                                 if not hosted:
@@ -739,24 +747,30 @@ class RagEngine:
             return
         # 锁外快照可能与实时写入交错，删除判据必须在持锁后按当前正文复核；
         # 否则会删掉已经恢复可索引的 chunk，并让该键被跳过账本挡住。
-        placeholders = ", ".join("(?, ?)" for _ in keys)
-        rows = await fetch_all(
-            db,
-            "SELECT source, msg_id, content FROM rag_chunks "
-            f"WHERE (source, msg_id) IN (VALUES {placeholders})",
-            [value for key in keys for value in key],
-        )
-        keys = [(row["source"], row["msg_id"]) for row in rows if not _indexable(row["content"])]
-        if not keys:
-            return
-        await delete_chunks(db, keys)
-        if await get_meta(db, "fts_tokenizer"):
-            cursor = await db.executemany(
-                "DELETE FROM rag_fts WHERE source = ? AND msg_id = ?", keys
+        deleted = 0
+        fts_enabled = bool(await get_meta(db, "fts_tokenizer"))
+        for start in range(0, len(keys), _INDEX_KEYS_CHUNK):
+            chunk = keys[start:start + _INDEX_KEYS_CHUNK]
+            placeholders = ", ".join("(?, ?)" for _ in chunk)
+            rows = await fetch_all(
+                db,
+                "SELECT source, msg_id, content FROM rag_chunks "
+                f"WHERE (source, msg_id) IN (VALUES {placeholders})",
+                [value for key in chunk for value in key],
             )
-            await cursor.close()
-            await db.commit()
-        logger.warning("rag: 回填清理不可索引的历史 chunk %d 行", len(keys))
+            dirty = [(row["source"], row["msg_id"]) for row in rows if not _indexable(row["content"])]
+            if not dirty:
+                continue
+            await delete_chunks(db, dirty)
+            if fts_enabled:
+                cursor = await db.executemany(
+                    "DELETE FROM rag_fts WHERE source = ? AND msg_id = ?", dirty,
+                )
+                await cursor.close()
+                await db.commit()
+            deleted += len(dirty)
+        if deleted:
+            logger.warning("rag: 回填清理不可索引的历史 chunk %d 行", deleted)
 
     async def _recover_skipped_with_content(self, db: aiosqlite.Connection) -> int:
         """限额复核无 chunk 的跳过登记，仅为可索引档案重新开放回填。"""

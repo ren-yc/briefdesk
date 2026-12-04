@@ -394,13 +394,14 @@ class TestJournalProbeContract:
         names = [name for name, _ in calls]
         assert names.index("install_wheel") < names.index("journal") < names.index("console_script")
 
-    @pytest.mark.parametrize("fault", ["none", "missing-marker", "wrong-path", "missing-file", "installed", "real-write"])
+    @pytest.mark.parametrize("fault", ["none", "missing-marker", "wrong-path", "missing-file", "installed", "default-write", "application-write", "wrong-default-root"])
     def test_journal_probe_checks_writes_and_leaks(self, tmp_path, monkeypatch, fault):
         import hashlib
         import json
         import os
 
-        real_root = tmp_path / "real"
+        default_root = tmp_path / "journal-platform-default" / "briefdesk"
+        real_root = tmp_path / "application-data"
         data_root = tmp_path / "isolated"
         identity = os.path.normcase(os.path.realpath(data_root / "data" / "smoke.sqlite"))
         expected = data_root / "rag" / hashlib.sha256(identity.encode()).hexdigest()[:16] / "pending.json"
@@ -409,11 +410,16 @@ class TestJournalProbeContract:
         def fake_run(command, *, env, timeout, cwd):
             calls.append((command, env.copy(), cwd))
             if len(calls) == 1:
-                return str(real_root)
-            if fault == "real-write":
+                return str(default_root)
+            if fault == "default-write":
+                leaked = default_root / "rag" / "fictional-db"
+                leaked.mkdir(parents=True)
+                (leaked / "pending.json").write_text("{}", encoding="utf-8")
+            if fault == "application-write":
                 real_root.mkdir()
                 (real_root / "leaked.json").write_text("{}", encoding="utf-8")
             payload = {
+                "default_root": str(real_root if fault == "wrong-default-root" else default_root),
                 "path": str(real_root / "pending.json" if fault == "wrong-path" else expected),
                 "exists": fault != "missing-file",
                 "installed": ["rag/pending.json"] if fault == "installed" else [],
@@ -421,7 +427,7 @@ class TestJournalProbeContract:
             return "no marker" if fault == "missing-marker" else "JOURNAL-OK " + json.dumps(payload)
 
         monkeypatch.setattr(wheel_smoke, "run", fake_run)
-        if fault == "none":
+        if fault in ("none", "application-write"):
             wheel_smoke.assert_journal_isolation(tmp_path / "python", tmp_path, data_root)
         else:
             with pytest.raises(SmokeFailure):
@@ -429,10 +435,35 @@ class TestJournalProbeContract:
         assert len(calls) == 2
         assert calls[1][0][2] == wheel_smoke.JOURNAL_PROBE
         assert calls[1][1]["BRIEFDESK_DATA_DIR"] == str(data_root)
+        platform_variable = "WIN_PD_OVERRIDE_LOCAL_APPDATA" if os.name == "nt" else "XDG_DATA_HOME"
+        assert calls[0][1][platform_variable] == str(tmp_path / "journal-platform-default")
+        assert calls[1][1][platform_variable] == str(tmp_path / "journal-platform-default")
         assert wheel_smoke.JOURNAL_PROBE.startswith(wheel_smoke.INSTALLED_GUARD)
         tree = ast.parse(wheel_smoke.JOURNAL_PROBE)
         called = {node.func.attr for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)}
         assert {"record", "ack", "read"} <= called
+
+    @pytest.mark.parametrize("leak", [False, True])
+    def test_journal_probe_verifies_subprocess_default_root(self, tmp_path, monkeypatch, leak):
+        import sys
+
+        root = Path(__file__).resolve().parent.parent
+        probe = (
+            f"import sys; sys.path.insert(0, {str(root)!r})\n"
+            + wheel_smoke.JOURNAL_PROBE[len(wheel_smoke.INSTALLED_GUARD):]
+        )
+        if leak:
+            probe += (
+                "leaked = pathlib.Path(default_root) / 'rag' / 'fictional-db'\n"
+                "leaked.mkdir(parents=True, exist_ok=True)\n"
+                "(leaked / 'pending.json').write_text('{}', encoding='utf-8')\n"
+            )
+        monkeypatch.setattr(wheel_smoke, "JOURNAL_PROBE", probe)
+        if leak:
+            with pytest.raises(SmokeFailure, match="泄漏到测试独占的平台默认目录"):
+                wheel_smoke.assert_journal_isolation(Path(sys.executable), tmp_path, tmp_path / "isolated")
+        else:
+            wheel_smoke.assert_journal_isolation(Path(sys.executable), tmp_path, tmp_path / "isolated")
 
 
 class TestPseudonymProbeContract:
