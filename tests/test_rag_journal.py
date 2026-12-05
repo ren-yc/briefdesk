@@ -970,18 +970,28 @@ def test_directory_sync_retries_ancestors_after_failure(journal, tmp_path, monke
     assert synced == [journal.directory]
 
 
-def test_directory_chain_syncs_created_ancestors_only(tmp_path, directory_fsyncs, monkeypatch):
+@pytest.mark.parametrize("open_index_first", [False, True], ids=["journal-only", "index-then-journal"])
+async def test_directory_chain_syncs_created_ancestors_only(tmp_path, directory_fsyncs, monkeypatch, open_index_first):
+    from briefdesk.plugins.rag.storage import RagStorage
+
     data_root = tmp_path / "deep" / "nested" / "data"
     monkeypatch.setenv("BRIEFDESK_DATA_DIR", str(data_root))
     journal = RagJournal(tmp_path / "database.sqlite")
     assert not data_root.exists()
 
-    journal.record([("source", "fictional")])
-    # 新建了几层就同步几层父目录项，而且只在创建处向上推进到既有祖先为止。
-    assert directory_fsyncs == [
+    chain = [
         tmp_path, tmp_path / "deep", data_root.parent, data_root, data_root / "rag", journal.directory,
-        journal.directory,
     ]
+    store = RagStorage(tmp_path / "database.sqlite")
+    try:
+        if open_index_first:
+            await store.open()
+            assert directory_fsyncs == chain
+        journal.record([("source", "fictional")])
+    finally:
+        await store.close()
+    # 新建了几层就同步几层父目录项，而且只在创建处向上推进到既有祖先为止。
+    assert directory_fsyncs == chain + [journal.directory]
     assert tmp_path.parent not in directory_fsyncs
     assert journal.read() == [("source", "fictional", 1)]
 
@@ -1103,25 +1113,27 @@ def test_directory_chain_failure_retries_after_restart(tmp_path, directory_fsync
 
     def fail_ancestor(descriptor):
         real_fsync(descriptor)
-        if directory_fsyncs[-1] == data_root:
+        if directory_fsyncs[-1] == tmp_path:
             raise OSError("虚构祖先同步失败")
 
     with monkeypatch.context() as failure:
         failure.setattr(journal_module.os, "fsync", fail_ancestor)
         with pytest.raises(JournalIOError, match="虚构祖先同步失败"):
             journal.record([("source", "fictional")])
-    assert directory_fsyncs == [tmp_path, tmp_path / "deep", data_root.parent, data_root]
+    assert directory_fsyncs == [tmp_path]
     assert journal.directory.is_dir()
     assert not journal.path.exists()
     assert journal._pending_directory_sync == [
         tmp_path, tmp_path / "deep", data_root.parent, data_root, data_root / "rag", journal.directory,
     ]
 
+    del journal
     restarted = RagJournal(tmp_path / "database.sqlite")
     directory_fsyncs.clear()
     restarted.record([("source", "fictional")])
     assert directory_fsyncs == [
-        restarted.directory, restarted.directory.parent, restarted.directory.parent.parent, restarted.directory,
+        tmp_path, tmp_path / "deep", data_root.parent, data_root, data_root / "rag", restarted.directory,
+        restarted.directory,
     ]
     assert restarted._pending_directory_sync == []
     assert restarted.read() == [("source", "fictional", 1)]

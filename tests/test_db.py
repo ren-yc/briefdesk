@@ -1067,81 +1067,57 @@ class TestCloseDbLatch:
         with pytest.raises(RuntimeError):
             await get_embed_db()
 
-    async def test_embed_connection_quarantine_rejects_shared_users(self):
-        """连接进入未确认终态后，取连接、读向量与写向量都失败关闭。
+    async def test_index_quarantine_does_not_block_core_embeddings(self):
+        """索引隔离不影响核心去重连接的取得、向量写入与缓存加载。"""
+        from briefdesk.plugins.rag.storage import RagStorage
 
-        去重批尾的向量落库与缓存加载不经过 RAG 引擎，只挡引擎内部挡不住它们：
-        这条连接上的未决 DELETE 可能随它们的 commit 一起发布。
-        """
-
-        from briefdesk import db as db_module
-        from briefdesk.db import get_embed_db
-
-        saved = db_module._embed_connection_unresolved
-        db_module._embed_connection_unresolved = False
+        store = RagStorage(self._db_path)
         try:
-            db_module.mark_embed_connection_unresolved()
-            assert db_module.embed_connection_unresolved()
-            with pytest.raises(RuntimeError, match="重启应用"):
-                await get_embed_db()
-            with pytest.raises(RuntimeError, match="重启应用"):
-                await load_embeddings("test-model")
-            with pytest.raises(RuntimeError, match="重启应用"):
-                await upsert_embeddings([("i1", "test-model", [1.0])])
+            with patch.object(config, "db_path", self._db_path):
+                await get_db()
+                store.quarantine("虚构索引收尾失败")
+                await upsert_embeddings([("fictional-item", "fictional-model", [1.0, 0.0])])
+                assert await load_embeddings("fictional-model") == {"fictional-item": [1.0, 0.0]}
+                assert store.is_quarantined
         finally:
-            db_module._embed_connection_unresolved = saved
+            await store.close()
 
-    async def test_embed_connection_quarantined_after_waiting_for_lock(
-        self, monkeypatch
-    ):
-        """已取得连接、等锁期间才置位时，写入也必须被拒。
-
-        只在接口入口检查的实现会在这里照旧 executemany 并 commit，把未确认
-        连接上的未决删除一并发布。门闩替身让「写入已停在等锁处」可确定观察，
-        不靠 sleep 赌调度。
-        """
-
+    async def test_index_quarantine_during_core_lock_wait_does_not_block_write(self, monkeypatch):
+        """核心写入等锁时索引隔离，已排队的去重写入仍须正常提交。"""
         from briefdesk import db as db_module
-        from briefdesk.db import get_db, get_embed_db, upsert_embeddings
+        from briefdesk.plugins.rag.storage import RagStorage
 
-        class _GateLock:
-            def __init__(self) -> None:
+        class GateLock:
+            def __init__(self):
                 self.entered = asyncio.Event()
                 self.release = asyncio.Event()
 
-            async def __aenter__(self) -> None:
+            async def __aenter__(self):
                 self.entered.set()
                 await self.release.wait()
 
-            async def __aexit__(self, *exc: object) -> bool:
+            async def __aexit__(self, *exc):
                 return False
 
-        gate = _GateLock()
-        saved = db_module._embed_connection_unresolved
-        db_module._embed_connection_unresolved = False
+        gate = GateLock()
+        store = RagStorage(self._db_path)
+        write = None
         try:
             with patch.object(config, "db_path", self._db_path):
-                await get_db()  # 建表
-                embed_db = await get_embed_db()
+                await get_db()
                 monkeypatch.setattr(db_module, "_embed_lock", gate)
-                write = asyncio.create_task(
-                    upsert_embeddings([("i1", "test-model", [0.1, 0.2])])
-                )
-                await asyncio.wait_for(gate.entered.wait(), timeout=5)
-                db_module.mark_embed_connection_unresolved()
+                write = asyncio.create_task(upsert_embeddings([("fictional-item", "fictional-model", [0.1, 0.2])]))
+                await asyncio.wait_for(gate.entered.wait(), 5)
+                store.quarantine("虚构索引收尾失败")
                 gate.release.set()
-                with pytest.raises(RuntimeError, match="重启应用"):
-                    await asyncio.wait_for(write, timeout=5)
-                cursor = await embed_db.execute(
-                    "SELECT COUNT(*) AS c FROM item_embeddings"
-                )
-                try:
-                    assert (await cursor.fetchone())["c"] == 0
-                finally:
-                    await cursor.close()
+                await asyncio.wait_for(write, 5)
+                assert await load_embeddings("fictional-model") == {"fictional-item": [0.1, 0.2]}
+                assert store.is_quarantined
         finally:
-            await close_db()
-            db_module._embed_connection_unresolved = saved
+            gate.release.set()
+            if write is not None:
+                await asyncio.gather(write, return_exceptions=True)
+            await store.close()
 
 
 class TestGetItemTextsByIds:
