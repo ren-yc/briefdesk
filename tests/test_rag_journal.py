@@ -148,16 +148,24 @@ def test_write_failure_preserves_previous_manifest(journal, operation):
     assert list(journal.directory.iterdir()) == [journal.path]
 
 
-def test_lease_competition_and_stale_takeover(journal, tmp_path):
+def test_lease_competition_and_stale_takeover(journal, tmp_path, monkeypatch):
+    clock = SimpleNamespace(now_ns=2_000_000_000_000_000_000)
+    monkeypatch.setattr(journal_module, "time", SimpleNamespace(
+        time=lambda: clock.now_ns / 1_000_000_000,
+        time_ns=lambda: clock.now_ns,
+    ))
     other = RagJournal(tmp_path / "database.sqlite")
     first = journal.acquire_lease()
     assert first is not None
     assert first.path.read_text(encoding="utf-8") == str(os.getpid())
     assert other.acquire_lease() is None
-    stale = time.time() - journal_module.LEASE_SECONDS - 1
-    os.utime(first.path, (stale, stale))
+    clock.now_ns = first.stamp + journal_module.LEASE_SECONDS * 1_000_000_000
+    assert other.acquire_lease() is None
+    clock.now_ns += 1_000_000_000
     replacement = other.acquire_lease()
     assert replacement is not None
+    assert replacement.stamp != first.stamp
+    assert replacement.path.stat().st_mtime_ns == replacement.stamp
     first.release()
     assert replacement.path.exists()
     replacement.release()
@@ -970,18 +978,28 @@ def test_directory_sync_retries_ancestors_after_failure(journal, tmp_path, monke
     assert synced == [journal.directory]
 
 
-def test_directory_chain_syncs_created_ancestors_only(tmp_path, directory_fsyncs, monkeypatch):
+@pytest.mark.parametrize("open_index_first", [False, True], ids=["journal-only", "index-then-journal"])
+async def test_directory_chain_syncs_created_ancestors_only(tmp_path, directory_fsyncs, monkeypatch, open_index_first):
+    from briefdesk.plugins.rag.storage import RagStorage
+
     data_root = tmp_path / "deep" / "nested" / "data"
     monkeypatch.setenv("BRIEFDESK_DATA_DIR", str(data_root))
     journal = RagJournal(tmp_path / "database.sqlite")
     assert not data_root.exists()
 
-    journal.record([("source", "fictional")])
-    # 新建了几层就同步几层父目录项，而且只在创建处向上推进到既有祖先为止。
-    assert directory_fsyncs == [
+    chain = [
         tmp_path, tmp_path / "deep", data_root.parent, data_root, data_root / "rag", journal.directory,
-        journal.directory,
     ]
+    store = RagStorage(tmp_path / "database.sqlite")
+    try:
+        if open_index_first:
+            await store.open()
+            assert directory_fsyncs == chain
+        journal.record([("source", "fictional")])
+    finally:
+        await store.close()
+    # 新建了几层就同步几层父目录项，而且只在创建处向上推进到既有祖先为止。
+    assert directory_fsyncs == chain + [journal.directory]
     assert tmp_path.parent not in directory_fsyncs
     assert journal.read() == [("source", "fictional", 1)]
 
@@ -1094,7 +1112,8 @@ def test_directory_chain_syncs_for_new_instance(journal, tmp_path, directory_fsy
     assert directory_fsyncs == [restarted.directory]
 
 
-def test_directory_chain_failure_retries_after_restart(tmp_path, directory_fsyncs, monkeypatch):
+def test_directory_chain_failure_retries_after_same_process_takeover(tmp_path, directory_fsyncs, monkeypatch):
+    """同进程新实例接管共享登记；不证明进程重启后的待办持久化。"""
     data_root = tmp_path / "deep" / "nested" / "data"
     monkeypatch.setenv("BRIEFDESK_DATA_DIR", str(data_root))
     journal = RagJournal(tmp_path / "database.sqlite")
@@ -1103,28 +1122,30 @@ def test_directory_chain_failure_retries_after_restart(tmp_path, directory_fsync
 
     def fail_ancestor(descriptor):
         real_fsync(descriptor)
-        if directory_fsyncs[-1] == data_root:
+        if directory_fsyncs[-1] == tmp_path:
             raise OSError("虚构祖先同步失败")
 
     with monkeypatch.context() as failure:
         failure.setattr(journal_module.os, "fsync", fail_ancestor)
         with pytest.raises(JournalIOError, match="虚构祖先同步失败"):
             journal.record([("source", "fictional")])
-    assert directory_fsyncs == [tmp_path, tmp_path / "deep", data_root.parent, data_root]
+    assert directory_fsyncs == [tmp_path]
     assert journal.directory.is_dir()
     assert not journal.path.exists()
     assert journal._pending_directory_sync == [
         tmp_path, tmp_path / "deep", data_root.parent, data_root, data_root / "rag", journal.directory,
     ]
 
-    restarted = RagJournal(tmp_path / "database.sqlite")
+    del journal
+    successor = RagJournal(tmp_path / "database.sqlite")
     directory_fsyncs.clear()
-    restarted.record([("source", "fictional")])
+    successor.record([("source", "fictional")])
     assert directory_fsyncs == [
-        restarted.directory, restarted.directory.parent, restarted.directory.parent.parent, restarted.directory,
+        tmp_path, tmp_path / "deep", data_root.parent, data_root, data_root / "rag", successor.directory,
+        successor.directory,
     ]
-    assert restarted._pending_directory_sync == []
-    assert restarted.read() == [("source", "fictional", 1)]
+    assert successor._pending_directory_sync == []
+    assert successor.read() == [("source", "fictional", 1)]
 
 
 def test_failed_lease_creation_cleans_up_when_fstat_fails(journal, monkeypatch):

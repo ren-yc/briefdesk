@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -13,6 +12,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import RLock
+from weakref import WeakValueDictionary
 
 from briefdesk import paths
 
@@ -54,20 +54,37 @@ class JournalLease:
             raise JournalIOError(str(exc)) from exc
 
 
-class RagJournal:
-    def __init__(self, db_path: str | os.PathLike[str]) -> None:
-        identity = os.path.normcase(os.path.realpath(db_path))
-        db_key = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
-        # 相对覆盖路径在构造时锚定为绝对路径：否则进程 chdir 之后清单会落到另一个目录，
-        # 而目录项同步也会停在 `.` 上看不到数据根之上的新目录。
-        self.directory = (paths.user_data_dir() / "rag" / db_key).absolute()
-        self.path = self.directory / "pending.json"
-        self._lock = RLock()
-        # 待同步的目录项清单：None 表示本实例还没算过，空列表表示已同步完成，
+class _DirectoryState:
+    def __init__(self) -> None:
+        self.lock = RLock()
+        self.pending: list[Path] | None = None
+
+
+_DIRECTORY_STATES: WeakValueDictionary[str, _DirectoryState] = WeakValueDictionary()
+_PENDING_DIRECTORY_STATES: dict[str, _DirectoryState] = {}
+_DIRECTORY_STATES_LOCK = RLock()
+
+
+class DirectoryDurability:
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        identity = self._directory_identity = os.path.normcase(os.path.realpath(directory))
+        with _DIRECTORY_STATES_LOCK:
+            state = _DIRECTORY_STATES.get(identity)
+            if state is None:
+                state = _DirectoryState()
+                _DIRECTORY_STATES[identity] = state
+        self._directory_state = state
+        self._lock = state.lock
+        # 待同步的目录项清单：None 表示同路径消费者还没算过，空列表表示已同步完成，
         # 非空表示上次同步失败、调用方下次写入时重试（已同步的层级重复同步无副作用）。
-        self._pending_directory_sync: list[Path] | None = None
-        # 租约清理未取得互斥锁时留待下次获取重试；文件仍在，必须保留身份以免误删接管者。
-        self._pending_discards: list[tuple[Path, os.stat_result | None, int]] = []
+        with self._lock:
+            if state.pending == []:
+                state.pending = None
+
+    @property
+    def _pending_directory_sync(self) -> list[Path] | None:
+        return self._directory_state.pending
 
     @staticmethod
     def _sync_directory(directory: Path) -> None:
@@ -96,32 +113,50 @@ class RagJournal:
         return missing
 
     def _ensure_directory(self) -> None:
-        try:
-            if self._pending_directory_sync is None:
-                # 先算再建：mkdir(parents=True) 可能建出几层之后才失败，那时目录已存在，
-                # 只按存在性重算会漏掉这些从未同步过的祖先。清单一旦算好就保留到成功为止。
-                #
-                # 每个实例首次写入前无条件重做三层应用自建目录：目录已存在不代表目录项已持久化，
-                # 重启后的新实例必须重来，否则崩溃后清单与它的父目录项仍可能一起消失。
-                # mkdir(parents=True) 可能新建数据根之上的目录，这些目录的父目录项同样要持久化，
-                # 同步范围到「第一个既有祖先」为止——它直接装着新建的目录，仍要同步父目录项；
-                # 再往上的既有祖先不参与，它们在数据根已存在时不会被打开，因此只可穿越而不可读的
-                # 上层目录不会把「索引照常可用」的安装变成全阻塞。
-                # 回归见 test_directory_chain_syncs_created_ancestors_only、
-                # test_journal_skips_unreadable_ancestor_above_data_root、test_mkdir_failure_keeps_chain_for_retry。
-                created = self._missing_directories()
-                self._pending_directory_sync = list(dict.fromkeys([
-                    *(directory.parent for directory in reversed(created)),
-                    self.directory,
-                    self.directory.parent,
-                    self.directory.parent.parent,
-                ]))
-            self.directory.mkdir(parents=True, exist_ok=True)
-            for directory in self._pending_directory_sync:
-                self._sync_directory(directory)
-            self._pending_directory_sync = []
-        except OSError as exc:
-            raise JournalIOError(str(exc)) from exc
+        with self._lock:
+            try:
+                if self._directory_state.pending is None:
+                    # 先算再建：mkdir(parents=True) 可能建出几层之后才失败，那时目录已存在，
+                    # 只按存在性重算会漏掉这些从未同步过的祖先。清单一旦算好就保留到成功为止。
+                    #
+                    # 新消费者接管时共享未完成链；已完成时重新同步三层应用自建目录，
+                    # 目录已存在不代表目录项已持久化，否则崩溃后清单与它的父目录项仍可能一起消失。
+                    # mkdir(parents=True) 可能新建数据根之上的目录，这些目录的父目录项同样要持久化，
+                    # 同步范围到「第一个既有祖先」为止——它直接装着新建的目录，仍要同步父目录项；
+                    # 再往上的既有祖先不参与，它们在数据根已存在时不会被打开，因此只可穿越而不可读的
+                    # 上层目录不会把「索引照常可用」的安装变成全阻塞。
+                    # 回归见 test_directory_chain_syncs_created_ancestors_only、
+                    # test_journal_skips_unreadable_ancestor_above_data_root、test_mkdir_failure_keeps_chain_for_retry。
+                    created = self._missing_directories()
+                    self._directory_state.pending = list(dict.fromkeys([
+                        *(directory.parent for directory in reversed(created)),
+                        self.directory,
+                        self.directory.parent,
+                        self.directory.parent.parent,
+                    ]))
+                    with _DIRECTORY_STATES_LOCK:
+                        _PENDING_DIRECTORY_STATES[self._directory_identity] = self._directory_state
+                self.directory.mkdir(parents=True, exist_ok=True)
+                for directory in self._directory_state.pending:
+                    self._sync_directory(directory)
+                self._directory_state.pending = []
+                with _DIRECTORY_STATES_LOCK:
+                    _PENDING_DIRECTORY_STATES.pop(self._directory_identity, None)
+            except OSError as exc:
+                raise JournalIOError(str(exc)) from exc
+
+
+class RagJournal(DirectoryDurability):
+    def __init__(
+        self, db_path: str | os.PathLike[str],
+        *, data_root: str | os.PathLike[str] | None = None,
+    ) -> None:
+        # 相对覆盖路径在构造时锚定为绝对路径：否则进程 chdir 之后清单会落到另一个目录，
+        # 而目录项同步也会停在 `.` 上看不到数据根之上的新目录。
+        super().__init__(paths.rag_index_dir(db_path, data_root=data_root))
+        self.path = self.directory / "pending.json"
+        # 租约清理未取得互斥锁时留待下次获取重试；文件仍在，必须保留身份以免误删接管者。
+        self._pending_discards: list[tuple[Path, os.stat_result | None, int]] = []
 
     def _load(self) -> tuple[int, list[PendingKey]]:
         try:

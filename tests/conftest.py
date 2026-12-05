@@ -79,7 +79,7 @@ def temp_db(tmp_path):
 
     返回路径而非连接——需要真实文件库的用例（关闭门闩、备份/恢复、WAL）
     都要求自己按各自口径建连接（部分还需同一文件的两条连接）；生命周期
-    由 pytest 的 tmp_path 托管，无需用例关闭连接。
+    路径由 pytest 的 tmp_path 托管；实际连接与 worker 必须由使用方关闭。
     """
     return str(tmp_path / "briefdesk-test.sqlite")
 

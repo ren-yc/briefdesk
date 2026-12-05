@@ -383,7 +383,7 @@ async def _run() -> None:
             await _reap_task(periodic_task)
         await manager.teardown_all()
         logger.info(
-            "插件已关闭 (%s)", fmt_dur(time_module.perf_counter() - shutdown_start)
+            "插件与索引 worker 已关闭 (%s)", fmt_dur(time_module.perf_counter() - shutdown_start)
         )
         # 关闭数据库连接，停掉 aiosqlite 的非 daemon worker 线程，
         # 否则解释器退出 join 该线程时进程挂死
