@@ -295,6 +295,8 @@ class TestRagJournalRecovery:
         await self.core_db.execute("INSERT INTO enriched_messages VALUES(?,?,?,?)", (*self.key, self.row.content, "fictional-time"))
         await self.core_db.execute("DELETE FROM raw_messages WHERE source=? AND msg_id=?", self.key)
         await self.db.commit()
+        await self.core_db.commit()
+        assert not self.core_db.in_transaction
         self.journal.record([self.key])
         restarted = self._restart()
         await restarted.recover_pending()
@@ -547,12 +549,16 @@ class TestRagJournalRecovery:
 
     @pytest.mark.parametrize("setup", ["recorded", "sync-failure"])
     async def test_recovery_reembeds_pending_key_with_matching_chunk(self, setup):
-        from briefdesk.plugins.rag.db import sync_fts, upsert_chunks, upsert_embeddings
+        from briefdesk.plugins.rag.db import upsert_chunks, upsert_embeddings
 
         await upsert_chunks(self.db, [self.row])
         await upsert_embeddings(self.db, [self.key], [[0.0, 1.0]], "journal-model", "old")
-        await sync_fts(self.db, [replace(self.row, content="虚构旧正文")])
+        await self.db.execute(
+            "INSERT INTO rag_fts(content,sender_name,group_name,source,msg_id) VALUES(?,?,?,?,?)",
+            ("虚构旧正文", self.row.sender_name, self.row.group_name, *self.key),
+        )
         await self.db.commit()
+        assert (await self._rows("rag_fts"))[0]["content"] == "虚构旧正文"
         if setup == "recorded":
             self.journal.record([self.key])
         else:
@@ -565,7 +571,7 @@ class TestRagJournalRecovery:
                 pytest.raises(RuntimeError, match="虚构 FTS 重建失败"),
             ):
                 await self.engine._persist_chunks([self.row], [], [], "journal-model")
-            assert (await self._rows("rag_fts"))[0]["content"] == self.row.content
+            assert (await self._rows("rag_fts"))[0]["content"] == "虚构旧正文"
         assert (await self._rows("rag_chunks"))[0]["content"] == self.row.content
         assert self.journal.read() == [(*self.key, 1)]
         with patch.object(self.journal, "ack", wraps=self.journal.ack) as ack:
@@ -3437,14 +3443,17 @@ class TestRagRouter:
         assert response.json()["available"] is False
 
     @pytest.mark.parametrize("ready", [True, False])
-    async def test_status_does_not_take_storage_lock_when_ready(self, memory_db, ready):
+    async def test_status_does_not_take_storage_lock_when_ready(self, memory_db, tmp_path, ready):
         from briefdesk import db as core_db
         from briefdesk.plugins.rag.config import RagSettings
         from briefdesk.plugins.rag.engine import RagEngine
 
-        engine = RagEngine(RagSettings(), db_factory=AsyncMock(return_value=memory_db))
+        engine = RagEngine(RagSettings(), db_factory=AsyncMock(return_value=memory_db),
+                           storage=RagStorage(tmp_path / "fictional-core.sqlite", data_root=tmp_path))
         if ready:
             await engine.prepare()
+        factory_calls = engine._db_factory.await_count
+        index_read = Mock(side_effect=AssertionError("状态请求不得读取索引连接"))
         assert engine.schema_ready is ready
         with pytest.raises(AttributeError):
             engine.schema_ready = False
@@ -3461,6 +3470,7 @@ class TestRagRouter:
             patch.object(engine, "_schema_lock", schema_lock),
             patch.object(core_db, "storage_lock", storage_lock),
             patch.object(self.router_module, "storage_lock", storage_lock, create=True),
+            patch.object(engine.storage, "read", index_read),
         ):
             for _ in range(2):
                 response = await self.router_module.rag_status()
@@ -3472,7 +3482,8 @@ class TestRagRouter:
         storage_lock.acquire.assert_not_awaited()
         schema_lock.__aenter__.assert_not_awaited()
         schema_lock.acquire.assert_not_awaited()
-        engine._db_factory.assert_not_awaited() if not ready else None
+        assert engine._db_factory.await_count == factory_calls
+        index_read.assert_not_called()
 
     async def test_ask_roundtrip_and_shapes(self):
         from unittest.mock import patch
@@ -4168,7 +4179,11 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
                     asyncio.gather(refresh, return_exceptions=True), timeout=5
                 )
 
-        assert not edb.in_transaction
+        try:
+            assert not edb.in_transaction
+        except ValueError:
+            assert cancel_at == "rollback-error"
+            assert self.engine.storage.is_quarantined
         assert not get_embed_lock().locked()
         row = await fetch_one(independent, sql, self.key)
         row_gone = row is None
@@ -6176,7 +6191,7 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         """拦截首个 await 后才捕获世代的实现：工厂等待期间的更新须保留。"""
         factory_suspended = asyncio.Event()
         release_factory = asyncio.Event()
-        real_factory = self.engine._read_embedding_snapshot
+        real_factory = self.engine._db_factory
 
         async def paused_factory(*args, **kwargs):
             if not factory_suspended.is_set():
@@ -6184,7 +6199,7 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
                 await asyncio.wait_for(release_factory.wait(), timeout=5)
             return await real_factory(*args, **kwargs)
 
-        monkeypatch.setattr(self.engine, "_read_embedding_snapshot", paused_factory)
+        monkeypatch.setattr(self.engine, "_db_factory", paused_factory)
         refresh = asyncio.create_task(self.engine.warm_vectors())
         try:
             await asyncio.wait_for(factory_suspended.wait(), timeout=5)

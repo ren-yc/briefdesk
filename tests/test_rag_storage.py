@@ -9,7 +9,8 @@ import re
 import sqlite3
 import weakref
 from pathlib import Path
-from threading import Event, get_ident
+from threading import Event, Thread, get_ident
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -28,6 +29,17 @@ from briefdesk.plugins.rag.journal import (
     RagJournal,
 )
 from briefdesk.plugins.rag.storage import RagStorage
+
+
+def _connection_worker(connection):
+    return getattr(connection, "_thread", connection)
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_connection_worker_supports_legacy_and_wrapped_threads(wrapped):
+    worker = Thread()
+    connection = SimpleNamespace(_thread=worker) if wrapped else worker
+    assert _connection_worker(connection) is worker
 
 
 @pytest.fixture
@@ -82,6 +94,201 @@ async def _seed_maintenance_facts(core, rows):
     )
     await cursor.close()
     await core.commit()
+
+
+@pytest.mark.parametrize("recovery_fails", [False, True])
+async def test_activate_recovers_dimensions_before_warming(index_engine, memory_db, monkeypatch, recovery_fails):
+    from briefdesk.plugins.rag.plugin import RagPlugin
+
+    engine = index_engine
+    engine.settings.backfill_days = 0
+    await _seed_maintenance_facts(memory_db, [
+        ("pending-a", "enabled", "虚构待恢复正文"),
+        ("pending-b", "enabled", "虚构待恢复正文"),
+        ("confirmed", "enabled", "虚构已确认正文"),
+    ])
+    keys = [("fictional-source", key) for key in ("pending-a", "pending-b", "confirmed")]
+    async with engine.storage.transaction() as index:
+        await rag_db.upsert_chunks(index, [_chunk(key[1]) for key in keys])
+        await rag_db.upsert_embeddings(index, keys, [[1.0, 0.0], [1.0, 0.0], [1.0, 0.0, 0.0]],
+                                       "fictional-model", "old")
+    engine._journal.record(keys[:2])
+    embed = AsyncMock(side_effect=lambda texts: [[1.0, 0.0, 0.0] for text in texts])
+    if recovery_fails:
+        embed.side_effect = RuntimeError("虚构嵌入暂不可用")
+    monkeypatch.setattr("briefdesk.ai_ports.embed_texts", embed)
+    warmed = asyncio.Event()
+    warm = engine.warm_vectors
+
+    async def checked_warm(force_full=False):
+        assert engine.recovery_ready
+        assert engine._journal.read() == []
+        await warm(force_full=force_full)
+        warmed.set()
+
+    monkeypatch.setattr(engine, "warm_vectors", checked_warm)
+    plugin = RagPlugin()
+    plugin._engine = engine
+    monkeypatch.setattr(plugin, "_spawn_backfill", Mock())
+    await plugin.activate(None)
+    if recovery_fails:
+        assert not warmed.is_set()
+        assert not engine.recovery_ready
+        async with engine.storage.read() as index:
+            assert len(await rag_db.fetch_all(index, "SELECT * FROM rag_chunk_embeddings")) == 3
+        embed.side_effect = lambda texts: [[1.0, 0.0, 0.0] for text in texts]
+        maintenance = asyncio.create_task(plugin._maintenance_loop())
+        try:
+            await asyncio.wait_for(warmed.wait(), 5)
+        finally:
+            maintenance.cancel()
+            await asyncio.gather(maintenance, return_exceptions=True)
+    assert warmed.is_set()
+    assert set(engine._vec_entries) == set(keys)
+    async with engine.storage.read() as index:
+        vectors = await rag_db.fetch_all(index, "SELECT * FROM rag_chunk_embeddings")
+    assert len(vectors) == 3
+    assert all(len(rag_db.json.loads(row["embedding"])) == 3 for row in vectors)
+
+
+async def test_keyword_scope_remains_locked_while_waiting_for_index(index_engine, memory_db, monkeypatch):
+    engine = index_engine
+    monkeypatch.setattr(rag_engine, "storage_lock", asyncio.Lock())
+    await _seed_maintenance_facts(memory_db, [("private", "enabled", "虚构开会通知")])
+    async with engine.storage.transaction() as index:
+        row = _chunk("private")
+        await rag_db.upsert_chunks(index, [row])
+        await rag_db.sync_fts(index, [row])
+    monkeypatch.setattr("briefdesk.ai_ports.embed_texts", AsyncMock(side_effect=RuntimeError("虚构离线")))
+    monkeypatch.setattr(engine, "_refresh_vector_cache", AsyncMock())
+    scope_read = asyncio.Event()
+    disable_attempted = asyncio.Event()
+    disable_acquired = asyncio.Event()
+    allowed_sessions = engine._allowed_sessions
+
+    async def observed_scope(*args):
+        allowed = await allowed_sessions(*args)
+        scope_read.set()
+        return allowed
+
+    async def disable_session():
+        disable_attempted.set()
+        async with rag_engine.storage_lock:
+            disable_acquired.set()
+            await memory_db.execute("UPDATE sessions SET enabled=0")
+            await memory_db.commit()
+
+    monkeypatch.setattr(engine, "_allowed_sessions", observed_scope)
+    await engine.storage.lock.acquire()
+    retrieval = asyncio.create_task(engine.retrieve("开会"))
+    disable = None
+    try:
+        await asyncio.wait_for(scope_read.wait(), 5)
+        disable = asyncio.create_task(disable_session())
+        await asyncio.wait_for(disable_attempted.wait(), 5)
+        await asyncio.sleep(0)
+        assert not disable_acquired.is_set()
+        assert rag_engine.storage_lock.locked()
+        assert not disable.done()
+    finally:
+        engine.storage.lock.release()
+        await asyncio.wait_for(asyncio.gather(retrieval, *([disable] if disable else [])), 5)
+    assert retrieval.result()
+    assert await engine.retrieve("开会") is None
+
+
+async def test_backfill_restores_core_card_links_on_empty_index(index_engine, memory_db, monkeypatch):
+    await _seed_maintenance_facts(memory_db, [
+        ("linked", "enabled", "虚构开会通知"), ("unlinked", "enabled", "虚构开会通知"),
+    ])
+    await memory_db.executemany(
+        "INSERT INTO items(id,category,title,source_quote,source_group,source,source_msg_id,msg_time,created_at) "
+        "VALUES(?,'活动通知','虚构卡片','虚构引文','虚构群',?,?,1,'fictional-time')",
+        [("fictional-card", "fictional-source", "linked"),
+         ("other-source-card", "other-source", "unlinked")],
+    )
+    await memory_db.commit()
+    monkeypatch.setattr("briefdesk.ai_ports.embed_texts", AsyncMock(return_value=[[1.0, 0.0], [1.0, 0.0]]))
+    assert await index_engine.backfill_step(1) == 2
+    monkeypatch.setattr("briefdesk.ai_ports.embed_texts", AsyncMock(return_value=[[1.0, 0.0]]))
+    hits = await index_engine.retrieve("开会")
+    assert {hit.chunk.msg_id: hit.chunk.item_id for hit in hits} == {
+        "linked": "fictional-card", "unlinked": "",
+    }
+
+
+@pytest.mark.parametrize("failure_at", ["body", "commit"])
+async def test_skipped_recheck_cursor_stays_on_rolled_back_page(index_engine, memory_db, monkeypatch, failure_at):
+    engine = index_engine
+    monkeypatch.setattr(rag_engine, "_INDEX_KEYS_CHUNK", 1)
+    monkeypatch.setattr(rag_engine, "_SKIPPED_RECHECK_BUDGET", 2)
+    await _seed_maintenance_facts(memory_db, [(key, "enabled", "虚构正文") for key in ("a", "b", "c")])
+    await memory_db.executemany("INSERT INTO enriched_messages VALUES(?,?,?,?)", [
+        ("fictional-source", key, "虚构可复核正文", "fictional-time") for key in ("a", "b", "c")
+    ])
+    await memory_db.commit()
+    async with engine.storage.transaction() as index:
+        await rag_db.mark_skipped(index, [("fictional-source", key) for key in ("a", "b", "c")])
+    clear = rag_engine.clear_skipped
+    commit = engine.storage._connection.commit
+    clearing = False
+
+    async def failing_clear(*args):
+        nonlocal clearing
+        await clear(*args)
+        clearing = True
+        if failure_at == "body":
+            raise RuntimeError("虚构复核事务失败")
+
+    async def failing_commit():
+        if clearing:
+            raise RuntimeError("虚构复核事务失败")
+        await commit()
+
+    with monkeypatch.context() as failure:
+        failure.setattr(rag_engine, "clear_skipped", failing_clear)
+        if failure_at == "commit":
+            failure.setattr(engine.storage._connection, "commit", failing_commit)
+        with pytest.raises(RuntimeError, match="虚构复核事务失败"):
+            await engine.maintenance_gc()
+    assert engine._skipped_recheck_cursor is None
+    async with engine.storage.read() as index:
+        assert len(await rag_db.fetch_all(index, "SELECT * FROM rag_skipped")) == 3
+    assert await engine.maintenance_gc() == 2
+    assert engine._skipped_recheck_cursor == ("fictional-source", "b")
+    async with engine.storage.read() as index:
+        assert [row["msg_id"] for row in await rag_db.fetch_all(index, "SELECT * FROM rag_skipped")] == ["c"]
+
+
+@pytest.mark.parametrize("keyword_path", ["fts", "like", "vectors"])
+async def test_large_session_scope_uses_one_binding_before_limit(index_store, keyword_path):
+    allowed = {("fictional-source", f"session-{number}") for number in range(17000)}
+    allowed.add(("fictional-source", "可见\"会话"))
+    clause, bindings = rag_db.scope_sql(allowed)
+    async with index_store.transaction() as index:
+        rows = [_chunk("hidden", "disabled", timestamp=99),
+                _chunk("cross-source", "session-0", source="other-source", timestamp=98),
+                _chunk("visible", "可见\"会话", timestamp=1)]
+        await rag_db.upsert_chunks(index, rows)
+        await rag_db.sync_fts(index, rows)
+        await rag_db.upsert_embeddings(index, [(row.source, row.msg_id) for row in rows],
+                                       [[1.0, 0.0]] * 3, "fictional-model", "stamp")
+    await index_store._connection._execute(
+        index_store._connection._conn.setlimit, sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 32766,
+    )
+    async with index_store.read() as index:
+        if keyword_path == "vectors":
+            vectors, watermark = await rag_db.fetch_new_embeddings(index, "fictional-model", "", allowed)
+            assert [row["msg_id"] for row in vectors] == ["visible"]
+        hits = await rag_db.fts_search(index, "开会通知" if keyword_path == "fts" else "开会", 1, allowed)
+        vectors, watermark = await rag_db.fetch_new_embeddings(index, "fictional-model", "", allowed)
+        assert [row.msg_id for row in hits] == ["visible"]
+        assert [row["msg_id"] for row in vectors] == ["visible"]
+        assert watermark == "stamp"
+        assert await rag_db.fts_search(index, "开会", 1, set()) == []
+        assert await rag_db.fetch_new_embeddings(index, "fictional-model", "", set()) == ([], "")
+    assert clause.count("?") == len(bindings) == 1
+    assert len(rag_db.scope_sql({("fictional-source", "single")})[1]) == 1
 
 
 async def test_backfill_pages_keys_before_budget_and_reads_only_candidate_bodies(index_engine, memory_db, monkeypatch):
@@ -300,14 +507,14 @@ async def test_cancelled_initial_connect_is_drained_with_legacy_cancel_semantics
         assert not initializing[0].cancelled()
         release.set()
         await asyncio.wait_for(store.close(), 2)
-        worker = getattr(connections[0], "_thread", connections[0])
+        worker = _connection_worker(connections[0])
         assert not worker.is_alive()
     finally:
         release.set()
         await asyncio.gather(opener, return_exceptions=True)
         if connections:
             connection = connections[0]
-            worker = getattr(connection, "_thread", connection)
+            worker = _connection_worker(connection)
             if worker.is_alive():
                 if hasattr(connection, "stop"):
                     connection.stop()
@@ -334,7 +541,7 @@ async def test_index_fixture_setup_failure_closes_connection(tmp_path, monkeypat
         with pytest.raises(AssertionError):
             await anext(fixture)
         assert stores[0].is_closed
-        worker = getattr(stores[0]._connection, "_thread", stores[0]._connection)
+        worker = _connection_worker(stores[0]._connection)
         assert not worker.is_alive()
     finally:
         await fixture.aclose()
@@ -933,7 +1140,7 @@ async def test_pending_begin_is_not_mistaken_for_finished_transaction(memory_db,
         if writer is not None:
             await asyncio.gather(writer, return_exceptions=True)
         await engine.teardown()
-    assert not raw._thread.is_alive()
+    assert not _connection_worker(raw).is_alive()
 
 
 async def test_quarantine_rejects_retained_views_and_close_never_revives(index_store, monkeypatch):
@@ -947,7 +1154,7 @@ async def test_quarantine_rejects_retained_views_and_close_never_revives(index_s
         await cursor.close()
     await index_store.close()
     await index_store.close()
-    assert not index_store._connection._thread.is_alive()
+    assert not _connection_worker(index_store._connection).is_alive()
     monkeypatch.setattr(rag_storage.aiosqlite, "connect", Mock(side_effect=AssertionError("禁止复活")))
     with pytest.raises(RuntimeError, match="隔离"):
         async with index_store.transaction():
@@ -961,8 +1168,8 @@ async def test_quarantine_rejects_retained_views_and_close_never_revives(index_s
 async def test_cancelled_close_still_reaps_index_worker(index_store, monkeypatch):
     raw = index_store._connection
     real_close = raw.close
-    join = Mock(wraps=raw._thread.join)
-    monkeypatch.setattr(raw._thread, "join", join)
+    join = Mock(wraps=_connection_worker(raw).join)
+    monkeypatch.setattr(_connection_worker(raw), "join", join)
     entered = asyncio.Event()
     release = asyncio.Event()
 
@@ -982,7 +1189,7 @@ async def test_cancelled_close_still_reaps_index_worker(index_store, monkeypatch
     finally:
         release.set()
         await index_store.close()
-    assert not raw._thread.is_alive()
+    assert not _connection_worker(raw).is_alive()
     join.assert_called_once()
 
 
@@ -1006,7 +1213,7 @@ async def test_close_timeout_quarantines_without_stalling_core(index_store, memo
         release.set()
         monkeypatch.setattr(rag_storage, "CLOSE_TIMEOUT", 5.0)
         await index_store.close()
-    assert not raw._thread.is_alive()
+    assert not _connection_worker(raw).is_alive()
 
 
 @pytest.mark.parametrize("query", ["开会", "开会通知"])
@@ -1143,21 +1350,38 @@ async def test_repeated_cancellation_waits_for_rollback_and_preserves_intent(ind
     assert _counts(store.path) == (0, 0, 0)
 
 
-async def test_core_facts_are_never_read_under_index_lock(index_engine, memory_db, monkeypatch):
+async def test_core_facts_are_never_read_under_index_lock(index_store, memory_db, tmp_path, monkeypatch):
+    await _seed_maintenance_facts(memory_db, [("pending", "enabled", "虚构待恢复正文")])
+    journal = RagJournal(tmp_path / "fictional-core.sqlite", data_root=tmp_path / "data")
+    engine = RagEngine(RagSettings(backfill_days=-1), db_factory=AsyncMock(return_value=memory_db),
+                       storage=index_store, journal=journal)
     execute = memory_db.execute
+    queries = []
 
     async def checked_execute(*args, **kwargs):
-        assert not index_engine.storage.lock.locked()
+        assert not index_store.lock.locked()
+        queries.append(args[0])
         return await execute(*args, **kwargs)
 
     monkeypatch.setattr(memory_db, "execute", checked_execute)
     monkeypatch.setattr("briefdesk.ai_ports.embed_texts", AsyncMock(return_value=[[1.0, 0.0]]))
-    await index_engine.prepare()
-    await index_engine.backfill_step(1)
-    await index_engine.maintenance_gc()
-    await index_engine.warm_vectors(force_full=True)
-    await index_engine.recover_pending()
-    await index_engine.retrieve("虚构问题")
+    monkeypatch.setattr("briefdesk.ai_ports.embed_model_name", lambda: "fictional-model")
+    try:
+        assert not engine.schema_ready
+        await engine.prepare()
+        assert any("SELECT source, msg_id, sender_id FROM raw_messages" in sql for sql in queries)
+        queries.clear()
+        journal.record([("fictional-source", "pending")])
+        await engine.recover_pending()
+        assert engine.recovery_ready
+        assert any("SELECT * FROM raw_messages" in sql for sql in queries)
+        assert journal.read() == []
+        await engine.backfill_step(1)
+        await engine.maintenance_gc()
+        await engine.warm_vectors(force_full=True)
+        await engine.retrieve("虚构问题")
+    finally:
+        await engine.teardown()
 
 
 @pytest.mark.parametrize("failed_task", ["_backfill_task", "_gc_task"])
@@ -1189,7 +1413,7 @@ async def test_failed_plugin_task_still_closes_index_and_reaps_other_task(index_
     assert stopped.is_set()
     assert all(task.done() for task in tasks)
     assert index_engine.storage.is_closed
-    assert not index_engine.storage._connection._thread.is_alive()
+    assert not _connection_worker(index_engine.storage._connection).is_alive()
     assert index_engine._vec_watermark == ""
     assert plugin._engine is None and get_engine() is None
 
@@ -1199,18 +1423,18 @@ async def test_close_error_still_joins_the_index_worker(tmp_path, monkeypatch):
     await store.open()
     connection = store._connection
     close = connection.close
-    join = Mock(wraps=connection._thread.join)
+    join = Mock(wraps=_connection_worker(connection).join)
 
     async def failed_close():
         await close()
         raise sqlite3.OperationalError("模拟关闭失败")
 
     monkeypatch.setattr(connection, "close", failed_close)
-    monkeypatch.setattr(connection._thread, "join", join)
+    monkeypatch.setattr(_connection_worker(connection), "join", join)
     with pytest.raises(sqlite3.OperationalError, match="关闭失败"):
         await store.close()
     assert store.is_closed
-    assert not connection._thread.is_alive()
+    assert not _connection_worker(connection).is_alive()
     join.assert_called_once()
 
 

@@ -296,11 +296,10 @@ def scope_sql(
     """把调用方查好的会话白名单绑定到索引 SQL，必须放在 LIMIT 前。"""
     if not allowed_sessions:
         return " AND 0", []
-    ordered = sorted(allowed_sessions)
-    placeholders = ", ".join("(?, ?)" for _ in ordered)
     return (
-        f" AND ({alias}.source, {alias}.session_id) IN (VALUES {placeholders})",
-        [value for session in ordered for value in session],
+        (f" AND ({alias}.source, {alias}.session_id) IN "
+         "(SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?))"),
+        [json.dumps(sorted(allowed_sessions))],
     )
 
 
@@ -397,8 +396,8 @@ async def upsert_chunks(
         "session_id=excluded.session_id, group_name=excluded.group_name, "
         "msg_time=excluded.msg_time, "
         "content=excluded.content, "
-        # item_id 条件覆盖：回填（backfill）重建的 ChunkRow 不携带 item_id
-        # （空串），无条件覆盖会把运行期已写入的「消息→卡片」引用永久清空
+        # item_id 条件覆盖：核心事实无关联时回填仍传空串，
+        # 无条件覆盖会把运行期已写入的「消息→卡片」引用永久清空
         # 空串时保留既有值，非空时（消息重处理）才覆盖。
         "item_id=CASE WHEN excluded.item_id='' THEN rag_chunks.item_id "
         "ELSE excluded.item_id END, "

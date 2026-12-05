@@ -1084,8 +1084,16 @@ class TestCloseDbLatch:
         store = RagStorage(self._db_path)
         try:
             with patch.object(config, "db_path", self._db_path):
-                await get_db()
+                core = await get_db()
+                cursor = await core.execute("PRAGMA database_list")
+                assert Path((await cursor.fetchone())["file"]) == Path(self._db_path)
+                await cursor.close()
+                await store.open()
+                index = store._connection
                 store.quarantine("虚构索引收尾失败")
+                await asyncio.wait_for(asyncio.shield(store._close_task), 5)
+                with pytest.raises(ValueError, match="no active connection"):
+                    await index.execute("SELECT 1")
                 await upsert_embeddings([("fictional-item", "fictional-model", [1.0, 0.0])])
                 assert await load_embeddings("fictional-model") == {"fictional-item": [1.0, 0.0]}
                 assert store.is_quarantined
@@ -1114,11 +1122,20 @@ class TestCloseDbLatch:
         write = None
         try:
             with patch.object(config, "db_path", self._db_path):
-                await get_db()
+                core = await get_db()
+                cursor = await core.execute("PRAGMA database_list")
+                assert Path((await cursor.fetchone())["file"]) == Path(self._db_path)
+                await cursor.close()
+                await store.open()
+                index = store._connection
                 monkeypatch.setattr(db_module, "_embed_lock", gate)
                 write = asyncio.create_task(upsert_embeddings([("fictional-item", "fictional-model", [0.1, 0.2])]))
                 await asyncio.wait_for(gate.entered.wait(), 5)
                 store.quarantine("虚构索引收尾失败")
+                await asyncio.wait_for(asyncio.shield(store._close_task), 5)
+                with pytest.raises(ValueError, match="no active connection"):
+                    await index.execute("SELECT 1")
+                assert not write.done()
                 gate.release.set()
                 await asyncio.wait_for(write, 5)
                 assert await load_embeddings("fictional-model") == {"fictional-item": [0.1, 0.2]}
@@ -1128,6 +1145,30 @@ class TestCloseDbLatch:
             if write is not None:
                 await asyncio.gather(write, return_exceptions=True)
             await store.close()
+
+
+async def test_core_fixture_closes_test_connections_after_failure(tmp_path):
+    from briefdesk.db import get_embed_db
+
+    holder = SimpleNamespace()
+    setup = TestCloseDbLatch._autouse_setup.__wrapped__(holder, str(tmp_path / "fictional-core.sqlite"))
+    core = embeddings = None
+    try:
+        await anext(setup)
+        with patch.object(config, "db_path", holder._db_path):
+            core = await get_db()
+            embeddings = await get_embed_db()
+        with pytest.raises(AssertionError, match="虚构用例断言失败"):
+            await setup.athrow(AssertionError("虚构用例断言失败"))
+        for connection in (core, embeddings):
+            with pytest.raises(ValueError, match="no active connection"):
+                await connection.execute("SELECT 1")
+        assert holder._db_module._db_closed is holder._saved_closed
+    finally:
+        await setup.aclose()
+        for connection in (core, embeddings):
+            if connection is not None:
+                await connection.close()
 
 
 class TestGetItemTextsByIds:

@@ -1112,7 +1112,8 @@ def test_directory_chain_syncs_for_new_instance(journal, tmp_path, directory_fsy
     assert directory_fsyncs == [restarted.directory]
 
 
-def test_directory_chain_failure_retries_after_restart(tmp_path, directory_fsyncs, monkeypatch):
+def test_directory_chain_failure_retries_after_same_process_takeover(tmp_path, directory_fsyncs, monkeypatch):
+    """同进程新实例接管共享登记；不证明进程重启后的待办持久化。"""
     data_root = tmp_path / "deep" / "nested" / "data"
     monkeypatch.setenv("BRIEFDESK_DATA_DIR", str(data_root))
     journal = RagJournal(tmp_path / "database.sqlite")
@@ -1136,15 +1137,15 @@ def test_directory_chain_failure_retries_after_restart(tmp_path, directory_fsync
     ]
 
     del journal
-    restarted = RagJournal(tmp_path / "database.sqlite")
+    successor = RagJournal(tmp_path / "database.sqlite")
     directory_fsyncs.clear()
-    restarted.record([("source", "fictional")])
+    successor.record([("source", "fictional")])
     assert directory_fsyncs == [
-        tmp_path, tmp_path / "deep", data_root.parent, data_root, data_root / "rag", restarted.directory,
-        restarted.directory,
+        tmp_path, tmp_path / "deep", data_root.parent, data_root, data_root / "rag", successor.directory,
+        successor.directory,
     ]
-    assert restarted._pending_directory_sync == []
-    assert restarted.read() == [("source", "fictional", 1)]
+    assert successor._pending_directory_sync == []
+    assert successor.read() == [("source", "fictional", 1)]
 
 
 def test_failed_lease_creation_cleans_up_when_fstat_fails(journal, monkeypatch):

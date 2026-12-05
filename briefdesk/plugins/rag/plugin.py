@@ -149,8 +149,9 @@ class RagPlugin(StagePlugin, WebPlugin):
             if self._engine.storage is None:
                 self._engine.storage = RagStorage(config.db_path)
             await self._engine.prepare()
-            await self._engine.warm_vectors()
         await self._engine.recover_pending()
+        if self._engine.recovery_ready:
+            await self._engine.warm_vectors()
         self._engine.on_backfill_kick = self._spawn_backfill
         self._spawn_backfill()
 

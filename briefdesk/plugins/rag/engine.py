@@ -627,7 +627,7 @@ class RagEngine:
                     source=raw_row["source"], msg_id=raw_row["msg_id"],
                     session_id=raw_row["session_id"], group_name=raw_row["group_name"],
                     sender_name=raw_row["sender_name"], msg_time=raw_row["msg_time"],
-                    content=content, sender_id=raw_row["sender_id"],
+                    content=content, sender_id=raw_row["sender_id"], item_id=raw_row["item_id"],
                 ))
             else:
                 skipped_keys.append((raw_row["source"], raw_row["msg_id"]))
@@ -690,8 +690,10 @@ class RagEngine:
         bodies = await fetch_all(
             core, "SELECT r.source,r.msg_id,r.session_id,r.group_name,r.sender_name,"
             "r.sender_id,r.timestamp AS msg_time,a.content AS archived_content,"
-            "r.content AS raw_content FROM raw_messages r LEFT JOIN enriched_messages a "
+            "r.content AS raw_content,COALESCE(i.id,'') AS item_id "
+            "FROM raw_messages r LEFT JOIN enriched_messages a "
             "ON a.source=r.source AND a.msg_id=r.msg_id "
+            "LEFT JOIN items i ON i.source=r.source AND i.source_msg_id=r.msg_id "
             f"WHERE (r.source,r.msg_id) IN (VALUES {placeholders})",
             [value for row in candidates for value in (row["source"], row["msg_id"])],
         )
@@ -1063,10 +1065,16 @@ class RagEngine:
                 exc_info=True,
             )
         await self._ensure_db_ready()
-        db = await self._db_factory()
         async with self._refresh_lock:
             await self._refresh_vector_cache()
-        allowed = await self._allowed_sessions(db, self.settings.group_only, session_id)
+        fts_rows: list[ChunkRow] = []
+        async with storage_lock:
+            db = await self._db_factory()
+            allowed = await self._allowed_sessions(db, self.settings.group_only, session_id)
+            if self._fts_enabled:
+                assert self.storage is not None
+                async with self.storage.read() as index:
+                    fts_rows = await fts_search(index, cleaned, self.settings.fts_limit, allowed)
         if (
             not self._vec_entries
             and not self._stale_warned
@@ -1098,12 +1106,6 @@ class RagEngine:
                     q_vec, mats, self.settings.top_k, _VEC_MIN_COS
                 ):
                     vec_hits.append((chunks[idx], float(sim)))
-        fts_rows: list[ChunkRow] = []
-        if self._fts_enabled:
-            assert self.storage is not None
-            async with self.storage.read() as index:
-                fts_rows = await fts_search(index, cleaned, self.settings.fts_limit, allowed)
-
         fused: dict[tuple[str, str], _FusionEntry] = {}
         for rank, (chunk, sim) in enumerate(vec_hits, start=1):
             entry = fused.setdefault(
