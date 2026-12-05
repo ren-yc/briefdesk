@@ -560,29 +560,55 @@ async def backfill_candidates(
     db: aiosqlite.Connection, core_rows: list[dict], model: str,
     allowed_sessions: set[tuple[str, str]], limit: int,
 ) -> list[dict]:
-    """核心快照与索引反连接；先过滤作用域、缺口与空正文，再截断预算。"""
-    chunks = {(row["source"], row["msg_id"]): row
-              for row in await fetch_all(db, "SELECT source, msg_id, content FROM rag_chunks")}
-    embeddings = {(row["source"], row["msg_id"]): row["model"]
-                  for row in await fetch_all(db, "SELECT source, msg_id, model FROM rag_chunk_embeddings")}
-    skipped = {(row["source"], row["msg_id"])
-               for row in await fetch_all(db, "SELECT source, msg_id FROM rag_skipped")}
+    """按核心键批次反连接；元数据页只筛缺口，正文页再排除空正文。"""
+    core_rows = [row for row in core_rows
+                 if (row["source"], row["session_id"]) in allowed_sessions]
+    if not core_rows or limit <= 0:
+        return []
+    states = {}
+    for start in range(0, len(core_rows), 400):
+        batch = core_rows[start:start + 400]
+        placeholders = ", ".join("(?, ?)" for _ in batch)
+        rows = await fetch_all(
+            db, "SELECT k.column1 AS source,k.column2 AS msg_id,c.content AS chunk_content,e.model,"
+            f"s.msg_id AS skipped_id FROM (VALUES {placeholders}) k "
+            "LEFT JOIN rag_chunks c ON c.source=k.column1 AND c.msg_id=k.column2 "
+            "LEFT JOIN rag_chunk_embeddings e ON e.source=k.column1 AND e.msg_id=k.column2 "
+            "LEFT JOIN rag_skipped s ON s.source=k.column1 AND s.msg_id=k.column2 "
+            "WHERE s.msg_id IS NULL AND (c.msg_id IS NULL OR e.model IS NULL OR e.model<>?)",
+            [*[value for row in batch for value in (row["source"], row["msg_id"])], model],
+        )
+        states.update({(row["source"], row["msg_id"]): row for row in rows})
     selected: list[dict] = []
     for raw in core_rows:
         key = (raw["source"], raw["msg_id"])
-        chunk = chunks.get(key)
-        if (raw["source"], raw["session_id"]) not in allowed_sessions or key in skipped:
+        state = states.get(key)
+        if state is None:
             continue
-        if chunk is not None and embeddings.get(key) == model:
-            continue
-        chunk_content = chunk["content"] if chunk is not None else None
-        if not any((content or "").strip(" \t") for content in
-                   (raw["archived_content"], chunk_content, raw["raw_content"])):
+        chunk_content = state["chunk_content"]
+        if "raw_content" in raw and not any((content or "").strip(" \t") for content in
+                                           (raw["archived_content"], chunk_content, raw["raw_content"])):
             continue
         selected.append({**raw, "chunk_content": chunk_content})
         if len(selected) >= limit:
             break
     return selected
+
+
+async def skipped_recheck_keys(
+    db: aiosqlite.Connection, after: tuple[str, str] | None, limit: int,
+) -> list[tuple[str, str]]:
+    """稳定键分页，不携带正文；有 chunk 的登记不占复核页。"""
+    sql = (
+        "SELECT k.source,k.msg_id FROM rag_skipped k WHERE NOT EXISTS "
+        "(SELECT 1 FROM rag_chunks c WHERE c.source=k.source AND c.msg_id=k.msg_id)"
+    )
+    parameters: list[object] = []
+    if after is not None:
+        sql += " AND (k.source,k.msg_id) > (?,?)"
+        parameters.extend(after)
+    rows = await fetch_all(db, sql + " ORDER BY k.source,k.msg_id LIMIT ?", [*parameters, limit])
+    return [(row["source"], row["msg_id"]) for row in rows]
 
 
 async def skipped_recheck_candidates(
@@ -591,10 +617,15 @@ async def skipped_recheck_candidates(
     after: tuple[str, str] | None, limit: int,
 ) -> list[dict]:
     """核心档案差异由调用方提供，保留跳过账本的稳定键轮转语义。"""
+    if not contents or limit <= 0:
+        return []
+    placeholders = ", ".join("(?, ?)" for _ in contents)
     rows = await fetch_all(
         db, "SELECT k.source, k.msg_id FROM rag_skipped k "
         "WHERE NOT EXISTS (SELECT 1 FROM rag_chunks c "
-        "WHERE c.source=k.source AND c.msg_id=k.msg_id) ORDER BY k.source,k.msg_id",
+        "WHERE c.source=k.source AND c.msg_id=k.msg_id) "
+        f"AND (k.source,k.msg_id) IN (VALUES {placeholders}) ORDER BY k.source,k.msg_id",
+        [value for key in contents for value in key],
     )
     selected: list[dict] = []
     for row in rows:

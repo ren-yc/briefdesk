@@ -5,8 +5,11 @@ weflow-legacy REST 按 isSend 判定（缺失 fail-open）；qqflow REST 按自�
 管道入口的过滤行为见 tests/test_pipeline.py 的 TestIgnoreSelfFilter。
 """
 
+import asyncio
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
 
 from briefdesk.config import config
 from briefdesk.plugins.qqflow.client import QqFlowClient
@@ -169,6 +172,29 @@ class IsSelfMessagePredicateTest(unittest.TestCase):
         assert not is_self_message(self._msg(), "")  # 无 self_uid → 不误杀
 
 
+@pytest.fixture
+async def _listener_lifecycle(monkeypatch):
+    listeners = []
+    original_init = QqFlowSseClient.__init__
+
+    def tracked_init(listener, *args, **kwargs):
+        original_init(listener, *args, **kwargs)
+        listeners.append(listener)
+
+    monkeypatch.setattr(QqFlowSseClient, "__init__", tracked_init)
+    try:
+        yield
+    finally:
+        timers = [listener._batch_buffer._timer for listener in listeners
+                  if listener._batch_buffer._timer is not None]
+        for listener in listeners:
+            listener.stop()
+        await asyncio.gather(*(listener.aclose() for listener in listeners))
+        assert all(timer.done() for timer in timers)
+        assert all(listener._drain_task.done() for listener in listeners)
+
+
+@pytest.mark.usefixtures("_listener_lifecycle")
 class TestQqflowSseLookback:
     """qqflow SSE 实时路径：IGNORE_SELF 开启时按消息回查 REST 判定。"""
 
@@ -459,6 +485,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
+@pytest.mark.usefixtures("_listener_lifecycle")
 class TestSelfCheckCache:
     """（预防性）：IGNORE_SELF 回查判定带短 TTL 缓存——同 rawid
     重复投递只回查一次 REST，TTL 过期后重新回查。"""
@@ -493,7 +520,7 @@ class TestSelfCheckCache:
                 "content": "内容",
             }
         )
-        listener = QqFlowSseClient(client, lambda batch: None, settings=Mock())
+        listener = QqFlowSseClient(client, AsyncMock(), settings=Mock())
         return listener, client
 
     async def test_same_rawid_looks_up_once(self):

@@ -4483,18 +4483,17 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         self, monkeypatch, _bad_embedding_version, caplog, finish_after_cancel, blocked_phase
     ):
         get_embed_lock = lambda: self.engine.storage.lock
-        from briefdesk.plugins.rag import engine as rag_engine
         from briefdesk.plugins.rag.db import fetch_one
 
         edb, independent, version = _bad_embedding_version
         original = RuntimeError("injected cleanup failure before stalled settlement")
         real_execute, real_rollback = edb.execute, edb.rollback
-        real_create_task = asyncio.create_task
-        loop = asyncio.get_running_loop()
-        real_time = loop.time
+        real_create_task, real_wait = asyncio.create_task, asyncio.wait
         clock_offset = 0.0
         drain_entered, cancellation_entered = asyncio.Event(), asyncio.Event()
         release_drain, release_cancellation = asyncio.Event(), asyncio.Event()
+        wait_entered, join_entered, release_join = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        wait_timeouts = []
         settlements = []
         cancellation_state = []
         blocked_tasks = []
@@ -4503,7 +4502,22 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         monkeypatch.setattr(rag_storage, "SETTLEMENT_TIMEOUT", 0.05)
 
         def settlement_time():
-            return real_time() + clock_offset
+            return clock_offset
+
+        async def controlled_wait(tasks, *, timeout):
+            wait_timeouts.append(timeout)
+            assert set(tasks) == set(settlements)
+            if not self.engine.storage.is_quarantined:
+                assert len(wait_timeouts) == 1
+                assert timeout == pytest.approx(rag_storage.SETTLEMENT_TIMEOUT * 0.8)
+                wait_entered.set()
+                await release_drain.wait()
+            else:
+                assert len(wait_timeouts) == 2
+                assert timeout == pytest.approx(rag_storage.SETTLEMENT_TIMEOUT * 0.2 - 0.001)
+                join_entered.set()
+                await release_join.wait()
+            return await real_wait(tasks, timeout=0)
 
         def captured_task(coroutine, *args, **kwargs):
             task = real_create_task(coroutine, *args, **kwargs)
@@ -4538,28 +4552,36 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             return await real_execute(statement, *args, **kwargs)
 
         with monkeypatch.context() as patcher:
-            patcher.setattr(loop, "time", settlement_time)
-            patcher.setattr(rag_engine.asyncio, "create_task", captured_task)
+            patcher.setattr(rag_storage, "asyncio", SimpleNamespace(
+                **{**vars(asyncio), "create_task": captured_task, "wait": controlled_wait,
+                   "get_running_loop": lambda: SimpleNamespace(time=settlement_time)},
+            ))
             patcher.setattr(edb, "execute", stalled_execute)
             patcher.setattr(edb, "commit", failed_commit)
             cleanup = real_create_task(self.engine._delete_bad_embeddings([version]))
             try:
                 await asyncio.wait_for(drain_entered.wait(), timeout=5)
+                await asyncio.wait_for(wait_entered.wait(), timeout=5)
                 assert len(settlements) == 1
                 assert blocked_tasks == settlements
                 assert edb.in_transaction == (blocked_phase == "drain")
                 assert get_embed_lock().locked()
-                clock_offset += rag_storage.SETTLEMENT_TIMEOUT * (0.8 if blocked_phase == "drain" else 0.2) + 0.001
+                clock_offset = rag_storage.SETTLEMENT_TIMEOUT * 0.8 + 0.001
                 cleanup.cancel("唤醒结算以检查原截止时间")
                 await asyncio.wait_for(cancellation_entered.wait(), timeout=10)
+                await asyncio.wait_for(join_entered.wait(), timeout=5)
                 assert cancellation_state == [(True, True)]
                 assert get_embed_lock().locked()
                 assert not cleanup.done()
                 assert not settlements[-1].done()
                 if finish_after_cancel:
                     release_cancellation.set()
+                    finished, pending = await real_wait(settlements, timeout=5)
+                    assert finished == set(settlements)
+                    assert not pending
                 else:
                     clock_offset += rag_storage.SETTLEMENT_TIMEOUT / 5 + 0.001
+                release_join.set()
                 with pytest.raises(RuntimeError) as failure:
                     await asyncio.wait_for(cleanup, timeout=5)
                 assert failure.value is original
@@ -4569,6 +4591,7 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
                 assert self.engine._vec_entries == entries_before
                 assert self.engine._matrix is matrix_before
                 assert settlements[-1].done() == finish_after_cancel
+                assert len(wait_timeouts) == 2
                 assert "收尾超过截止时间" in caplog.text
                 assert "请重启应用" in caplog.text
                 if not finish_after_cancel:
@@ -4583,6 +4606,7 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             finally:
                 release_drain.set()
                 release_cancellation.set()
+                release_join.set()
                 await asyncio.wait_for(asyncio.gather(
                     cleanup, *settlements, return_exceptions=True,
                 ), timeout=5)

@@ -148,16 +148,24 @@ def test_write_failure_preserves_previous_manifest(journal, operation):
     assert list(journal.directory.iterdir()) == [journal.path]
 
 
-def test_lease_competition_and_stale_takeover(journal, tmp_path):
+def test_lease_competition_and_stale_takeover(journal, tmp_path, monkeypatch):
+    clock = SimpleNamespace(now_ns=2_000_000_000_000_000_000)
+    monkeypatch.setattr(journal_module, "time", SimpleNamespace(
+        time=lambda: clock.now_ns / 1_000_000_000,
+        time_ns=lambda: clock.now_ns,
+    ))
     other = RagJournal(tmp_path / "database.sqlite")
     first = journal.acquire_lease()
     assert first is not None
     assert first.path.read_text(encoding="utf-8") == str(os.getpid())
     assert other.acquire_lease() is None
-    stale = time.time() - journal_module.LEASE_SECONDS - 1
-    os.utime(first.path, (stale, stale))
+    clock.now_ns = first.stamp + journal_module.LEASE_SECONDS * 1_000_000_000
+    assert other.acquire_lease() is None
+    clock.now_ns += 1_000_000_000
     replacement = other.acquire_lease()
     assert replacement is not None
+    assert replacement.stamp != first.stamp
+    assert replacement.path.stat().st_mtime_ns == replacement.stamp
     first.release()
     assert replacement.path.exists()
     replacement.release()

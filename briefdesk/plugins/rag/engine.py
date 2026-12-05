@@ -52,6 +52,7 @@ from briefdesk.plugins.rag.db import (
     mark_skipped,
     parse_embedding_rows,
     skipped_recheck_candidates,
+    skipped_recheck_keys,
     sync_fts,
     upsert_chunks,
     upsert_embeddings,
@@ -576,25 +577,42 @@ class RagEngine:
             return 0
         model = ai_ports.embed_model_name()
         assert self.storage is not None
-        async with storage_lock:
-            core = await self._db_factory()
-            allowed = await self._allowed_sessions(core, self.settings.group_only, None)
-            sql = (
-                "SELECT r.source, r.msg_id, r.session_id, r.group_name, r.sender_name, "
-                "r.sender_id, r.timestamp AS msg_time, a.content AS archived_content, "
-                "r.content AS raw_content FROM raw_messages r LEFT JOIN enriched_messages a "
-                "ON a.source=r.source AND a.msg_id=r.msg_id WHERE 1=1"
-            )
-            params: list[object] = []
-            if self.settings.backfill_days > 0:
-                sql += " AND r.timestamp >= ?"
-                params.append(now_ts - self.settings.backfill_days * 86400)
-            sql += " ORDER BY r.timestamp DESC"
-            facts = [dict(row) for row in await fetch_all(core, sql, params)]
-            async with self.storage.read() as db:
-                raw_rows = await backfill_candidates(
-                    db, facts, model, allowed, self.settings.backfill_budget_per_cycle,
-                )
+        raw_rows: list[dict] = []
+        after: tuple[int, str, str] | None = None
+        budget = self.settings.backfill_budget_per_cycle
+        while len(raw_rows) < budget:
+            async with storage_lock:
+                self._raise_if_retired()
+                core = await self._db_factory()
+                allowed = await self._allowed_sessions(core, self.settings.group_only, None)
+                sql = "SELECT source,msg_id,session_id,timestamp FROM raw_messages WHERE 1=1"
+                params: list[object] = []
+                if self.settings.backfill_days > 0:
+                    sql += " AND timestamp >= ?"
+                    params.append(now_ts - self.settings.backfill_days * 86400)
+                if after is not None:
+                    sql += " AND (timestamp < ? OR (timestamp = ? AND (source,msg_id) > (?,?)))"
+                    params.extend((after[0], *after))
+                facts = [dict(row) for row in await fetch_all(
+                    core, sql + " ORDER BY timestamp DESC,source,msg_id LIMIT ?", [*params, _INDEX_KEYS_CHUNK],
+                )]
+                if not facts:
+                    break
+                async with self.storage.read() as db:
+                    candidates = await backfill_candidates(db, facts, model, allowed, len(facts))
+                start = 0
+                while start < len(candidates) and len(raw_rows) < budget:
+                    batch = candidates[start:start + budget - len(raw_rows)]
+                    bodies = await self._backfill_bodies(core, batch)
+                    raw_rows.extend(row for row in bodies if any(
+                        (row[field] or "").strip(" \t")
+                        for field in ("archived_content", "chunk_content", "raw_content")
+                    ))
+                    start += len(batch)
+                after = (facts[-1]["timestamp"], facts[-1]["source"], facts[-1]["msg_id"])
+            if len(facts) < _INDEX_KEYS_CHUNK:
+                break
+            await asyncio.sleep(0)
         rows: list[ChunkRow] = []
         skipped_keys: list[tuple[str, str]] = []
         unindexable_chunk_keys: list[tuple[str, str]] = []
@@ -665,6 +683,22 @@ class RagEngine:
 
     # ------------------------------------------------------------ 维护循环 --
 
+    async def _backfill_bodies(self, core: aiosqlite.Connection, candidates: list[dict]) -> list[dict]:
+        if not candidates:
+            return []
+        placeholders = ", ".join("(?, ?)" for _ in candidates)
+        bodies = await fetch_all(
+            core, "SELECT r.source,r.msg_id,r.session_id,r.group_name,r.sender_name,"
+            "r.sender_id,r.timestamp AS msg_time,a.content AS archived_content,"
+            "r.content AS raw_content FROM raw_messages r LEFT JOIN enriched_messages a "
+            "ON a.source=r.source AND a.msg_id=r.msg_id "
+            f"WHERE (r.source,r.msg_id) IN (VALUES {placeholders})",
+            [value for row in candidates for value in (row["source"], row["msg_id"])],
+        )
+        by_key = {(row["source"], row["msg_id"]): dict(row) for row in bodies}
+        return [{**by_key[(row["source"], row["msg_id"])], "chunk_content": row["chunk_content"]}
+                for row in candidates if (row["source"], row["msg_id"]) in by_key]
+
     async def _drop_unindexable_chunks(
         self, db: aiosqlite.Connection, keys: list[tuple[str, str]]
     ) -> None:
@@ -699,22 +733,6 @@ class RagEngine:
         if deleted:
             logger.warning("rag: 回填清理不可索引的历史 chunk %d 行", deleted)
 
-    async def _recover_skipped_with_content(
-        self, db: aiosqlite.Connection,
-        contents: dict[tuple[str, str], tuple[str, str]],
-    ) -> int:
-        """限额复核无 chunk 的跳过登记；核心档案在索引锁外读取。"""
-        rows = await skipped_recheck_candidates(
-            db, contents, self._skipped_recheck_cursor, _SKIPPED_RECHECK_BUDGET,
-        )
-        keys = [(row["source"], row["msg_id"]) for row in rows if _indexable(row["content"])]
-        await clear_skipped(db, keys)
-        self._skipped_recheck_cursor = (
-            (rows[-1]["source"], rows[-1]["msg_id"])
-            if len(rows) == _SKIPPED_RECHECK_BUDGET else None
-        )
-        return len(keys)
-
     async def maintenance_gc(self) -> int:
         """先在核心锁内取宿主事实，再获取索引锁完成同事务对账。"""
         self._raise_if_retired()
@@ -724,17 +742,49 @@ class RagEngine:
             core = await self._db_factory()
             raw_keys = {(row["source"], row["msg_id"])
                         for row in await fetch_all(core, "SELECT source,msg_id FROM raw_messages")}
-            archives = await fetch_all(
-                core, "SELECT a.source,a.msg_id,a.content,COALESCE(r.content,'') AS raw_content "
-                "FROM enriched_messages a LEFT JOIN raw_messages r "
-                "ON a.source=r.source AND a.msg_id=r.msg_id",
-            )
-            contents = {(row["source"], row["msg_id"]): (row["content"], row["raw_content"])
-                        for row in archives}
             async with self.storage.transaction() as index:
                 self._raise_if_retired()
                 removed = await gc_orphans(index, raw_keys)
-                recovered = await self._recover_skipped_with_content(index, contents)
+        recovered = 0
+        checked = 0
+        while checked < _SKIPPED_RECHECK_BUDGET:
+            async with storage_lock:
+                self._raise_if_retired()
+                core = await self._db_factory()
+                async with self.storage.read() as index:
+                    pending = await skipped_recheck_keys(
+                        index, self._skipped_recheck_cursor, _INDEX_KEYS_CHUNK,
+                    )
+                if not pending:
+                    self._skipped_recheck_cursor = None
+                    break
+                placeholders = ", ".join("(?, ?)" for _ in pending)
+                archives = await fetch_all(
+                    core, "SELECT a.source,a.msg_id,a.content,COALESCE(r.content,'') AS raw_content "
+                    "FROM enriched_messages a LEFT JOIN raw_messages r "
+                    "ON a.source=r.source AND a.msg_id=r.msg_id "
+                    f"WHERE (a.source,a.msg_id) IN (VALUES {placeholders})",
+                    [value for key in pending for value in key],
+                )
+                contents = {(row["source"], row["msg_id"]): (row["content"], row["raw_content"])
+                            for row in archives}
+                async with self.storage.transaction() as index:
+                    self._raise_if_retired()
+                    rows = await skipped_recheck_candidates(
+                        index, contents, self._skipped_recheck_cursor, _SKIPPED_RECHECK_BUDGET - checked,
+                    )
+                    keys = [(row["source"], row["msg_id"]) for row in rows if _indexable(row["content"])]
+                    await clear_skipped(index, keys)
+                recovered += len(keys)
+                checked += len(rows)
+                self._skipped_recheck_cursor = (
+                    (rows[-1]["source"], rows[-1]["msg_id"])
+                    if checked == _SKIPPED_RECHECK_BUDGET else pending[-1]
+                )
+            if checked < _SKIPPED_RECHECK_BUDGET and len(pending) < _INDEX_KEYS_CHUNK:
+                self._skipped_recheck_cursor = None
+                break
+            await asyncio.sleep(0)
         if removed:
             logger.info("rag: GC 清理孤儿索引 %d 行", removed)
         if recovered:

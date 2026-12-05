@@ -1047,12 +1047,22 @@ class TestCloseDbLatch:
         import briefdesk.db as db_module
 
         self._db_module = db_module
+        saved_db, saved_embed_db = db_module._db, db_module._embed_db
         self._saved_closed = db_module._db_closed
+        db_module._db = db_module._embed_db = None
+        db_module._db_closed = False
         # 共享夹具 temp_db 提供真实文件库**路径**（生命周期由 tmp_path 托管）
         self._db_path = temp_db
         # 门闩是模块级终态标志，测后必须复位，防污染同进程后续用例
-        yield
-        db_module._db_closed = self._saved_closed
+        try:
+            yield
+        finally:
+            try:
+                await close_db()
+            finally:
+                db_module._db = saved_db
+                db_module._embed_db = saved_embed_db
+                db_module._db_closed = self._saved_closed
     async def test_get_db_and_get_embed_db_rejected_after_close(self):
         from briefdesk.db import get_embed_db
 

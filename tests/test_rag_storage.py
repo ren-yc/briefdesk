@@ -9,7 +9,7 @@ import re
 import sqlite3
 import weakref
 from pathlib import Path
-from threading import Event
+from threading import Event, get_ident
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -33,15 +33,17 @@ from briefdesk.plugins.rag.storage import RagStorage
 @pytest.fixture
 async def index_store(tmp_path):
     store = RagStorage(tmp_path / "fictional-core.sqlite", data_root=tmp_path / "data")
-    async with store.transaction() as connection:
-        await rag_db.ensure_rag_schema(connection)
-        assert await rag_db.ensure_fts(connection)
-    yield store
     try:
-        await store.close()
+        async with store.transaction() as connection:
+            await rag_db.ensure_rag_schema(connection)
+            assert await rag_db.ensure_fts(connection)
+        yield store
     finally:
-        if store._connection is not None:
-            await store._connection.close()
+        try:
+            await store.close()
+        finally:
+            if store._connection is not None:
+                await store._connection.close()
 
 
 @pytest.fixture
@@ -63,6 +65,281 @@ def _counts(path):
     with sqlite3.connect(path) as connection:
         return tuple(connection.execute("SELECT COUNT(*) FROM " + table).fetchone()[0]
                      for table in ("rag_chunks", "rag_fts", "rag_chunk_embeddings"))
+
+
+async def _seed_maintenance_facts(core, rows):
+    cursor = await core.executemany(
+        "INSERT INTO sessions(source,session_id,name,is_group,is_official,enabled) VALUES(?,?,?,?,?,?)",
+        [("fictional-source", session, "虚构会话", 1, 0, enabled)
+         for session, enabled in [("enabled", 1), ("disabled", 0)]],
+    )
+    await cursor.close()
+    cursor = await core.executemany(
+        "INSERT INTO raw_messages(source,msg_id,session_id,group_name,sender_id,sender_name,content,timestamp) "
+        "VALUES(?,?,?,?,?,?,?,?)",
+        [("fictional-source", key, session, "虚构群", "fictional-sender", "虚构成员", content, 1)
+         for key, session, content in rows],
+    )
+    await cursor.close()
+    await core.commit()
+
+
+async def test_backfill_pages_keys_before_budget_and_reads_only_candidate_bodies(index_engine, memory_db, monkeypatch):
+    engine = index_engine
+    monkeypatch.setattr(rag_engine, "_INDEX_KEYS_CHUNK", 3)
+    engine.settings.backfill_budget_per_cycle = 2
+    await _seed_maintenance_facts(memory_db, [
+        ("a-hidden", "disabled", "虚构正文"), ("b-indexed", "enabled", "虚构正文"),
+        ("c-skipped", "enabled", "[图片]"), ("d-empty", "enabled", ""),
+        ("e-visible", "enabled", "虚构通知"), ("f-empty", "enabled", " \t"),
+        ("g-visible", "enabled", "虚构通知"), ("h-visible", "enabled", "虚构通知"),
+    ])
+    async with engine.storage.transaction() as connection:
+        await rag_db.upsert_chunks(connection, [_chunk("b-indexed")])
+        await rag_db.upsert_embeddings(connection, [("fictional-source", "b-indexed")],
+                                       [[1.0, 0.0]], "fictional-model", "stamp")
+        await rag_db.mark_skipped(connection, [("fictional-source", "c-skipped")])
+    fetch = rag_db.fetch_all
+    pages, bodies, index_batches = [], [], []
+    writer_ran = asyncio.Event()
+    writers = []
+
+    async def realtime_writer():
+        async with rag_engine.storage_lock:
+            writer_ran.set()
+
+    async def checked_fetch(connection, sql, parameters=()):
+        if "FROM sessions" in sql:
+            return await fetch(connection, sql, parameters)
+        if connection is memory_db:
+            assert not engine.storage.lock.locked()
+            if "r.content AS raw_content" in sql:
+                assert " IN (VALUES " in sql
+                assert len(parameters) <= 4
+            else:
+                assert "LIMIT ?" in sql and parameters[-1] == 3
+                assert "ORDER BY timestamp DESC,source,msg_id" in sql
+                if pages:
+                    assert writer_ran.is_set()
+                else:
+                    writers.append(asyncio.create_task(realtime_writer()))
+        elif "FROM (VALUES " in sql:
+            assert len(parameters) <= 7
+            index_batches.append((len(parameters) - 1) // 2)
+        result = await fetch(connection, sql, parameters)
+        if connection is memory_db:
+            (bodies if "r.content AS raw_content" in sql else pages).append(len(result))
+        return result
+
+    async def embed(texts):
+        return [[1.0, 0.0] for text in texts]
+
+    monkeypatch.setattr(rag_engine, "fetch_all", checked_fetch)
+    monkeypatch.setattr(rag_db, "fetch_all", checked_fetch)
+    monkeypatch.setattr("briefdesk.ai_ports.embed_texts", embed)
+    try:
+        assert await engine.backfill_step(1) == 2
+    finally:
+        await asyncio.gather(*writers)
+    assert pages == [3, 3, 2]
+    assert max(bodies) <= 2 and sum(bodies) == 4
+    assert max(index_batches) <= 3
+    async with engine.storage.read() as connection:
+        rows = await fetch(connection, "SELECT msg_id FROM rag_chunks ORDER BY msg_id")
+    assert [row["msg_id"] for row in rows] == ["b-indexed", "e-visible", "g-visible"]
+
+
+@pytest.mark.parametrize("with_skipped", [False, True])
+async def test_gc_reads_only_pending_archive_pages(index_engine, memory_db, monkeypatch, with_skipped):
+    engine = index_engine
+    monkeypatch.setattr(rag_engine, "_INDEX_KEYS_CHUNK", 2)
+    monkeypatch.setattr(rag_engine, "_SKIPPED_RECHECK_BUDGET", 2)
+    await _seed_maintenance_facts(memory_db, [(key, "enabled", "[图片]") for key in "abcdefgh"])
+    cursor = await memory_db.executemany(
+        "INSERT INTO enriched_messages(source,msg_id,content,created_at) VALUES(?,?,?,?)",
+        [("fictional-source", key, "[图片]" if key == "a" else
+          "[OCR]\n[占位符]" if key == "b" else "虚构档案正文", "stamp") for key in "abcdefgh"],
+    )
+    await cursor.close()
+    await memory_db.commit()
+    if with_skipped:
+        async with engine.storage.transaction() as connection:
+            await rag_db.mark_skipped(connection, [("fictional-source", key) for key in "abcde"])
+    fetch = rag_engine.fetch_all
+    read_keys = []
+
+    async def checked_fetch(connection, sql, parameters=()):
+        if "FROM enriched_messages" in sql:
+            assert with_skipped
+            assert " IN (VALUES " in sql and len(parameters) <= 4
+            assert not engine.storage.lock.locked()
+            read_keys.append(list(parameters)[1::2])
+        return await fetch(connection, sql, parameters)
+
+    monkeypatch.setattr(rag_engine, "fetch_all", checked_fetch)
+    assert await engine.maintenance_gc() == int(with_skipped)
+    assert read_keys == ([["a", "b"], ["c", "d"]] if with_skipped else [])
+    assert engine._skipped_recheck_cursor == (("fictional-source", "c") if with_skipped else None)
+
+
+async def test_gc_rechecks_pending_key_after_content_read(index_engine, memory_db, monkeypatch):
+    await _seed_maintenance_facts(memory_db, [("recover", "enabled", "[图片]")])
+    cursor = await memory_db.execute(
+        "INSERT INTO enriched_messages VALUES(?,?,?,?)",
+        ("fictional-source", "recover", "虚构档案正文", "stamp"),
+    )
+    await cursor.close()
+    async with index_engine.storage.transaction() as connection:
+        await rag_db.mark_skipped(connection, [("fictional-source", "recover")])
+    fetch = rag_engine.fetch_all
+
+    async def replaced_candidate(connection, sql, parameters=()):
+        result = await fetch(connection, sql, parameters)
+        if "FROM enriched_messages" in sql:
+            async with index_engine.storage.transaction() as index:
+                await rag_db.upsert_chunks(index, [_chunk("recover")])
+        return result
+
+    monkeypatch.setattr(rag_engine, "fetch_all", replaced_candidate)
+    assert await index_engine.maintenance_gc() == 0
+    async with index_engine.storage.read() as connection:
+        assert await rag_db.fetch_one(connection, "SELECT 1 FROM rag_skipped WHERE msg_id='recover'")
+
+
+@pytest.mark.parametrize("sql", [
+    "COMMIT;", "END;", "ROLLBACK;", "BEGIN;", "SAVEPOINT fictional;", "RELEASE fictional;",
+    "/* 虚构注释 */COMMIT;", "-- 虚构注释\nROLLBACK;", ";COMMIT;", "COMMIT/* 虚构注释 */;",
+])
+async def test_view_rejects_sqlite_transaction_statements(index_store, sql):
+    async with index_store.transaction() as connection:
+        await rag_db.upsert_chunks(connection, [_chunk("guarded")])
+        with pytest.raises(RuntimeError, match="事务终态只能"):
+            await connection.execute(sql)
+        assert index_store._connection.in_transaction
+        cursor = await connection.execute("SELECT 'COMMIT;' AS text")
+        assert (await cursor.fetchone())["text"] == "COMMIT;"
+        await cursor.close()
+    assert _counts(index_store.path)[0] == 1
+
+
+@pytest.mark.parametrize("terminal", ["closed", "quarantined"])
+async def test_directory_sync_runs_off_loop_and_rechecks_terminal_state(tmp_path, monkeypatch, terminal):
+    store = RagStorage(tmp_path / "fictional-core.sqlite", data_root=tmp_path)
+    loop_thread = get_ident()
+    entered, release = Event(), Event()
+    syncing_threads = []
+    connect = Mock(wraps=rag_storage.aiosqlite.connect)
+    monkeypatch.setattr(rag_storage.aiosqlite, "connect", connect)
+
+    def blocked_sync(directory):
+        syncing_threads.append(get_ident())
+        entered.set()
+        assert release.wait(3)
+
+    monkeypatch.setattr(DirectoryDurability, "_sync_directory", staticmethod(blocked_sync))
+    opener = asyncio.create_task(store.open())
+    closer = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        assert all(thread != loop_thread for thread in syncing_threads)
+        if terminal == "closed":
+            closer = asyncio.create_task(store.close())
+            await asyncio.sleep(0)
+            assert store.is_closed
+        else:
+            store.quarantine("虚构目录同步期间隔离")
+        release.set()
+        with pytest.raises(RuntimeError, match="关闭|隔离"):
+            await asyncio.wait_for(opener, 2)
+        connect.assert_not_called()
+    finally:
+        release.set()
+        await asyncio.gather(opener, *([closer] if closer else []), return_exceptions=True)
+        await store.close()
+
+
+async def test_cancelled_initial_connect_is_drained_with_legacy_cancel_semantics(tmp_path, monkeypatch):
+    store = RagStorage(tmp_path / "fictional-core.sqlite", data_root=tmp_path)
+    entered, release = Event(), Event()
+    connections, initializing = [], []
+    connect = rag_storage.aiosqlite.connect
+
+    async def legacy_connect(connection):
+        initializing.append(asyncio.current_task())
+        future = asyncio.get_running_loop().create_future()
+        connection._tx.put_nowait((future, connection._connector))
+        try:
+            connection._connection = await future
+        except Exception:
+            connection._connection = None
+            raise
+        return connection
+
+    def delayed_connect(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connector = connection._connector
+
+        def delayed_connector():
+            entered.set()
+            assert release.wait(3)
+            return connector()
+
+        connection._connector = delayed_connector
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(rag_storage.aiosqlite.Connection, "_connect", legacy_connect)
+    monkeypatch.setattr(rag_storage.aiosqlite, "connect", delayed_connect)
+    opener = asyncio.create_task(store.open())
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        opener.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(opener, 1)
+        assert store.is_quarantined
+        assert not initializing[0].cancelled()
+        release.set()
+        await asyncio.wait_for(store.close(), 2)
+        worker = getattr(connections[0], "_thread", connections[0])
+        assert not worker.is_alive()
+    finally:
+        release.set()
+        await asyncio.gather(opener, return_exceptions=True)
+        if connections:
+            connection = connections[0]
+            worker = getattr(connection, "_thread", connection)
+            if worker.is_alive():
+                if hasattr(connection, "stop"):
+                    connection.stop()
+                else:
+                    connection._stop_running()
+                await asyncio.to_thread(worker.join, 2)
+        if store._close_task is not None:
+            await asyncio.gather(store._close_task, return_exceptions=True)
+
+
+async def test_index_fixture_setup_failure_closes_connection(tmp_path, monkeypatch):
+    stores = []
+    storage_type = RagStorage
+
+    def tracked_store(*args, **kwargs):
+        store = storage_type(*args, **kwargs)
+        stores.append(store)
+        return store
+
+    monkeypatch.setattr(__import__(__name__, fromlist=["RagStorage"]), "RagStorage", tracked_store)
+    monkeypatch.setattr(rag_db, "ensure_fts", AsyncMock(return_value=False))
+    fixture = index_store.__wrapped__(tmp_path)
+    try:
+        with pytest.raises(AssertionError):
+            await anext(fixture)
+        assert stores[0].is_closed
+        worker = getattr(stores[0]._connection, "_thread", stores[0]._connection)
+        assert not worker.is_alive()
+    finally:
+        await fixture.aclose()
+        for store in stores:
+            await store.close()
 
 
 async def test_index_path_reuses_journal_key_and_storage_override(tmp_path, monkeypatch):

@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from threading import Thread
-from typing import cast
+from typing import Any, cast
 
 import aiosqlite
 
@@ -23,6 +25,7 @@ INDEX_TABLES = frozenset({
     "rag_chunks", "rag_chunk_embeddings", "rag_meta", "rag_skipped", "rag_fts",
     "rag_fts_data", "rag_fts_idx", "rag_fts_content", "rag_fts_docsize", "rag_fts_config",
 })
+_SQL_VIEW: ContextVar[object | None] = ContextVar("rag_sql_view", default=None)
 
 
 class _GuardedCursor:
@@ -67,20 +70,47 @@ class _GuardedConnection:
 
     def _check(self, sql: str) -> None:
         self.require_active()
-        if sql.lstrip().split(None, 1)[0].upper() in {"BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"}:
-            raise RuntimeError("索引事务终态只能由存储对象管理")
         if not self._writable and not sql.lstrip().upper().startswith(("SELECT ", "PRAGMA TABLE_INFO(")):
             raise RuntimeError("索引写入必须在单元事务内执行")
 
+    def _execute_guarded(self, execute: Callable[..., Any], *arguments: Any, **keywords: Any) -> Any:
+        denied = False
+
+        def authorize(action: int, *arguments: object) -> int:
+            nonlocal denied
+            if action in {sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT}:
+                denied = True
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        connection = self._connection._conn
+        connection.set_authorizer(authorize)
+        try:
+            return execute(*arguments, **keywords)
+        except sqlite3.DatabaseError as failure:
+            if denied:
+                raise RuntimeError("索引事务终态只能由存储对象管理") from failure
+            raise
+        finally:
+            connection.set_authorizer(None)
+
     async def execute(self, sql: str, parameters: object = ()) -> aiosqlite.Cursor:
         self._check(sql)
-        cursor = await self._connection.execute(sql, parameters)
+        token = _SQL_VIEW.set(self)
+        try:
+            cursor = await self._connection.execute(sql, parameters)
+        finally:
+            _SQL_VIEW.reset(token)
         self.require_active()
         return cast(aiosqlite.Cursor, _GuardedCursor(self, cursor))
 
     async def executemany(self, sql: str, parameters: object) -> aiosqlite.Cursor:
         self._check(sql)
-        cursor = await self._connection.executemany(sql, parameters)
+        token = _SQL_VIEW.set(self)
+        try:
+            cursor = await self._connection.executemany(sql, parameters)
+        finally:
+            _SQL_VIEW.reset(token)
         self.require_active()
         return cast(aiosqlite.Cursor, _GuardedCursor(self, cursor))
 
@@ -95,6 +125,7 @@ class RagStorage:
         self._directory_durability = DirectoryDurability(self.directory)
         self.lock = asyncio.Lock()
         self._connection: aiosqlite.Connection | None = None
+        self._connect_task: asyncio.Task[aiosqlite.Connection] | None = None
         self._closed = False
         self._quarantined = False
         self._has_schema = False
@@ -133,11 +164,27 @@ class RagStorage:
     async def _open_locked(self) -> aiosqlite.Connection:
         self.require_usable()
         if self._connection is None:
-            self._directory_durability._ensure_directory()
+            await asyncio.to_thread(self._directory_durability._ensure_directory)
+            self.require_usable()
             connection = aiosqlite.connect(self.path, isolation_level=None)
             self._connection = connection
+
+            async def initialize() -> aiosqlite.Connection:
+                return await connection
+
+            self._connect_task = asyncio.create_task(initialize(), name="rag-index-connect")
             try:
-                await connection
+                await asyncio.shield(self._connect_task)
+                self.require_usable()
+                execute = connection._execute
+
+                async def guarded_execute(function: Callable[..., Any], *arguments: Any, **keywords: Any) -> Any:
+                    view = _SQL_VIEW.get()
+                    if isinstance(view, _GuardedConnection) and arguments and isinstance(arguments[0], str):
+                        return await execute(view._execute_guarded, function, *arguments, **keywords)
+                    return await execute(function, *arguments, **keywords)
+
+                cast(Any, connection)._execute = guarded_execute
                 connection.row_factory = aiosqlite.Row
                 await self._validate_schema(connection)
                 for pragma in ("journal_mode=WAL", "synchronous=NORMAL", "busy_timeout=5000"):
@@ -285,6 +332,11 @@ class RagStorage:
         if self._connection is None:
             return
         try:
+            if self._connect_task is not None:
+                try:
+                    await asyncio.shield(self._connect_task)
+                except Exception:
+                    logger.exception("rag: 初始化失败后回收索引连接")
             await self._connection.close()
         finally:
             worker = getattr(self._connection, "_thread", self._connection)
