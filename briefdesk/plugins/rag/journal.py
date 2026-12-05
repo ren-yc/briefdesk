@@ -300,6 +300,25 @@ class RagJournal:
             return left is right
         return (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
 
+    def _cleanup_failed_creation(self, path: Path, created: os.stat_result | None) -> None:
+        """创建失败时清理本次写的文件；清理本身失败就把身份留待后续维护重试。
+
+        此时仍在租约守卫内，观察到的设备号、inode 与 mtime 就是本代文件；
+        首次删除成功不必入队，删除失败则入队，避免残留文件被下一轮当成他人的有效租约、
+        让恢复干等到租约过期。回归见 test_failed_creation_retains_identity_when_unlink_fails。
+        """
+        try:
+            current = os.stat(path)
+        except OSError:
+            current = None
+        # 观测用的 stat 可能是测试桩，缺 st_mtime_ns 时按无时间戳处理（只按身份与年龄判断）。
+        stamp = getattr(current, "st_mtime_ns", None) if current is not None else None
+        identity = created if created is not None else current
+        if self._cleanup_failed_lease(path, identity, stamp):
+            return
+        if stamp is not None:
+            self._remember_discard(path, identity, stamp)
+
     def _remember_discard(self, path: Path, created: os.stat_result | None, stamp: int) -> None:
         # 同一路径的不同代必须并存：按路径替换、或只按时间戳去重，都可能把仍在盘上的那一代顶掉，
         # 下一轮重试只认被留下的身份、把真正还在的文件放走。身份按设备号、inode 与时间戳整体比较。
@@ -380,7 +399,7 @@ class RagJournal:
                         finally:
                             os.close(descriptor)
                     except OSError:
-                        self._cleanup_failed_lease(path, created)
+                        self._cleanup_failed_creation(path, created)
                         raise
                     lease = JournalLease(path, stamp, guard=self._lease_guard)
                     break

@@ -420,6 +420,33 @@ def test_pending_discard_overflow_keeps_newest(journal):
     assert stamps[0] not in kept
 
 
+def test_failed_creation_retains_identity_when_unlink_fails(journal, monkeypatch):
+    lease_path = journal.directory / "lease"
+    real_unlink = Path.unlink
+    failed = []
+
+    def failing_unlink(path, *args, **kwargs):
+        if path == lease_path and not failed:
+            failed.append(path)
+            raise PermissionError("虚构删除失败")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    with (
+        patch.object(journal_module.os, "utime", side_effect=OSError("虚构租约写失败")),
+        pytest.raises(JournalIOError, match="虚构租约写失败"),
+    ):
+        journal.acquire_lease()
+    # 创建失败要清理的文件没删掉：身份必须留住，否则下一轮会把它当成他人的有效租约。
+    assert lease_path.is_file()
+    assert len(journal._pending_discards) == 1
+
+    lease = journal.acquire_lease()
+    assert lease is not None
+    assert journal._pending_discards == []
+    lease.release()
+
+
 def test_resolved_discard_is_not_requeued(journal, monkeypatch):
     from contextlib import contextmanager
 
