@@ -209,6 +209,7 @@ class TestSuccessPathExitCode:
             "assert_vendor_importable",
             # 安装态别名注册表守卫同理：桩 venv 里没有真解释器，跑真实探针必然失败
             "assert_pseudonym_isolation",
+            "assert_journal_isolation",
             "console_script",
             "free_port",
             "app_env",
@@ -374,6 +375,223 @@ class TestVendorAssertCallSite:
         assert started == [], "vendor 检查失败必须在启动应用之前收口"
         assert scene.exists(), "失败路径保留现场"
         assert "vendor 消费者断言未通过" in capsys.readouterr().err
+
+class TestJournalProbeContract:
+    @pytest.mark.parametrize("error_type", [SmokeFailure, wheel_smoke.SmokeCommandError, ValueError, KeyboardInterrupt])
+    @pytest.mark.parametrize("leak", [False, True])
+    def test_journal_probe_preserves_failure_with_leak(self, tmp_path, monkeypatch, capsys, error_type, leak):
+        probe = wheel_smoke.assert_journal_isolation
+        module, scene, commands = TestSuccessPathExitCode()._stub_success_main(monkeypatch, tmp_path, lambda _: None)
+        monkeypatch.setattr(module, "assert_journal_isolation", probe)
+        default_root = scene / "journal-platform-default" / "briefdesk"
+        failure = error_type("fictional journal probe failure")
+        calls = []
+
+        def fake_run(command, *, env, timeout, cwd):
+            calls.append(command)
+            if len(calls) == 1:
+                return str(default_root)
+            if leak:
+                leaked = default_root / "rag" / "fictional-db"
+                leaked.mkdir(parents=True)
+                (leaked / "pending.json").write_text("{}", encoding="utf-8")
+            raise failure
+
+        monkeypatch.setattr(module, "run", fake_run)
+        if error_type in (SmokeFailure, wheel_smoke.SmokeCommandError):
+            assert module.main() == 1
+            output = capsys.readouterr().err
+            assert "fictional journal probe failure" in output
+        else:
+            with pytest.raises(error_type) as raised:
+                module.main()
+            assert raised.value is failure
+            output = "\n".join(getattr(failure, "__notes__", []))
+        assert ("泄漏到测试独占的平台默认目录" in output) is leak
+        assert len(calls) == 2
+        assert commands.close_calls == 1
+        assert scene.exists()
+
+    @pytest.mark.parametrize("error_type", [None, SmokeFailure, wheel_smoke.SmokeCommandError, ValueError, KeyboardInterrupt])
+    def test_journal_probe_handles_leak_check_failure(self, tmp_path, monkeypatch, error_type):
+        default_root = tmp_path / "journal-platform-default" / "briefdesk"
+        probe_error = error_type("fictional journal probe failure") if error_type is not None else None
+        inspection_error = PermissionError("fictional journal traversal failure")
+        real_scandir = wheel_smoke.os.scandir
+        calls = []
+
+        def fake_run(command, *, env, timeout, cwd):
+            calls.append(command)
+            if len(calls) == 1:
+                return str(default_root)
+            if probe_error is not None:
+                raise probe_error
+            return "JOURNAL-OK {}"
+
+        def fail_traversal(path):
+            if Path(path) == default_root / "rag":
+                raise inspection_error
+            return real_scandir(path)
+
+        monkeypatch.setattr(wheel_smoke, "run", fake_run)
+        monkeypatch.setattr(wheel_smoke.os, "scandir", fail_traversal)
+        with pytest.raises(error_type or SmokeFailure) as raised:
+            wheel_smoke.assert_journal_isolation(tmp_path / "python", tmp_path, tmp_path / "data")
+        if probe_error is not None:
+            assert raised.value is probe_error
+            notes = "\n".join(probe_error.__notes__)
+            assert "RAG 侧车泄漏检查失败" in notes
+            assert str(inspection_error) in notes
+        else:
+            assert "RAG 侧车泄漏检查失败" in str(raised.value)
+            assert str(inspection_error) in str(raised.value)
+            assert raised.value.__cause__ is inspection_error
+        assert len(calls) == 2
+
+    def test_journal_probe_inspection_failure_reaches_main_output(self, tmp_path, monkeypatch, capsys):
+        probe = wheel_smoke.assert_journal_isolation
+        module, scene, _ = TestSuccessPathExitCode()._stub_success_main(monkeypatch, tmp_path, lambda _: None)
+        monkeypatch.setattr(module, "assert_journal_isolation", probe)
+        default_root = scene / "journal-platform-default" / "briefdesk"
+        inspection_error = PermissionError("fictional journal traversal failure")
+        real_scandir = wheel_smoke.os.scandir
+        calls = []
+
+        def fake_run(command, *, env, timeout, cwd):
+            calls.append(command)
+            if len(calls) == 1:
+                return str(default_root)
+            raise wheel_smoke.SmokeCommandError("fictional journal probe failure")
+
+        def fail_traversal(path):
+            if Path(path) == default_root / "rag":
+                raise inspection_error
+            return real_scandir(path)
+
+        monkeypatch.setattr(module, "run", fake_run)
+        monkeypatch.setattr(wheel_smoke.os, "scandir", fail_traversal)
+        # 探针抛的是 SmokeCommandError，main 会把它包装成 SmokeFailure；包装后仍要能
+        # 在 stderr 里看到泄漏检查的失败原因，否则诊断只留在被丢弃的异常对象上。
+        assert module.main() == 1
+        output = capsys.readouterr().err
+        assert "fictional journal probe failure" in output
+        assert "RAG 侧车泄漏检查失败" in output
+        assert str(inspection_error) in output
+        assert len(calls) == 2
+
+    def test_journal_probe_missing_rag_directory_has_no_leak(self, tmp_path, monkeypatch):
+        import hashlib
+        import json
+        import os
+
+        default_root = tmp_path / "journal-platform-default" / "briefdesk"
+        default_root.mkdir(parents=True)
+        data_root = tmp_path / "isolated"
+        identity = os.path.normcase(os.path.realpath(data_root / "data" / "smoke.sqlite"))
+        expected = data_root / "rag" / hashlib.sha256(identity.encode()).hexdigest()[:16] / "pending.json"
+        calls = []
+
+        def fake_run(command, *, env, timeout, cwd):
+            calls.append(command)
+            if len(calls) == 1:
+                return str(default_root)
+            return "JOURNAL-OK " + json.dumps({
+                "default_root": str(default_root), "path": str(expected), "exists": True, "installed": [],
+            })
+
+        monkeypatch.setattr(wheel_smoke, "run", fake_run)
+        assert not (default_root / "rag").exists()
+        wheel_smoke.assert_journal_isolation(tmp_path / "python", tmp_path, data_root)
+        assert len(calls) == 2
+
+    def test_journal_probe_runs_before_app_with_isolated_venv(self, tmp_path, monkeypatch):
+        module, scene, _, calls = TestVendorAssertCallSite()._stub_with_recorder(monkeypatch, tmp_path)
+
+        def record(*args):
+            calls.append(("journal", args))
+
+        monkeypatch.setattr(module, "assert_journal_isolation", record)
+        assert module.main() == 0
+        invocations = [args for name, args in calls if name == "journal"]
+        assert len(invocations) == 1
+        interpreter, cwd, data_root = invocations[0]
+        assert interpreter is _VENV_PY_SENTINEL
+        assert cwd == scene
+        assert data_root == scene / "data"
+        names = [name for name, _ in calls]
+        assert names.index("install_wheel") < names.index("journal") < names.index("console_script")
+
+    @pytest.mark.parametrize("fault", ["none", "missing-marker", "wrong-path", "missing-file", "installed", "default-write", "application-write", "wrong-default-root"])
+    def test_journal_probe_checks_writes_and_leaks(self, tmp_path, monkeypatch, fault):
+        import hashlib
+        import json
+        import os
+
+        default_root = tmp_path / "journal-platform-default" / "briefdesk"
+        real_root = tmp_path / "application-data"
+        data_root = tmp_path / "isolated"
+        identity = os.path.normcase(os.path.realpath(data_root / "data" / "smoke.sqlite"))
+        expected = data_root / "rag" / hashlib.sha256(identity.encode()).hexdigest()[:16] / "pending.json"
+        calls = []
+
+        def fake_run(command, *, env, timeout, cwd):
+            calls.append((command, env.copy(), cwd))
+            if len(calls) == 1:
+                return str(default_root)
+            if fault == "default-write":
+                leaked = default_root / "rag" / "fictional-db"
+                leaked.mkdir(parents=True)
+                (leaked / "pending.json").write_text("{}", encoding="utf-8")
+            if fault == "application-write":
+                real_root.mkdir()
+                (real_root / "leaked.json").write_text("{}", encoding="utf-8")
+            payload = {
+                "default_root": str(real_root if fault == "wrong-default-root" else default_root),
+                "path": str(real_root / "pending.json" if fault == "wrong-path" else expected),
+                "exists": fault != "missing-file",
+                "installed": ["rag/pending.json"] if fault == "installed" else [],
+            }
+            return "no marker" if fault == "missing-marker" else "JOURNAL-OK " + json.dumps(payload)
+
+        monkeypatch.setattr(wheel_smoke, "run", fake_run)
+        if fault in ("none", "application-write"):
+            wheel_smoke.assert_journal_isolation(tmp_path / "python", tmp_path, data_root)
+        else:
+            with pytest.raises(SmokeFailure):
+                wheel_smoke.assert_journal_isolation(tmp_path / "python", tmp_path, data_root)
+        assert len(calls) == 2
+        assert calls[1][0][2] == wheel_smoke.JOURNAL_PROBE
+        assert calls[1][1]["BRIEFDESK_DATA_DIR"] == str(data_root)
+        platform_variable = "WIN_PD_OVERRIDE_LOCAL_APPDATA" if os.name == "nt" else "XDG_DATA_HOME"
+        assert calls[0][1][platform_variable] == str(tmp_path / "journal-platform-default")
+        assert calls[1][1][platform_variable] == str(tmp_path / "journal-platform-default")
+        assert wheel_smoke.JOURNAL_PROBE.startswith(wheel_smoke.INSTALLED_GUARD)
+        tree = ast.parse(wheel_smoke.JOURNAL_PROBE)
+        called = {node.func.attr for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)}
+        assert {"record", "ack", "read"} <= called
+
+    @pytest.mark.parametrize("leak", [False, True])
+    def test_journal_probe_verifies_subprocess_default_root(self, tmp_path, monkeypatch, leak):
+        import sys
+
+        root = Path(__file__).resolve().parent.parent
+        probe = (
+            f"import sys; sys.path.insert(0, {str(root)!r})\n"
+            + wheel_smoke.JOURNAL_PROBE[len(wheel_smoke.INSTALLED_GUARD):]
+        )
+        if leak:
+            probe += (
+                "leaked = pathlib.Path(default_root) / 'rag' / 'fictional-db'\n"
+                "leaked.mkdir(parents=True, exist_ok=True)\n"
+                "(leaked / 'pending.json').write_text('{}', encoding='utf-8')\n"
+            )
+        monkeypatch.setattr(wheel_smoke, "JOURNAL_PROBE", probe)
+        if leak:
+            with pytest.raises(SmokeFailure, match="泄漏到测试独占的平台默认目录"):
+                wheel_smoke.assert_journal_isolation(Path(sys.executable), tmp_path, tmp_path / "isolated")
+        else:
+            wheel_smoke.assert_journal_isolation(Path(sys.executable), tmp_path, tmp_path / "isolated")
+
 
 class TestPseudonymProbeContract:
     """安装态别名注册表探针（assert_pseudonym_isolation）的离线回归。

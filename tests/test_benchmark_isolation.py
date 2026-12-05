@@ -126,6 +126,44 @@ def _digest(path: Path) -> str:
 
 
 class BenchmarkIsolationTest(unittest.TestCase):
+    def test_rag_journal_sidecar_uses_injected_data_root(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            data_root = Path(temporary) / "isolated-data"
+            platform_root = Path(temporary) / "platform-default"
+            env = dict(os.environ)
+            env["WIN_PD_OVERRIDE_LOCAL_APPDATA" if os.name == "nt" else "XDG_DATA_HOME"] = str(platform_root)
+            env.update(BRIEFDESK_DATA_DIR=str(data_root), BRIEFDESK_KEYRING="0", PYTHONIOENCODING="utf-8")
+            code = (
+                "from pathlib import Path\n"
+                "from platformdirs import user_data_dir\n"
+                "default_root = Path(user_data_dir('briefdesk', appauthor=False))\n"
+                "print(default_root, flush=True)\n"
+                f"assert default_root.resolve().is_relative_to(Path({str(platform_root)!r}).resolve()), str(default_root)\n"
+                "from briefdesk import paths\n"
+                "from briefdesk.plugins.rag.journal import RagJournal\n"
+                "journal = RagJournal(paths.user_data_dir() / 'scratch.sqlite')\n"
+                "journal.record([('bench', 'fictional-message')])\n"
+                "assert journal.read() == [('bench', 'fictional-message', 1)]\n"
+                "print(journal.path)\n"
+            )
+            try:
+                result = subprocess.run([sys.executable, "-c", code], env=env, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False)
+                assert result.returncode == 0, result.stderr
+                default_output, journal_output = result.stdout.strip().splitlines()
+                default_root = Path(default_output)
+                assert default_root.resolve().is_relative_to(platform_root.resolve())
+                actual = Path(journal_output)
+                identity = os.path.normcase(os.path.realpath(data_root / "scratch.sqlite"))
+                expected = data_root / "rag" / hashlib.sha256(identity.encode()).hexdigest()[:16] / "pending.json"
+                assert actual == expected
+                assert actual.is_file()
+                assert json.loads(actual.read_text(encoding="utf-8"))["keys"] == [["bench", "fictional-message", 1]]
+            finally:
+                assert not any(
+                    path.is_file() and "rag" in path.relative_to(platform_root).parts
+                    for path in platform_root.rglob("*")
+                )
+
     def test_production_db_unchanged_and_scratch_gets_the_data(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

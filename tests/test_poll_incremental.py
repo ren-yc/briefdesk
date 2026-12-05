@@ -638,7 +638,7 @@ class TestSessionWindowComputation:
         now = int(time.time())
         await update_session_last_polls("weflow-legacy", [("g1", now - 3600)])
         await self._seed_raw("g1", "f1", now - 7200)
-        await mark_message_processed("weflow-legacy", "f1")
+        await mark_message_processed("weflow-legacy", "f1", "x")
         windows = await _compute_session_windows("weflow-legacy", self._enabled())
         assert windows["g1"] == now - 3600 - 300
 

@@ -15,7 +15,7 @@ setup：构造 DedupEngine、预热缓存（HTTP 服务启动前、源启动前�
 import logging
 from typing import TYPE_CHECKING
 
-from briefdesk.db import insert_item, mark_message_processed
+from briefdesk.db import insert_item_with_marker, mark_message_processed
 from briefdesk.events import EVENT_ITEMS_DELETED, EVENT_ITEMS_PURGED
 from briefdesk.plugin.base import PluginContext, StagePlugin
 from briefdesk.plugins.dedup.engine import build_item_input
@@ -129,12 +129,11 @@ class DedupPlugin(StagePlugin):
                 )
             if dedup_result.is_duplicate:
                 batch.dupes += 1
-                await mark_message_processed(msg.source, msg.msg_id)
+                await mark_message_processed(msg.source, msg.msg_id, msg.content)
                 continue
-            item_id = await insert_item(
-                build_item_input(msg, result, title)
+            item_id = await insert_item_with_marker(
+                build_item_input(msg, result, title), msg.source, msg.msg_id, msg.content,
             )
-            await mark_message_processed(msg.source, msg.msg_id)
             # 内存同步追加（含预计算向量、图片集合、源名与原文）；向量落库由 after_run 批量完成
             self._engine.add_to_cache(
                 item_id,

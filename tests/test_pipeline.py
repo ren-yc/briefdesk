@@ -308,7 +308,7 @@ def _pipeline_patches(
         "briefdesk.pipeline.mark_messages_processed",
         new=bulk_mark if bulk_mark is not None else AsyncMock(),
     ), patch(
-        "briefdesk.plugins.dedup.plugin.insert_item",
+        "briefdesk.plugins.dedup.plugin.insert_item_with_marker",
         new=insert_item if insert_item is not None else AsyncMock(return_value="new-id"),
     ), patch(
         "briefdesk.plugins.merge.plugin.get_merge_candidates",
@@ -332,6 +332,81 @@ def _pipeline_patches(
         yield
 
 
+class TestDedupMarking(_StageTestBase):
+    @pytest.mark.parametrize("cancelled", [False, True], ids=["archive-error", "cancelled"])
+    async def test_new_card_archive_failure_rolls_back_and_retries(self, memory_db, cancelled):
+        import asyncio
+
+        failure = asyncio.CancelledError if cancelled else RuntimeError
+        message = _pipeline_msg("atomic-new", content="虚构富化通知")
+        batch = BatchContext(messages=[message], client=_pipeline_client())
+        batch.outcomes = ClassifyOutcome(
+            results=[ClassifyResult(msg_index=0, category="x", summary="通知标题")], failed=[]
+        )
+        engine = _dedup_engine_mock()
+        plugin = DedupPlugin()
+        plugin._engine = engine
+        await plugin.before_run(batch, self.ctx)
+        execute = memory_db.execute
+
+        async def reject_archive(sql, params=()):
+            if "INSERT OR IGNORE INTO enriched_messages" in sql:
+                raise failure("虚构档案失败")
+            return await execute(sql, params)
+
+        with patch("briefdesk.db.get_db", new=AsyncMock(return_value=memory_db)):
+            with (
+                patch.object(memory_db, "execute", new=reject_archive),
+                pytest.raises(failure, match="虚构档案失败"),
+            ):
+                await plugin.run(batch, self.ctx)
+            assert not memory_db.in_transaction
+            for table in ("items", "processed_messages", "enriched_messages"):
+                async with memory_db.execute(f"SELECT COUNT(*) FROM {table}") as cursor:
+                    assert (await cursor.fetchone())[0] == 0
+            engine.add_to_cache.assert_not_called()
+            assert batch.inserted == []
+            await plugin.run(batch, self.ctx)
+        assert len(batch.inserted) == 1
+        engine.add_to_cache.assert_called_once()
+        for table in ("items", "processed_messages", "enriched_messages"):
+            async with memory_db.execute(f"SELECT COUNT(*) FROM {table}") as cursor:
+                assert (await cursor.fetchone())[0] == 1
+
+    @pytest.mark.parametrize("is_duplicate", [True, False], ids=["duplicate", "inserted"])
+    async def test_dedup_marking_archives_enriched_content(self, is_duplicate):
+        message = _pipeline_msg("enriched", content="[图片]")
+        message.content = "[OCR]\n虚构活动通知的富化正文"
+        batch = BatchContext(messages=[message], client=_pipeline_client())
+        batch.outcomes = ClassifyOutcome(
+            results=[ClassifyResult(msg_index=0, category="x", summary="通知标题")], failed=[]
+        )
+        engine = _dedup_engine_mock()
+        engine.check_dedup.return_value = DedupResult(is_duplicate=is_duplicate)
+        plugin = DedupPlugin()
+        plugin._engine = engine
+        await plugin.before_run(batch, self.ctx)
+        with patch(
+            "briefdesk.plugins.dedup.plugin.mark_message_processed", new=AsyncMock()
+        ) as mark, patch(
+            "briefdesk.plugins.dedup.plugin.insert_item_with_marker", new=AsyncMock(return_value="new-id")
+        ) as insert:
+            await plugin.run(batch, self.ctx)
+        if is_duplicate:
+            mark.assert_awaited_once_with(message.source, message.msg_id, message.content)
+            insert.assert_not_awaited()
+            assert batch.dupes == 1
+            assert batch.inserted == []
+        else:
+            mark.assert_not_awaited()
+            insert.assert_awaited_once_with(
+                build_item_input(message, batch.outcomes.results[0], "通知标题"),
+                message.source, message.msg_id, message.content,
+            )
+            assert batch.dupes == 0
+            assert [row.item_id for row in batch.inserted] == ["new-id"]
+
+
 class TestStoreBatchFailed(_StageTestBase):
     """骨架 + dedup 阶段：failed index 的消息不标记 processed（本轮抛弃、下轮回填）。"""
 
@@ -339,11 +414,15 @@ class TestStoreBatchFailed(_StageTestBase):
         batch = [_pipeline_msg("m0"), _pipeline_msg("m1"), _pipeline_msg("m2")]
         processed: list[str] = []
 
-        async def fake_mark(source, msg_id):
+        async def fake_mark(source, msg_id, content):
             processed.append(msg_id)
 
         async def fake_bulk(rows):
-            processed.extend(msg_id for _source, msg_id in rows)
+            processed.extend(msg_id for _source, msg_id, _content in rows)
+
+        async def fake_insert(item, source, msg_id, content):
+            await fake_mark(source, msg_id, content)
+            return "new-id"
 
         _install_dedup_stage(_dedup_engine_mock())
         _install_merge_stage()
@@ -353,6 +432,7 @@ class TestStoreBatchFailed(_StageTestBase):
         with _pipeline_patches(
             dedup_mark=AsyncMock(side_effect=fake_mark),
             bulk_mark=AsyncMock(side_effect=fake_bulk),
+            insert_item=AsyncMock(side_effect=fake_insert),
         ):
             await process_all_batches(
                 batch, _pipeline_client(), batch_size=10, origin="test"
@@ -500,7 +580,7 @@ class TestProcessAllBatchesReturn(_StageTestBase):
             ), patch(
                 "briefdesk.pipeline.mark_messages_processed", new=AsyncMock()
             ), patch(
-                "briefdesk.plugins.dedup.plugin.insert_item",
+                "briefdesk.plugins.dedup.plugin.insert_item_with_marker",
                 new=AsyncMock(return_value="fake-id"),
             ), patch(
                 "briefdesk.plugins.dedup.plugin.mark_message_processed", new=AsyncMock()
@@ -1529,7 +1609,7 @@ class TestProcessAllBatchesAllFailedReturn(_StageTestBase):
             ), patch(
                 "briefdesk.pipeline.mark_messages_processed", new=AsyncMock()
             ), patch(
-                "briefdesk.plugins.dedup.plugin.insert_item",
+                "briefdesk.plugins.dedup.plugin.insert_item_with_marker",
                 new=AsyncMock(return_value="fake-id"),
             ), patch(
                 "briefdesk.plugins.dedup.plugin.mark_message_processed", new=AsyncMock()
@@ -1572,8 +1652,26 @@ class TestMarkSkippedContract:
             await _mark_skipped(bctx, failed_set=set())
         assert bctx.skipped == 2
         bulk.assert_awaited_once_with(
-            [("weflow-legacy", "m1"), ("weflow-legacy", "m2")]
+            [("weflow-legacy", "m1", "c"), ("weflow-legacy", "m2", "c")]
         )
+
+    @pytest.mark.parametrize("has_selection", [False, True], ids=["all-skipped", "selected"])
+    async def test_skip_outcome_archives_enriched_content(self, has_selection):
+        messages = [_pipeline_msg(msg_id, content="[图片]") for msg_id in ("m1", "m2", "m3")]
+        for message in messages:
+            message.content = "OCR 富化正文 " + message.msg_id
+        batch = BatchContext(messages=messages, client=_pipeline_client())
+        batch.outcomes = ClassifyOutcome(
+            results=[ClassifyResult(msg_index=0)] if has_selection else [], failed=[]
+        )
+        skipped_messages = messages[1:2] if has_selection else messages[:2]
+        expected = [
+            (message.source, message.msg_id, message.content) for message in skipped_messages
+        ]
+        with patch("briefdesk.pipeline.mark_messages_processed", new=AsyncMock()) as bulk:
+            await _mark_skipped(batch, failed_set={2})
+        bulk.assert_awaited_once_with(expected)
+        assert batch.skipped == len(expected)
 
 
 class TestVisionWithoutOcrAnnouncement(unittest.IsolatedAsyncioTestCase):
@@ -1693,7 +1791,7 @@ class TestPseudonymRestoreReachesItems(_StageTestBase):
         from types import SimpleNamespace
 
         from briefdesk import pseudonym
-        from briefdesk.db import insert_item as real_insert_item
+        from briefdesk.db import insert_item_with_marker as real_insert_item
         from briefdesk.plugins.classify import engine as classify_engine
 
         registry = pseudonym.Pseudonymizer(tmp_path / "pseudonym", flush_window=0.0)

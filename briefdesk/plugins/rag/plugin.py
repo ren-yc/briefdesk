@@ -21,6 +21,7 @@ from typing import Any
 
 from fastapi import APIRouter
 
+from briefdesk.config import config
 from briefdesk.db import storage_lock
 from briefdesk.events import EVENT_ITEMS_DELETED
 from briefdesk.plugin.base import (
@@ -34,6 +35,7 @@ from briefdesk.plugins.rag.engine import (
     embed_fail_backoff,
     set_engine,
 )
+from briefdesk.plugins.rag.journal import RagJournal
 from briefdesk.settings_schema import build_settings_schema
 from briefdesk.types import BatchContext
 
@@ -119,7 +121,7 @@ class RagPlugin(StagePlugin, WebPlugin):
 
         settings = RagSettings()
         self._settings = settings
-        engine = RagEngine(settings)
+        engine = RagEngine(settings, journal=RagJournal(config.db_path))
         try:
             self._engine = engine
             set_engine(engine)
@@ -145,6 +147,7 @@ class RagPlugin(StagePlugin, WebPlugin):
         # backfill_step 的锁外窗口。prepare 不关闭连接（get_db 共享单例）
         async with storage_lock:
             await self._engine.prepare()
+        await self._engine.recover_pending()
         self._engine.on_backfill_kick = self._spawn_backfill
         self._spawn_backfill()
 
@@ -160,7 +163,7 @@ class RagPlugin(StagePlugin, WebPlugin):
         )
 
     async def _maintenance_loop(self) -> None:
-        """常驻维护：排空回填 → GC 对账 → 缓存整表预热 → 按间隔休眠。
+        """常驻维护：恢复意图 → 排空回填 → GC 对账 → 预热 → 休眠。
 
         嵌入失败按指数退避（60s 起、600s 封顶），恢复后立即续跑。
         """
@@ -170,8 +173,12 @@ class RagPlugin(StagePlugin, WebPlugin):
             processed = 0
             failed = False
             try:
-                processed = await self._engine.backfill_step(int(time.time()))
-                failed = self._engine.last_cycle_embed_failed
+                await self._engine.recover_pending()
+                if not self._engine.recovery_ready:
+                    failed = True
+                else:
+                    processed = await self._engine.backfill_step(int(time.time()))
+                    failed = self._engine.last_cycle_embed_failed
             except asyncio.CancelledError:
                 raise
             except Exception:

@@ -161,6 +161,28 @@ PSEUDONYM_PROBE = (
 )
 
 
+JOURNAL_PROBE = (
+    INSTALLED_GUARD
+    + "import json, pathlib\n"
+    "import briefdesk\n"
+    "from platformdirs import user_data_dir\n"
+    "from briefdesk import paths\n"
+    "from briefdesk.plugins.rag.journal import RagJournal\n"
+    "default_root = user_data_dir('briefdesk', appauthor=False)\n"
+    "journal = RagJournal(paths.user_data_dir() / 'data' / 'smoke.sqlite')\n"
+    "journal.record([('smoke', 'fictional-message')])\n"
+    "assert journal.read() == [('smoke', 'fictional-message', 1)]\n"
+    "journal.ack([('smoke', 'fictional-message')])\n"
+    "assert journal.read() == []\n"
+    "pkg_root = pathlib.Path(briefdesk.__file__).resolve().parent\n"
+    "leaks = sorted(str(path.relative_to(pkg_root)) for path in pkg_root.rglob('*')\n"
+    "    if path.is_file() and (path.name == 'pending.json' or path.name == 'lease'\n"
+    "    or path.name.startswith('pending.corrupt-')))\n"
+    "print('JOURNAL-OK ' + json.dumps({'path': str(journal.path),\n"
+    "    'exists': journal.path.is_file(), 'installed': leaks, 'default_root': default_root}))\n"
+)
+
+
 def run(
     cmd: list[str], *, env: dict[str, str] | None = None, timeout: int = 900, cwd: Path | None = None
 ) -> str:
@@ -630,6 +652,83 @@ def assert_pseudonym_isolation(python: Path, cwd: Path, data_dir: Path) -> None:
     log(f"安装态守卫通过：别名登记落在 {registry.parent}，安装目录零泄漏")
 
 
+def _rag_leak_present(root: Path) -> bool:
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        try:
+            entries = os.scandir(directory)
+        except FileNotFoundError:
+            if directory == root:
+                return False
+            raise
+        with entries:
+            for entry in entries:
+                if entry.is_file():
+                    return True
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(Path(entry.path))
+    return False
+
+
+def assert_journal_isolation(python: Path, cwd: Path, data_dir: Path) -> None:
+    """真写索引侧车，默认落点使用测试独占目录，避免应用并发写入造成误报。"""
+    import hashlib
+
+    env = {key: value for key, value in os.environ.items() if key in ENV_ALLOWLIST}
+    platform_root = cwd / "journal-platform-default"
+    env["WIN_PD_OVERRIDE_LOCAL_APPDATA" if os.name == "nt" else "XDG_DATA_HOME"] = str(platform_root)
+    default_root = Path(run(
+        [str(python), "-c", "from platformdirs import user_data_dir; print(user_data_dir('briefdesk', appauthor=False))"],
+        env=env, timeout=120, cwd=cwd,
+    ).strip())
+    if not default_root.resolve().is_relative_to(platform_root.resolve()):
+        raise SmokeFailure(f"子进程平台默认根未落在测试独占目录：{default_root}")
+    env.update(BRIEFDESK_DATA_DIR=str(data_dir), BRIEFDESK_KEYRING="0", PYTHONIOENCODING="utf-8")
+    probe_error: BaseException | None = None
+    try:
+        output = run([str(python), "-c", JOURNAL_PROBE], env=env, timeout=180, cwd=cwd)
+    except BaseException as error:
+        probe_error = error
+        raise
+    finally:
+        try:
+            leaked = _rag_leak_present(default_root / "rag")
+        except OSError as inspection_error:
+            message = f"RAG 侧车泄漏检查失败: {inspection_error}"
+            if probe_error is not None:
+                probe_error.add_note(message)
+            else:
+                raise SmokeFailure(message) from inspection_error
+        else:
+            if leaked:
+                message = "RAG 侧车泄漏到测试独占的平台默认目录"
+                if isinstance(probe_error, (SmokeFailure, SmokeCommandError)):
+                    # main 只打印异常文本；仅保留异常链会丢失探针失败原因。
+                    # 回归见 test_journal_probe_preserves_failure_with_leak。
+                    raise SmokeFailure(f"{probe_error}; {message}") from probe_error
+                if probe_error is not None:
+                    probe_error.add_note(message)
+                else:
+                    raise SmokeFailure(message)
+    marker = next((line for line in reversed(output.splitlines()) if line.startswith("JOURNAL-OK ")), None)
+    if marker is None:
+        raise SmokeFailure("RAG 侧车探针未输出标记")
+    try:
+        payload = json.loads(marker[len("JOURNAL-OK "):])
+    except ValueError as error:
+        raise SmokeFailure("RAG 侧车探针标记后的 JSON 非法") from error
+    if Path(str(payload.get("default_root", ""))).resolve() != default_root.resolve():
+        raise SmokeFailure("RAG 侧车子进程的平台默认根与独占目录不一致")
+    identity = os.path.normcase(os.path.realpath(data_dir / "data" / "smoke.sqlite"))
+    expected = data_dir / "rag" / hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16] / "pending.json"
+    if Path(str(payload.get("path", ""))) != expected or payload.get("exists") is not True:
+        raise SmokeFailure("RAG 侧车未落在注入的数据根目录")
+    if payload.get("installed"):
+        raise SmokeFailure("安装目录出现 RAG 侧车产物")
+    log("安装态守卫通过：RAG 侧车隔离落盘，独占默认目录零泄漏")
+
+
 def wait_ready(base: str, log_path: Path, timeout: float = 60.0, *, app: Any = None) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -995,6 +1094,7 @@ def main() -> int:
         # 安装态守卫：别名注册表写到注入的数据目录、安装目录零泄漏。放在应用启动前，
         # 失败时报错指向「装坏的新模块 / 落点不对」，而不是后面的 wait_ready 超时。
         assert_pseudonym_isolation(python, tmp, data_dir)
+        assert_journal_isolation(python, tmp, data_dir)
         port = free_port()
         base = f"http://127.0.0.1:{port}"
         env = app_env(data_dir=data_dir, cache_dir=cache_dir, settings_file=settings_file, port=port)
@@ -1038,6 +1138,10 @@ def main() -> int:
         primary_error = error
     except SmokeCommandError as error:
         primary_error = SmokeFailure(f"命令管理失败: {error}")
+        # 包装成 SmokeFailure 会丢掉原异常的 notes，而探针的补充诊断（例如泄漏检查失败）
+        # 只写在 notes 里；不转抄的话 stderr 只剩命令管理失败一句。
+        for note in getattr(error, "__notes__", []) or []:
+            primary_error.add_note(note)
     except BaseException as error:  # 意外异常与中断按原类型继续传播
         # 脚本自身的 bug（ValueError/AttributeError/KeyError…）和 Ctrl-C 恰恰最
         # 需要现场的场合：置传播标记后原样 re-raise 保留 traceback 语义，现场路径

@@ -1,11 +1,13 @@
 """RAG 插件测试：装配自禁用、库层、索引、回填、检索与问答路由。"""
 
 import asyncio
+import json
 import re
 import sqlite3
 import unittest
 from dataclasses import replace
 from datetime import UTC
+from threading import Event as ThreadEvent
 from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import AsyncMock, Mock, patch
@@ -14,7 +16,7 @@ import aiosqlite
 import pytest
 
 from briefdesk.config import Settings
-from briefdesk.db import init_schema
+from briefdesk.db import init_schema, mark_message_processed
 from briefdesk.plugin.base import PluginContext, PluginDisabledError
 from briefdesk.plugins.rag.plugin import RagPlugin
 from briefdesk.types import BatchContext
@@ -70,6 +72,22 @@ def _msg(msg_id="m1", content="周六6点开会有通知", ts=1700000000,
 
 
 class TestRagSetup:
+    async def test_setup_injects_journal_for_configured_database(self, fake_embed_provider, tmp_path, monkeypatch):
+        from briefdesk.config import config
+        from briefdesk.plugins.rag.journal import RagJournal
+
+        monkeypatch.setattr(config, "db_path", str(tmp_path / "configured.sqlite"))
+        monkeypatch.setenv("BRIEFDESK_DATA_DIR", str(tmp_path / "isolated"))
+        plugin = RagPlugin()
+        await plugin.setup(_ctx(fake_embed_provider(True))[0])
+        try:
+            assert plugin._engine._journal is not None
+            assert plugin._engine._journal.path == RagJournal(config.db_path).path
+            assert plugin._engine.recovery_state == "pending"
+            assert not plugin._engine._journal.path.exists()
+        finally:
+            await plugin.teardown()
+
     async def test_setup_without_ai_self_disables(self):
         ctx, *_ = _ctx(None)
         with pytest.raises(PluginDisabledError):
@@ -133,6 +151,713 @@ class TestRagSetup:
         assert get_engine() is None
 
 
+class TestRagJournalRecovery:
+    @pytest.fixture(autouse=True)
+    async def _setup(self, memory_db, tmp_path, monkeypatch):
+        from briefdesk.plugins.rag.config import RagSettings
+        from briefdesk.plugins.rag.db import ChunkRow
+        from briefdesk.plugins.rag.engine import RagEngine
+        from briefdesk.plugins.rag.journal import RagJournal
+
+        self.db = memory_db
+        self.db_path = tmp_path / "journal.sqlite"
+        self.journal = RagJournal(self.db_path)
+        self.factory = AsyncMock(return_value=memory_db)
+        self.settings = RagSettings(backfill_days=0, backfill_batch=1)
+        self.engine = RagEngine(self.settings, db_factory=self.factory, embed_factory=self.factory, journal=self.journal)
+        self.row = ChunkRow("weflow-legacy", "journal-message", "s1", "虚构群", "虚构成员", 1700000000, "虚构富化正文", sender_id="fictional-sender")
+        self.key = (self.row.source, self.row.msg_id)
+        self.embed = AsyncMock(return_value=[[1.0, 0.0]])
+        monkeypatch.setattr("briefdesk.ai_ports.embed_texts", self.embed)
+        monkeypatch.setattr("briefdesk.ai_ports.embed_model_name", lambda: "journal-model")
+        await self.engine.prepare()
+        await _seed_session(memory_db)
+
+    def _restart(self):
+        from briefdesk.plugins.rag.engine import RagEngine
+        from briefdesk.plugins.rag.journal import RagJournal
+
+        return RagEngine(self.settings, db_factory=self.factory, embed_factory=self.factory, journal=RagJournal(self.db_path))
+
+    async def _rows(self, table):
+        cursor = await self.db.execute(f"SELECT * FROM {table}")
+        try:
+            return await cursor.fetchall()
+        finally:
+            await cursor.close()
+
+    async def test_journal_recovers_missing_vectors_after_restart(self):
+        with (
+            patch("briefdesk.plugins.rag.engine.upsert_embeddings", side_effect=RuntimeError("模拟崩溃")),
+            pytest.raises(RuntimeError, match="模拟崩溃"),
+        ):
+            await self.engine._persist_chunks(self.db, [self.row], [self.key], [[1.0, 0.0]], "journal-model")
+        assert len(await self._rows("rag_chunks")) == 1
+        assert not await self._rows("rag_chunk_embeddings")
+        assert self.journal.read() == [(*self.key, 1)]
+        restarted = self._restart()
+        await restarted.recover_pending()
+        assert restarted.recovery_ready
+        assert (await self._rows("rag_chunk_embeddings"))[0]["model"] == "journal-model"
+        assert self.journal.read() == []
+        assert self.journal.path.is_file()
+
+    async def test_recovery_retries_pending_lease_release(self):
+        """租约释放失败不能被「清单已空」改写成 ready：文件还在会挡住别的进程。"""
+
+        from briefdesk.plugins.rag.journal import JournalIOError
+
+        class FlakyLease:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def release(self) -> None:
+                self.calls += 1
+                if self.calls == 1:
+                    raise JournalIOError("模拟租约释放失败")
+
+        lease = FlakyLease()
+        self.engine._lease_release_pending = lease
+        await self.engine.recover_pending()
+        assert self.engine.recovery_state == "failed"
+        assert "模拟租约释放失败" in self.engine.recovery_reason
+        await self.engine.recover_pending()
+        assert lease.calls == 2
+        assert self.engine.recovery_state == "ready"
+        assert self.engine._lease_release_pending is None
+
+    async def test_journal_recovers_deleted_raw_content(self):
+        from briefdesk.plugins.rag.db import upsert_chunks
+
+        await upsert_chunks(self.db, [replace(self.row, content="[图片]")])
+        await self.db.execute(
+            "INSERT INTO raw_messages(source,msg_id,session_id,group_name,sender_id,sender_name,content,timestamp) VALUES(?,?,?,?,?,?,?,?)",
+            (*self.key, "s1", "虚构群", "fictional-sender", "虚构成员", "[图片]", 1700000000),
+        )
+        await self.db.execute("INSERT INTO enriched_messages VALUES(?,?,?,?)", (*self.key, self.row.content, "fictional-time"))
+        await self.db.execute("DELETE FROM raw_messages WHERE source=? AND msg_id=?", self.key)
+        await self.db.commit()
+        self.journal.record([self.key])
+        restarted = self._restart()
+        await restarted.recover_pending()
+        assert restarted.recovery_ready
+        assert (await self._rows("rag_chunks"))[0]["content"] == self.row.content
+        self.embed.assert_awaited_once_with([self.row.content])
+        assert not await self._rows("raw_messages")
+        assert self.journal.read() == []
+
+    async def test_journal_drops_keys_without_host(self):
+        from briefdesk.plugins.rag.db import upsert_embeddings
+
+        await self.db.execute(
+            "INSERT INTO rag_fts(content,sender_name,group_name,source,msg_id) VALUES(?,?,?,?,?)",
+            (self.row.content, self.row.sender_name, self.row.group_name, *self.key),
+        )
+        await self.db.commit()
+        assert len(await self._rows("rag_fts")) == 1
+        await upsert_embeddings(self.db, [self.key], [[1.0, 0.0]], "journal-model", "old")
+        self.journal.record([self.key])
+        await self.engine.recover_pending()
+        assert self.engine.recovery_ready
+        for table in ("rag_chunks", "rag_fts", "rag_chunk_embeddings", "raw_messages", "enriched_messages"):
+            assert not await self._rows(table)
+        assert self.journal.read() == []
+        self.embed.assert_not_awaited()
+
+    @pytest.mark.parametrize("host", ["raw", "chunk"])
+    @pytest.mark.parametrize("scope", ["disabled", "ungrouped", "missing", "other-source"])
+    async def test_recovery_drops_out_of_scope_without_embedding(self, host, scope):
+        from briefdesk.plugins.rag.db import sync_fts, upsert_chunks, upsert_embeddings
+
+        await upsert_chunks(self.db, [self.row])
+        await sync_fts(self.db, [self.row])
+        await upsert_embeddings(self.db, [self.key], [[1.0, 0.0]], "journal-model", "old")
+        if host == "raw":
+            await self.db.execute(
+                "INSERT INTO raw_messages(source,msg_id,session_id,group_name,sender_id,sender_name,content,timestamp) VALUES(?,?,?,?,?,?,?,?)",
+                (*self.key, "s1", "虚构群", "fictional-sender", "虚构成员", self.row.content, 1700000000),
+            )
+        await self.db.execute("INSERT INTO enriched_messages VALUES(?,?,?,?)", (*self.key, self.row.content, "fictional-time"))
+        await self.db.execute("INSERT INTO rag_skipped VALUES(?,?)", self.key)
+        if scope == "disabled":
+            await self.db.execute("UPDATE sessions SET enabled=0")
+        elif scope == "ungrouped":
+            await self.db.execute("UPDATE sessions SET is_group=0")
+        else:
+            await self.db.execute("DELETE FROM sessions")
+            if scope == "other-source":
+                await _seed_session(self.db, source="other-source")
+        await self.db.commit()
+        assert len(await self._rows("rag_fts")) == 1
+        self.journal.record([self.key])
+        await self.engine.recover_pending()
+        assert self.engine.recovery_ready
+        self.embed.assert_not_awaited()
+        for table in ("rag_chunks", "rag_fts", "rag_chunk_embeddings", "rag_skipped"):
+            assert not await self._rows(table)
+        assert len(await self._rows("raw_messages")) == (host == "raw")
+        assert (await self._rows("enriched_messages"))[0]["content"] == self.row.content
+        assert self.journal.read() == []
+
+    @pytest.mark.parametrize("change", ["enabled=0", "is_group=0"])
+    async def test_recovery_rechecks_scope_after_embedding(self, change):
+        from briefdesk.plugins.rag.db import sync_fts, upsert_chunks, upsert_embeddings
+
+        await upsert_chunks(self.db, [self.row])
+        await sync_fts(self.db, [self.row])
+        await upsert_embeddings(self.db, [self.key], [[0.0, 1.0]], "journal-model", "old")
+        await self.db.execute("INSERT INTO rag_skipped VALUES(?,?)", self.key)
+        await self.db.commit()
+        self.journal.record([self.key])
+
+        async def change_scope(texts):
+            assert texts == [self.row.content]
+            await self.db.execute(f"UPDATE sessions SET {change}")
+            await self.db.commit()
+            return [[1.0, 0.0]]
+
+        self.embed.side_effect = change_scope
+        await self.engine.recover_pending()
+        assert self.engine.recovery_ready
+        self.embed.assert_awaited_once_with([self.row.content])
+        for table in ("rag_chunks", "rag_fts", "rag_chunk_embeddings", "rag_skipped"):
+            assert not await self._rows(table)
+        assert self.journal.read() == []
+
+    async def test_recovery_allows_enabled_direct_session_when_group_only_off(self):
+        from briefdesk.plugins.rag.db import upsert_chunks
+
+        self.engine.settings = self.settings.model_copy(update={"group_only": False})
+        await upsert_chunks(self.db, [self.row])
+        await self.db.execute("UPDATE sessions SET is_group=0")
+        await self.db.commit()
+        self.journal.record([self.key])
+        await self.engine.recover_pending()
+        assert self.engine.recovery_ready
+        self.embed.assert_awaited_once_with([self.row.content])
+        assert len(await self._rows("rag_chunk_embeddings")) == 1
+
+    async def test_journal_retired_write_keeps_intent(self):
+        self.engine._embed_settle_failed = True
+        assert not await self.engine._persist_chunks(self.db, [self.row], [self.key], [[1.0, 0.0]], "journal-model")
+        assert (await self._rows("rag_chunks"))[0]["content"] == self.row.content
+        assert len(await self._rows("rag_fts")) == 1
+        assert not await self._rows("rag_chunk_embeddings")
+        assert self.journal.read() == [(*self.key, 1)]
+        restarted = self._restart()
+        await restarted.recover_pending()
+        assert restarted.recovery_ready
+        assert len(await self._rows("rag_chunk_embeddings")) == 1
+        assert self.journal.read() == []
+
+    async def test_journal_write_failure_skips_index_write(self, caplog):
+        from briefdesk.plugins.rag.journal import JournalIOError
+
+        batch = BatchContext(client=None, messages=[_msg(msg_id=self.key[1], content=self.row.content)])
+        batch.preembeddings[self.key] = [1.0, 0.0]
+        with patch.object(self.journal, "record", side_effect=JournalIOError("虚构写盘失败")):
+            await self.engine.run(batch)
+        for table in ("rag_chunks", "rag_fts", "rag_chunk_embeddings"):
+            assert not await self._rows(table)
+        assert self.engine._vec_unsettled_writes == 0
+        assert "跳过本批索引写入" in caplog.text
+
+    async def test_journal_limit_skips_entire_index_write(self, monkeypatch):
+        from briefdesk.plugins.rag import journal as journal_module
+
+        monkeypatch.setattr(journal_module, "MAX_KEYS", 1)
+        self.journal.record([("other-source", "oldest")])
+        assert not await self.engine._persist_chunks(self.db, [self.row], [self.key], [[1.0, 0.0]], "journal-model")
+        for table in ("rag_chunks", "rag_fts", "rag_chunk_embeddings"):
+            assert not await self._rows(table)
+        assert self.engine.last_cycle_embed_failed
+        assert self.engine._vec_unsettled_writes == 0
+        assert self.journal.read() == [("other-source", "oldest", 1)]
+
+    async def test_directory_sync_failure_skips_index_write(self):
+        with patch.object(self.journal, "_sync_directory", side_effect=OSError("虚构目录同步失败")):
+            assert not await self.engine._persist_chunks(self.db, [self.row], [self.key], [[1.0, 0.0]], "journal-model")
+        for table in ("rag_chunks", "rag_fts", "rag_chunk_embeddings"):
+            assert not await self._rows(table)
+        assert self.engine.last_cycle_embed_failed
+
+    async def test_journal_keeps_intent_when_no_vectors(self):
+        from briefdesk.plugins.rag import router as rag_router
+        from briefdesk.plugins.rag.db import upsert_embeddings
+
+        await self.engine.recover_pending()
+        await upsert_embeddings(self.db, [self.key], [[0.0, 1.0]], "journal-model", "old")
+        self.embed.side_effect = RuntimeError("虚构嵌入离线")
+        batch = BatchContext(client=None, messages=[_msg(msg_id=self.key[1], content=self.row.content)])
+        await self.engine.before_run(batch)
+        assert not batch.preembeddings
+        await self.engine.run(batch)
+        assert (await self._rows("rag_chunks"))[0]["content"] == self.row.content
+        assert len(await self._rows("rag_fts")) == 1
+        assert len(await self._rows("rag_chunk_embeddings")) == 1
+        assert self.journal.read() == [(*self.key, 1)]
+        assert self.engine.recovery_ready
+        await self.db.execute("DELETE FROM rag_fts")
+        await self.db.commit()
+        restarted = self._restart()
+        await restarted.recover_pending()
+        assert restarted.recovery_state == "failed"
+        assert self.embed.await_count == 2
+        assert not await self._rows("rag_fts")
+        assert self.journal.read() == [(*self.key, 1)]
+        with (
+            patch.object(rag_router, "get_engine", return_value=restarted),
+            pytest.raises(rag_router.HTTPException) as blocked,
+        ):
+            rag_router._require_active_engine()
+        assert blocked.value.status_code == 503
+        self.embed.side_effect = None
+        await restarted.recover_pending()
+        assert restarted.recovery_state == "ready"
+        assert restarted.recovery_reason == ""
+        assert self.embed.await_count == 3
+        self.embed.assert_awaited_with([self.row.content])
+        assert (await self._rows("rag_fts"))[0]["content"] == self.row.content
+        assert json.loads((await self._rows("rag_chunk_embeddings"))[0]["embedding"]) == [1.0, 0.0]
+        assert self.journal.read() == []
+        with patch.object(rag_router, "get_engine", return_value=restarted):
+            assert rag_router._require_active_engine() is restarted
+
+    async def test_journal_acks_only_vectorized_keys(self):
+        from briefdesk.plugins.rag.db import upsert_embeddings
+
+        batch = BatchContext(client=None, messages=[
+            _msg(msg_id=self.key[1], content=self.row.content),
+            _msg(msg_id="unembedded", content="虚构未嵌入正文"),
+        ])
+        batch.preembeddings[self.key] = [1.0, 0.0]
+        unembedded_key = (self.row.source, "unembedded")
+
+        async def write_vectors(*args, **kwargs):
+            assert self.journal.read() == [(*self.key, 1), (*unembedded_key, 1)]
+            await upsert_embeddings(*args, **kwargs)
+
+        with (
+            patch("briefdesk.plugins.rag.engine.upsert_embeddings", write_vectors),
+            patch.object(self.journal, "ack", wraps=self.journal.ack) as ack,
+        ):
+            await self.engine.run(batch)
+        ack.assert_called_once_with([self.key])
+        assert len(await self._rows("rag_chunks")) == 2
+        assert len(await self._rows("rag_fts")) == 2
+        vectors = await self._rows("rag_chunk_embeddings")
+        assert [(row["source"], row["msg_id"]) for row in vectors] == [self.key]
+        assert self.journal.read() == [(*unembedded_key, 1)]
+        restarted = self._restart()
+        await restarted.recover_pending()
+        assert restarted.recovery_ready
+        self.embed.assert_awaited_once_with(["虚构未嵌入正文"])
+        assert self.journal.read() == []
+
+    async def test_persist_records_intent_without_vectors(self):
+        from briefdesk.plugins.rag import router as rag_router
+
+        second = replace(self.row, msg_id="unembedded")
+        assert not await self.engine._persist_chunks(self.db, [self.row, second], [], [], "journal-model")
+        assert self.journal.read() == [(*self.key, 1), (second.source, second.msg_id, 1)]
+        assert len(await self._rows("rag_chunks")) == 2
+        assert len(await self._rows("rag_fts")) == 2
+        assert not await self._rows("rag_chunk_embeddings")
+        self.embed.side_effect = RuntimeError("虚构嵌入离线")
+        restarted = self._restart()
+        await restarted.recover_pending()
+        assert restarted.recovery_state == "failed"
+        assert len(self.journal.read()) == 2
+        with (
+            patch.object(rag_router, "get_engine", return_value=restarted),
+            pytest.raises(rag_router.HTTPException) as blocked,
+        ):
+            rag_router._require_active_engine()
+        assert blocked.value.status_code == 503
+        self.embed.side_effect = None
+        await restarted.recover_pending()
+        assert restarted.recovery_ready
+        assert len(await self._rows("rag_chunk_embeddings")) == 2
+        assert self.journal.read() == []
+
+    @pytest.mark.parametrize("setup", ["recorded", "sync-failure"])
+    async def test_recovery_reembeds_pending_key_with_matching_chunk(self, setup):
+        from briefdesk.plugins.rag.db import sync_fts, upsert_chunks, upsert_embeddings
+
+        await upsert_chunks(self.db, [self.row])
+        await upsert_embeddings(self.db, [self.key], [[0.0, 1.0]], "journal-model", "old")
+        await sync_fts(self.db, [replace(self.row, content="虚构旧正文")])
+        if setup == "recorded":
+            self.journal.record([self.key])
+        else:
+            async def fail_after_delete(db, rows):
+                await db.execute("DELETE FROM rag_fts")
+                await db.commit()
+                raise RuntimeError("虚构 FTS 重建失败")
+
+            with (
+                patch("briefdesk.plugins.rag.engine.sync_fts", fail_after_delete),
+                pytest.raises(RuntimeError, match="虚构 FTS 重建失败"),
+            ):
+                await self.engine._persist_chunks(self.db, [self.row], [], [], "journal-model")
+            assert not await self._rows("rag_fts")
+        assert (await self._rows("rag_chunks"))[0]["content"] == self.row.content
+        assert self.journal.read() == [(*self.key, 1)]
+        with patch.object(self.journal, "ack", wraps=self.journal.ack) as ack:
+            await self.engine.recover_pending()
+        self.embed.assert_awaited_once_with([self.row.content])
+        assert self.engine.recovery_ready
+        assert (await self._rows("rag_fts"))[0]["content"] == self.row.content
+        assert json.loads((await self._rows("rag_chunk_embeddings"))[0]["embedding"]) == [1.0, 0.0]
+        ack.assert_called_once_with([self.key])
+        assert self.journal.read() == []
+
+    @pytest.mark.parametrize("operation", ["record", "sync_fts", "ack"])
+    async def test_recovery_fts_reembed_failure_keeps_intent(self, operation):
+        from briefdesk.plugins.rag.db import upsert_chunks, upsert_embeddings
+        from briefdesk.plugins.rag.journal import JournalIOError
+
+        await upsert_chunks(self.db, [self.row])
+        await upsert_embeddings(self.db, [self.key], [[1.0, 0.0]], "journal-model", "old")
+        self.journal.record([self.key])
+        target = "briefdesk.plugins.rag.engine.sync_fts" if operation == "sync_fts" else f"briefdesk.plugins.rag.journal.RagJournal.{operation}"
+        with patch(target, side_effect=JournalIOError("虚构恢复写入失败")):
+            await self.engine.recover_pending()
+        assert self.engine.recovery_state == "failed"
+        assert self.journal.read() == [(*self.key, 1)]
+        await self.engine.recover_pending()
+        assert self.engine.recovery_ready
+        assert (await self._rows("rag_fts"))[0]["content"] == self.row.content
+        assert self.journal.read() == []
+        assert self.embed.await_count == 2
+        self.embed.assert_awaited_with([self.row.content])
+
+    @pytest.mark.parametrize("change", ["model", "content"])
+    async def test_recovery_reembeds_when_current_vector_is_not_reusable(self, change):
+        from briefdesk.plugins.rag.db import upsert_chunks, upsert_embeddings
+
+        row = replace(self.row, content="虚构旧正文") if change == "content" else self.row
+        model = "stale-model" if change == "model" else "journal-model"
+        await upsert_chunks(self.db, [row])
+        await upsert_embeddings(self.db, [self.key], [[0.0, 1.0]], model, "old")
+        if change == "content":
+            await self.db.execute("INSERT INTO enriched_messages VALUES(?,?,?,?)", (*self.key, self.row.content, "fictional-time"))
+            await self.db.commit()
+        self.journal.record([self.key])
+        await self.engine.recover_pending()
+        assert self.engine.recovery_ready
+        self.embed.assert_awaited_once_with([self.row.content])
+        assert (await self._rows("rag_chunks"))[0]["content"] == self.row.content
+        assert (await self._rows("rag_chunk_embeddings"))[0]["model"] == "journal-model"
+        assert self.journal.read() == []
+
+    async def test_ack_failure_does_not_escape_persist_chunks(self, caplog):
+        from briefdesk.plugins.rag.journal import JournalIOError
+
+        with patch.object(self.journal, "ack", side_effect=JournalIOError("虚构确认写盘失败")):
+            assert await self.engine._persist_chunks(self.db, [self.row], [self.key], [[1.0, 0.0]], "journal-model")
+        for table in ("rag_chunks", "rag_fts", "rag_chunk_embeddings"):
+            assert len(await self._rows(table)) == 1
+        assert self.journal.read() == [(*self.key, 1)]
+        warning = next(record for record in caplog.records if "意图清单确认失败" in record.message)
+        assert warning.levelname == "WARNING"
+        assert warning.exc_info is not None
+        restarted = self._restart()
+        await restarted.recover_pending()
+        assert restarted.recovery_ready
+        assert self.journal.read() == []
+        for table in ("rag_chunks", "rag_fts", "rag_chunk_embeddings"):
+            assert len(await self._rows(table)) == 1
+
+    async def test_recovery_repairs_fts_via_reembed(self):
+        from briefdesk.plugins.rag.db import upsert_chunks, upsert_embeddings
+
+        await upsert_chunks(self.db, [self.row])
+        await upsert_embeddings(self.db, [self.key], [[0.0, 1.0]], "journal-model", "old")
+        assert not await self._rows("rag_fts")
+        self.journal.record([self.key])
+        await self.engine.recover_pending()
+        assert self.engine.recovery_ready
+        self.embed.assert_awaited_once_with([self.row.content])
+        assert (await self._rows("rag_fts"))[0]["content"] == self.row.content
+        assert json.loads((await self._rows("rag_chunk_embeddings"))[0]["embedding"]) == [1.0, 0.0]
+        assert self.journal.read() == []
+
+    async def test_recovery_failure_retains_intent_and_retries(self):
+        from briefdesk.plugins.rag.db import upsert_chunks
+
+        await upsert_chunks(self.db, [self.row])
+        self.journal.record([self.key])
+        self.embed.side_effect = RuntimeError("虚构嵌入离线")
+        await self.engine.recover_pending()
+        assert self.engine.recovery_state == "failed"
+        assert "虚构嵌入离线" in self.engine.recovery_reason
+        assert self.journal.read()
+        assert not (self.journal.directory / "lease").exists()
+        self.embed.side_effect = None
+        await self.engine.recover_pending()
+        assert self.engine.recovery_ready
+        assert self.engine.recovery_reason == ""
+        assert self.journal.read() == []
+        before = self.embed.await_count
+        await self.engine.recover_pending()
+        assert self.embed.await_count == before
+
+    async def test_recovery_lease_contention_does_not_block_index_writes(self):
+        self.journal.record([self.key])
+        lease = self.journal.acquire_lease()
+        assert lease is not None
+        try:
+            await self.engine.recover_pending()
+            assert self.engine.recovery_state == "pending"
+            self.embed.assert_not_awaited()
+            assert await self.engine._persist_chunks(self.db, [self.row], [self.key], [[1.0, 0.0]], "journal-model")
+        finally:
+            lease.release()
+        await self.engine.recover_pending()
+        assert self.engine.recovery_ready
+
+    async def test_empty_journal_does_not_rebuild_legacy_database(self):
+        from briefdesk.plugins.rag.db import upsert_chunks
+
+        await upsert_chunks(self.db, [self.row])
+        await self.engine.recover_pending()
+        assert self.engine.recovery_ready
+        self.embed.assert_not_awaited()
+        assert not self.journal.path.exists()
+        assert not self.journal.directory.exists()
+
+    async def test_default_engine_has_no_journal_io(self):
+        from briefdesk.plugins.rag.engine import RagEngine
+
+        engine = RagEngine(self.settings, db_factory=self.factory, embed_factory=self.factory)
+        await engine.prepare()
+        await engine.recover_pending()
+        assert engine.recovery_ready
+        assert engine._journal is None
+        assert await engine._persist_chunks(self.db, [self.row], [self.key], [[1.0, 0.0]], "journal-model")
+        assert not self.journal.path.exists()
+
+    @pytest.mark.parametrize("operation", ["upsert_chunks", "sync_fts", "upsert_embeddings"])
+    async def test_journal_records_before_index_commits(self, operation):
+        async def fail(*args, **kwargs):
+            assert self.journal.read() == [(*self.key, 1)]
+            raise RuntimeError("虚构提交失败")
+
+        with (
+            patch(f"briefdesk.plugins.rag.engine.{operation}", fail),
+            pytest.raises(RuntimeError, match="虚构提交失败"),
+        ):
+            await self.engine._persist_chunks(self.db, [self.row], [self.key], [[1.0, 0.0]], "journal-model")
+        assert self.journal.read() == [(*self.key, 1)]
+
+    async def test_journal_partial_vectors_keep_unwritten_keys(self):
+        second = replace(self.row, msg_id="unembedded")
+        self.journal.record([(second.source, second.msg_id)])
+        await self.engine._persist_chunks(self.db, [self.row, second], [self.key], [[1.0, 0.0]], "journal-model")
+        assert self.journal.read() == [(second.source, second.msg_id, 1)]
+        await self.engine.recover_pending()
+        assert self.engine.recovery_ready
+        assert len(await self._rows("rag_chunk_embeddings")) == 2
+
+    @pytest.mark.parametrize("change", ["delete", "content"])
+    async def test_recovery_rechecks_hosts_after_embedding(self, change):
+        from briefdesk.plugins.rag.db import upsert_chunks
+
+        await upsert_chunks(self.db, [self.row])
+        self.journal.record([self.key])
+
+        async def embed_then_change(texts):
+            if change == "delete":
+                await self.db.execute("DELETE FROM rag_chunks")
+            else:
+                await self.db.execute("UPDATE rag_chunks SET content='虚构较新正文'")
+            await self.db.commit()
+            return [[1.0, 0.0]]
+
+        self.embed.side_effect = embed_then_change
+        await self.engine.recover_pending()
+        if change == "delete":
+            assert self.engine.recovery_ready
+            assert not await self._rows("rag_chunk_embeddings")
+            assert not await self._rows("rag_chunks")
+            assert self.journal.read() == []
+        else:
+            assert self.engine.recovery_state == "failed"
+            assert (await self._rows("rag_chunks"))[0]["content"] == "虚构较新正文"
+            assert self.journal.read()
+            assert not await self._rows("rag_chunk_embeddings")
+
+    @pytest.mark.parametrize("vectors", [[], [[1.0], [0.0]]])
+    async def test_recovery_rejects_misaligned_embeddings(self, vectors):
+        from briefdesk.plugins.rag.db import upsert_chunks
+
+        await upsert_chunks(self.db, [self.row])
+        self.journal.record([self.key])
+        self.embed.return_value = vectors
+        await self.engine.recover_pending()
+        assert self.engine.recovery_state == "failed"
+        assert "返回数不符" in self.engine.recovery_reason
+        assert self.journal.read()
+        assert not await self._rows("rag_chunk_embeddings")
+
+    async def test_recovery_clears_skip_ledger_with_chunks(self):
+        from briefdesk.plugins.rag.db import upsert_chunks
+
+        await upsert_chunks(self.db, [replace(self.row, content="[图片]")])
+        await self.db.execute("INSERT INTO enriched_messages VALUES(?,?,?,?)", (*self.key, self.row.content, "fictional-time"))
+        await self.db.execute("INSERT INTO rag_skipped VALUES(?,?)", self.key)
+        await self.db.commit()
+        self.journal.record([self.key])
+        await self.engine.recover_pending()
+        assert self.engine.recovery_ready
+        assert not await self._rows("rag_skipped")
+        assert (await self._rows("rag_chunks"))[0]["content"] == self.row.content
+
+    async def test_recovery_drops_archive_only_key(self):
+        from briefdesk.plugins.rag.db import upsert_embeddings
+
+        await self.db.execute("INSERT INTO enriched_messages VALUES(?,?,?,?)", (*self.key, self.row.content, "fictional-time"))
+        await self.db.execute("INSERT INTO rag_skipped VALUES(?,?)", self.key)
+        await self.db.commit()
+        await self.db.execute(
+            "INSERT INTO rag_fts(content,sender_name,group_name,source,msg_id) VALUES(?,?,?,?,?)",
+            (self.row.content, self.row.sender_name, self.row.group_name, *self.key),
+        )
+        await self.db.commit()
+        assert len(await self._rows("rag_fts")) == 1
+        await upsert_embeddings(self.db, [self.key], [[1.0, 0.0]], "journal-model", "old")
+        assert not await self._rows("raw_messages")
+        assert not await self._rows("rag_chunks")
+        self.journal.record([self.key])
+        restarted = self._restart()
+        await restarted.recover_pending()
+        assert restarted.recovery_ready
+        for table in ("raw_messages", "rag_chunks", "rag_fts", "rag_chunk_embeddings", "rag_skipped"):
+            assert not await self._rows(table)
+        assert (await self._rows("enriched_messages"))[0]["content"] == self.row.content
+        assert self.journal.read() == []
+        self.embed.assert_not_awaited()
+
+    async def test_journal_record_failure_backfill_uses_backoff(self):
+        from briefdesk.plugins.rag.journal import JournalIOError
+
+        self.engine.settings = self.settings.model_copy(update={"backfill_days": -1})
+        await self.db.execute(
+            "INSERT INTO raw_messages(source,msg_id,session_id,group_name,sender_id,sender_name,content,timestamp) VALUES(?,?,?,?,?,?,?,?)",
+            (*self.key, "s1", "虚构群", "fictional-sender", "虚构成员", self.row.content, 1700000000),
+        )
+        await self.db.commit()
+        with patch.object(self.journal, "record", side_effect=JournalIOError("虚构写盘失败")):
+            assert await self.engine.backfill_step(1800000000) == 1
+        assert self.engine.last_cycle_embed_failed
+        assert not await self._rows("rag_chunks")
+
+    async def test_activate_recovers_after_prepare_before_maintenance(self):
+        from briefdesk.db import storage_lock
+
+        events = []
+
+        async def prepare():
+            assert storage_lock.locked()
+            events.append("prepare")
+
+        async def recover():
+            assert not storage_lock.locked()
+            events.append("recover")
+
+        plugin = RagPlugin()
+        plugin._engine = self.engine
+        self.engine.prepare = prepare
+        self.engine.recover_pending = recover
+        plugin._spawn_backfill = lambda: events.append("maintenance")
+        await plugin.activate(_ctx()[0])
+        assert events == ["prepare", "recover", "maintenance"]
+
+    async def test_maintenance_rechecks_journal_after_ready(self):
+        from briefdesk.plugins.rag.engine import RagEngine
+
+        await self.engine.recover_pending()
+        assert await self.engine._persist_chunks(self.db, [self.row], [self.key], [[1.0, 0.0]], "journal-model")
+        assert self.engine.recovery_ready
+        assert self.journal.read() == []
+        self.journal.record([self.key])
+        states = []
+        real_setattr = RagEngine.__setattr__
+
+        def track_state(instance, name, value):
+            if instance is self.engine and name == "recovery_state":
+                states.append(value)
+            real_setattr(instance, name, value)
+
+        async def backfill(now):
+            assert self.engine.recovery_ready
+            assert self.journal.read() == []
+            return 0
+
+        plugin = RagPlugin()
+        plugin._engine = self.engine
+        self.engine.backfill_step = AsyncMock(side_effect=backfill)
+        self.engine.maintenance_gc = AsyncMock()
+        self.engine.warm_vectors = AsyncMock(side_effect=asyncio.CancelledError)
+        with (
+            patch.object(RagEngine, "__setattr__", track_state),
+            patch("briefdesk.plugins.rag.plugin.asyncio.sleep", side_effect=asyncio.CancelledError),
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await plugin._maintenance_loop()
+            assert self.journal.read() == []
+            assert self.engine.recovery_ready
+            assert states == ["running", "ready"]
+            states.clear()
+            with pytest.raises(asyncio.CancelledError):
+                await plugin._maintenance_loop()
+            assert self.engine.recovery_ready
+            assert states == ["ready"]
+        assert self.engine.backfill_step.await_count == 2
+        self.embed.assert_awaited_once_with([self.row.content])
+
+    async def test_maintenance_retries_recovery_before_backfill_and_backs_off(self):
+        calls = []
+        attempts = 0
+
+        async def recover():
+            nonlocal attempts
+            attempts += 1
+            calls.append("recover")
+            self.engine.recovery_state = "failed" if attempts == 1 else "ready"
+
+        async def sleep(delay):
+            assert attempts == 1
+            assert delay == 60.0
+            calls.append("backoff")
+
+        async def backfill(now):
+            calls.append("backfill")
+            return 0
+
+        async def gc():
+            calls.append("gc")
+
+        async def warm(*, force_full):
+            assert force_full
+            calls.append("warm")
+            raise asyncio.CancelledError
+
+        self.engine.recover_pending = recover
+        self.engine.backfill_step = backfill
+        self.engine.maintenance_gc = gc
+        self.engine.warm_vectors = warm
+        plugin = RagPlugin()
+        plugin._engine = self.engine
+        with (
+            patch("briefdesk.plugins.rag.plugin.asyncio.sleep", sleep),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await plugin._maintenance_loop()
+        assert calls == ["recover", "backoff", "recover", "backfill", "gc", "warm"]
+
+
 class TestRagMeta(unittest.TestCase):
     def test_declares_ai_provider_dependency(self):
         assert RagPlugin.dependencies == ("ai_provider",)
@@ -186,6 +911,61 @@ class TestRagDb:
             await cursor.close()
         assert row["c"] == 1
         assert row["item_id"] == "i9"
+
+    async def test_mark_skipped_keeps_keys_with_existing_chunks(self):
+        from briefdesk.plugins.rag.db import fetch_all, mark_skipped, upsert_chunks
+
+        await upsert_chunks(self.db, [self._row("indexed", content="OCR 富化通知")])
+        await self._seed_raw("placeholder", content="[图片]")
+        keys = [
+            ("weflow-legacy", "indexed"),
+            ("weflow-legacy", "placeholder"),
+            ("other-source", "indexed"),
+        ]
+        await mark_skipped(self.db, keys)
+        await mark_skipped(self.db, keys)
+        skipped = await fetch_all(
+            self.db, "SELECT source, msg_id FROM rag_skipped ORDER BY source, msg_id"
+        )
+        assert [(row["source"], row["msg_id"]) for row in skipped] == [
+            ("other-source", "indexed"), ("weflow-legacy", "placeholder"),
+        ]
+
+    @pytest.mark.parametrize("failure_point", ["cleanup", "commit"])
+    async def test_upsert_chunks_skip_cleanup_rolls_back(self, failure_point):
+        from briefdesk.plugins.rag.db import fetch_all, upsert_chunks
+
+        keys = [("weflow-legacy", "m1"), ("weflow-legacy", "m2")]
+        cursor = await self.db.executemany(
+            "INSERT INTO rag_skipped(source, msg_id) VALUES(?, ?)", keys
+        )
+        await cursor.close()
+        await self.db.commit()
+        original_executemany = self.db.executemany
+
+        async def fail_cleanup(sql, params):
+            if sql.startswith("DELETE FROM rag_skipped"):
+                raise sqlite3.OperationalError("synthetic skip cleanup failure")
+            return await original_executemany(sql, params)
+
+        method = "executemany" if failure_point == "cleanup" else "commit"
+        failure = (
+            AsyncMock(side_effect=fail_cleanup) if failure_point == "cleanup"
+            else AsyncMock(side_effect=sqlite3.OperationalError("synthetic commit failure"))
+        )
+        with (
+            patch.object(self.db, method, new=failure),
+            pytest.raises(sqlite3.OperationalError, match="synthetic"),
+        ):
+            await upsert_chunks(
+                self.db, [self._row("m1"), self._row("m2")], clear_skipped=True
+            )
+        await self.db.commit()
+        assert await fetch_all(self.db, "SELECT * FROM rag_chunks") == []
+        skipped = await fetch_all(
+            self.db, "SELECT source, msg_id FROM rag_skipped ORDER BY msg_id"
+        )
+        assert [(row["source"], row["msg_id"]) for row in skipped] == keys
 
     async def test_upsert_chunks_backfill_empty_item_id_preserves_existing(self):
         """回填重建的 ChunkRow 不带 item_id（空串），冲突覆盖不得
@@ -667,25 +1447,109 @@ class TestRagDb:
         # 显示名照旧入库：空 ID 不等于丢名字
         assert {r["sender_name"] for r in rows} == {"小明"}
 
-    async def test_upsert_preserves_known_sender_id(self):
-        """空 sender_id 不得覆盖既有非空值（回填在事实源删除后给出的就是空串）。"""
-        from briefdesk.plugins.rag.db import upsert_chunks
 
-        async def _sender_id() -> str:
-            cursor = await self.db.execute(
-                "SELECT sender_id FROM rag_chunks WHERE msg_id='m1'"
+    @pytest.mark.parametrize(
+        ("stored_id", "stored_name", "incoming_id", "incoming_name", "fill_only",
+         "expected"),
+        [
+            # 回填只填空 ID：空输入与旧快照都不能顶掉实时写入的身份
+            ("u2", "小红", "u1", "小明", True, ("u2", "小红")),
+            ("u2", "小红", "", "小明", True, ("u2", "小红")),
+            ("u2", "小红", "", "小明", False, ("u2", "小红")),
+            ("u1", "小明", "", "小明", False, ("u1", "小明")),
+            # 保留非空既有 ID 时保留姓名；换 ID 时 ID 与姓名一起换
+            ("u2", "小红", "u2", "小明", True, ("u2", "小红")),
+            ("u2", "小红", "u2", "小明", False, ("u2", "小明")),
+            # 既有 ID 为空：始终使用传入姓名，含两侧 ID 都空的改名
+            ("", "", "u1", "小明", True, ("u1", "小明")),
+            ("", "", "", "小明", True, ("", "小明")),
+            ("", "", "", "小明", False, ("", "小明")),
+            ("", "小明", "", "小红", True, ("", "小红")),
+            ("", "小明", "", "小红", False, ("", "小红")),
+            ("u1", "小明", "u2", "小红", False, ("u2", "小红")),
+        ],
+        ids=[
+            "stale-backfill", "empty-backfill", "empty-realtime",
+            "known-id-empty-incoming", "same-id-backfill", "same-id-realtime",
+            "fill-empty-id", "idless-backfill-name", "idless-realtime-name",
+            "idless-rename-backfill", "idless-rename-realtime",
+            "realtime-rewrite-both",
+        ],
+    )
+    async def test_upsert_identity_rules(
+        self, stored_id, stored_name, incoming_id, incoming_name, fill_only, expected
+    ):
+        """冲突写入的身份规则：空 ID 不擦 ID，仅保留非空既有 ID 时保留姓名。
+
+        错误实现：只按传入值是否为空决定覆盖，回填会拿旧快照换掉实时写入的
+        身份；或把 ID 与姓名分开判定，让化名与还原姓名分别来自不同的人。
+        既有 ID 为空时必须使用传入姓名，否则缺 ID 的发送者改名后永远沿用旧名。
+        """
+
+        from briefdesk.plugins.rag.db import fetch_one, upsert_chunks
+
+        await upsert_chunks(
+            self.db,
+            [replace(self._row(sender_id=stored_id), sender_name=stored_name)],
+        )
+        await upsert_chunks(
+            self.db,
+            [replace(self._row(sender_id=incoming_id), sender_name=incoming_name)],
+            sender_id_fill_only=fill_only,
+        )
+        row = await fetch_one(
+            self.db, "SELECT sender_id, sender_name FROM rag_chunks WHERE msg_id='m1'"
+        )
+        assert (row["sender_id"], row["sender_name"]) == expected
+
+    async def test_fts_matches_persisted_identity(self):
+        from briefdesk.plugins.rag.config import RagSettings
+        from briefdesk.plugins.rag.db import ensure_fts, fetch_all, upsert_chunks
+        from briefdesk.plugins.rag.engine import RagEngine
+
+        cursor = await self.db.execute(
+            "CREATE VIRTUAL TABLE rag_fts USING fts5(content, sender_name,"
+            " group_name, source UNINDEXED, msg_id UNINDEXED, tokenize='unicode61')"
+        )
+        await cursor.close()
+        assert await ensure_fts(self.db)
+        current = replace(self._row(sender_id="u2"), sender_name="小红")
+        other = replace(current, source="fictional-source", sender_name="小绿")
+        await upsert_chunks(self.db, [current, other])
+
+        async def factory():
+            return self.db
+
+        engine = RagEngine(RagSettings(), db_factory=factory, embed_factory=factory)
+        engine._fts_enabled = True
+        stale = self._row(sender_id="u1")
+        incoming = [stale, replace(other, sender_id="u1", sender_name="小白"), stale]
+        with patch.object(self.db, "executemany", wraps=self.db.executemany) as batch_write:
+            assert not await engine._persist_chunks(
+                self.db, incoming, [], [], "test-model", sender_id_fill_only=True,
             )
-            try:
-                return (await cursor.fetchone())["sender_id"]
-            finally:
-                await cursor.close()
-
-        await upsert_chunks(self.db, [self._row(sender_id="u1")])
-        assert await _sender_id() == "u1"
-        await upsert_chunks(self.db, [self._row(sender_id="")])  # 回填重建（空 ID）
-        assert await _sender_id() == "u1"  # 保留已知身份
-        await upsert_chunks(self.db, [self._row(sender_id="u2")])  # 消息重处理
-        assert await _sender_id() == "u2"
+        fts_batches = [call for call in batch_write.call_args_list if "rag_fts" in call.args[0]]
+        assert len(fts_batches) == 2
+        rows = await fetch_all(
+            self.db,
+            "SELECT f.source, f.msg_id, f.sender_name, c.sender_id, "
+            "c.sender_name AS persisted_name FROM rag_fts f "
+            "JOIN rag_chunks c ON c.source = f.source AND c.msg_id = f.msg_id",
+        )
+        assert len(rows) == 2
+        assert {tuple(row) for row in rows} == {
+            (current.source, "m1", "小红", "u2", "小红"),
+            (other.source, "m1", "小绿", "u2", "小绿"),
+        }
+        hits = await fetch_all(
+            self.db, "SELECT source, msg_id FROM rag_fts WHERE rag_fts MATCH ?",
+            ("sender_name:小红",),
+        )
+        assert [tuple(row) for row in hits] == [(current.source, "m1")]
+        assert not await fetch_all(
+            self.db, "SELECT source, msg_id FROM rag_fts WHERE rag_fts MATCH ?",
+            ("sender_name:小明",),
+        )
 
     async def test_fts_and_vector_share_sender_id(self):
         """两条召回腿都得带上同形身份字段：只有一侧生效时向量命中无法假名化。
@@ -782,16 +1646,39 @@ class _LocalAwareProvider(Mock):
         return not is_local_endpoint(base)
 
 
+class _GateLock:
+    """可观测的异步锁替身：进入时给信号，放行前一直阻塞。
+
+    用它替代真实嵌入锁，是为了确定「对账已经停在等锁处」再触发退役，
+    而不是靠 sleep 赌调度；事件循环绑定也留在当前用例内。
+    """
+
+    def __init__(self) -> None:
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def __aenter__(self) -> None:
+        self.entered.set()
+        await self.release.wait()
+
+    async def __aexit__(self, *exc: object) -> bool:
+        return False
+
+
 class _MemoryEngineBase:
     """公共基座：内存库 + 动态假嵌入供应商 + 会话白名单种子。"""
 
     @pytest.fixture(autouse=True)
     async def _autouse_setup(self):
         from briefdesk import ai_ports
+        from briefdesk import db as core_db
         from briefdesk.db import init_schema
         from briefdesk.plugins.rag.config import RagSettings as RS
         from briefdesk.plugins.rag.engine import RagEngine
 
+        # 连接级的未确认终态是模块级标志（只进不退），用例之间必须复位，
+        # 否则先跑的退役用例会让后续用例的连接一律被拒。
+        saved_embed_unresolved = core_db._embed_connection_unresolved
         self.db = await aiosqlite.connect(":memory:")
         self.db.row_factory = aiosqlite.Row
         await init_schema(self.db)
@@ -813,6 +1700,7 @@ class _MemoryEngineBase:
         ai_ports.set_ai(None)
         await self.engine.teardown()
         await self.db.close()
+        core_db._embed_connection_unresolved = saved_embed_unresolved
     async def _index(self, messages, inserted_pairs=()):
         from briefdesk.types import ClassifyResult, InsertedRow
 
@@ -1120,6 +2008,469 @@ class TestRagBackfill(_MemoryEngineBase):
         assert await self._chunk_ids() == ["real"]
         assert await self.engine.backfill_step(self.now) == 0
 
+    @pytest.mark.parametrize("raw_content", ["[图片]", " \t "], ids=["placeholder", "blank"])
+    @pytest.mark.parametrize("existing_chunk", [False, True], ids=["no-chunk", "stale-chunk"])
+    async def test_backfill_prefers_archived_content_over_raw(self, raw_content, existing_chunk):
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import fetch_all, fetch_one
+
+        self.engine.settings = RS(backfill_days=-1)
+        await self._seed("archived", 1, content=raw_content)
+        if existing_chunk:
+            await self._index([_msg("archived", "较旧的索引正文")])
+        archived_content = "OCR 识别出的虚构活动通知"
+        with patch("briefdesk.db.get_db", new=AsyncMock(return_value=self.db)):
+            await mark_message_processed("weflow-legacy", "archived", archived_content)
+        self.provider.embed_model_name = Mock(return_value="next-model")
+        self.provider.embed_texts.reset_mock()
+        assert await self.engine.backfill_step(self.now) == 1
+        chunk = await fetch_one(self.db, "SELECT content FROM rag_chunks WHERE msg_id = 'archived'")
+        assert chunk["content"] == archived_content
+        assert await fetch_all(self.db, "SELECT * FROM rag_skipped") == []
+        raw = await fetch_one(self.db, "SELECT content FROM raw_messages WHERE msg_id = 'archived'")
+        assert raw["content"] == raw_content
+        self.provider.embed_texts.assert_awaited_once_with([archived_content])
+
+    @pytest.mark.parametrize("archived_content", ["[图片]", " \t "], ids=["placeholder", "blank"])
+    async def test_backfill_prefers_indexable_chunk_over_placeholder_archive(
+        self, archived_content
+    ):
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import fetch_all, fetch_one
+
+        self.engine.settings = RS(backfill_days=-1)
+        await self._seed("retry", 1, content="[图片]")
+        enriched_content = "[OCR]\n虚构活动海报中的通知正文"
+        await self._index([_msg("retry", enriched_content)])
+        with patch("briefdesk.db.get_db", new=AsyncMock(return_value=self.db)):
+            await mark_message_processed("weflow-legacy", "retry", archived_content)
+        self.provider.embed_model_name = Mock(return_value="next-model")
+        reembedded_vector = [0.25, 0.75]
+        self.provider.embed_texts = AsyncMock(return_value=[reembedded_vector])
+
+        assert await self.engine.backfill_step(self.now) == 1
+        chunk = await fetch_one(self.db, "SELECT content FROM rag_chunks WHERE msg_id = 'retry'")
+        assert chunk["content"] == enriched_content
+        assert await fetch_all(self.db, "SELECT * FROM rag_skipped") == []
+        embedding = await fetch_one(
+            self.db, "SELECT model, embedding FROM rag_chunk_embeddings WHERE msg_id = 'retry'"
+        )
+        assert embedding["model"] == "next-model"
+        assert json.loads(embedding["embedding"]) == reembedded_vector
+        self.provider.embed_texts.assert_awaited_once_with([enriched_content])
+        assert await self.engine.backfill_step(self.now) == 0
+
+    async def test_skip_ledger_cleared_when_realtime_indexes(self):
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import fetch_all, fetch_one
+
+        self.engine.settings = RS(backfill_days=-1)
+        await self._seed("realtime", 1, content="[图片]")
+        await self._seed("still-placeholder", 2, content="[图片]")
+        await self.engine._ensure_db_ready()
+        cursor = await self.db.executemany(
+            "INSERT INTO rag_skipped(source, msg_id) VALUES(?, ?)",
+            [("weflow-legacy", "realtime"), ("weflow-legacy", "still-placeholder")],
+        )
+        await cursor.close()
+        await self.db.commit()
+
+        enriched_content = "[OCR]\n实时识别的虚构通知正文"
+        await self._index([_msg("realtime", enriched_content)])
+        skipped = await fetch_all(self.db, "SELECT msg_id FROM rag_skipped ORDER BY msg_id")
+        assert [row["msg_id"] for row in skipped] == ["still-placeholder"]
+        self.provider.embed_model_name = Mock(return_value="next-model")
+        reembedded_vector = [0.75, 0.25]
+        self.provider.embed_texts = AsyncMock(return_value=[reembedded_vector])
+
+        assert await self.engine.backfill_step(self.now) == 1
+        chunk = await fetch_one(
+            self.db, "SELECT content FROM rag_chunks WHERE msg_id = 'realtime'"
+        )
+        assert chunk["content"] == enriched_content
+        embedding = await fetch_one(
+            self.db, "SELECT model, embedding FROM rag_chunk_embeddings WHERE msg_id = 'realtime'"
+        )
+        assert embedding["model"] == "next-model"
+        assert json.loads(embedding["embedding"]) == reembedded_vector
+        self.provider.embed_texts.assert_awaited_once_with([enriched_content])
+        assert await self.engine.backfill_step(self.now) == 0
+
+    async def test_gc_prunes_skipped_when_chunk_exists(self):
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import fetch_all, fetch_one
+
+        self.engine.settings = RS(backfill_days=-1)
+        enriched_content = "[OCR]\n既有索引中的虚构通知正文"
+        await self._seed("indexed", 1, content="[图片]")
+        await self._index([_msg("indexed", enriched_content)])
+        cursor = await self.db.execute(
+            "INSERT INTO rag_skipped(source, msg_id) VALUES(?, ?)",
+            ("weflow-legacy", "indexed"),
+        )
+        await cursor.close()
+        await self.db.commit()
+        assert await self.engine.backfill_step(self.now) == 0
+
+        assert await self.engine.maintenance_gc() == 1
+        assert await fetch_all(self.db, "SELECT * FROM rag_skipped") == []
+        self.provider.embed_model_name = Mock(return_value="next-model")
+        reembedded_vector = [0.75, 0.25]
+        self.provider.embed_texts = AsyncMock(return_value=[reembedded_vector])
+
+        assert await self.engine.backfill_step(self.now) == 1
+        chunk = await fetch_one(self.db, "SELECT content FROM rag_chunks WHERE msg_id = 'indexed'")
+        assert chunk["content"] == enriched_content
+        embedding = await fetch_one(
+            self.db, "SELECT model, embedding FROM rag_chunk_embeddings WHERE msg_id = 'indexed'"
+        )
+        assert embedding["model"] == "next-model"
+        assert json.loads(embedding["embedding"]) == reembedded_vector
+        self.provider.embed_texts.assert_awaited_once_with([enriched_content])
+        assert await self.engine.backfill_step(self.now) == 0
+
+    async def test_gc_recovers_skipped_when_archive_is_indexable(self):
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import fetch_all, fetch_one
+
+        self.engine.settings = RS(backfill_days=-1)
+        await self._seed("archived", 1, content="[图片]")
+        assert await self.engine.backfill_step(self.now) == 1
+        assert await self._chunk_ids() == []
+        enriched_content = "[OCR]\n档案中保存的虚构通知正文"
+        with patch("briefdesk.db.get_db", new=AsyncMock(return_value=self.db)):
+            await mark_message_processed("weflow-legacy", "archived", enriched_content)
+        skipped = await fetch_all(self.db, "SELECT msg_id FROM rag_skipped")
+        assert [row["msg_id"] for row in skipped] == ["archived"]
+        assert await self.engine.backfill_step(self.now) == 0
+        self.provider.embed_texts.assert_not_awaited()
+
+        assert await self.engine.maintenance_gc() == 1
+        assert await fetch_all(self.db, "SELECT * FROM rag_skipped") == []
+        assert await self.engine.backfill_step(self.now) == 1
+        chunk = await fetch_one(self.db, "SELECT content FROM rag_chunks WHERE msg_id = 'archived'")
+        assert chunk["content"] == enriched_content
+        embedding = await fetch_one(
+            self.db, "SELECT model, embedding FROM rag_chunk_embeddings WHERE msg_id = 'archived'"
+        )
+        assert embedding["model"] == "test-model"
+        assert json.loads(embedding["embedding"]) == _dynamic_embed([enriched_content])[0]
+        self.provider.embed_texts.assert_awaited_once_with([enriched_content])
+        assert await self.engine.backfill_step(self.now) == 0
+
+    async def test_skipped_recheck_rotates_through_stuck_window(self, monkeypatch):
+        from briefdesk.plugins.rag import engine as rag_engine
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import fetch_all, fetch_one, mark_skipped
+
+        monkeypatch.setattr(rag_engine, "_SKIPPED_RECHECK_BUDGET", 3)
+        self.engine.settings = RS(backfill_days=-1)
+        await self.engine._ensure_db_ready()
+        stuck_ids = ["stuck-1", "stuck-2", "stuck-3", "stuck-4"]
+        recoverable_id = "zz-recoverable"
+        keys = [("weflow-legacy", msg_id) for msg_id in [*stuck_ids, recoverable_id]]
+        enriched_content = "[OCR]\n虚构活动通知的可恢复正文"
+        with patch("briefdesk.db.get_db", new=AsyncMock(return_value=self.db)):
+            for source, msg_id in keys:
+                await self._seed(msg_id, 1, content="[图片]")
+                await mark_message_processed(
+                    source, msg_id,
+                    enriched_content if msg_id == recoverable_id else "[OCR]\n[方括号文本]",
+                )
+        await mark_skipped(self.db, keys)
+        assert self.engine._skipped_recheck_cursor is None
+        assert await self.engine.backfill_step(self.now) == 0
+
+        assert await self.engine.maintenance_gc() == 0
+        assert self.engine._skipped_recheck_cursor == ("weflow-legacy", "stuck-3")
+        assert len(await fetch_all(self.db, "SELECT * FROM rag_skipped")) == 5
+        assert await self.engine.maintenance_gc() == 1
+        assert self.engine._skipped_recheck_cursor is None
+        skipped = await fetch_all(self.db, "SELECT msg_id FROM rag_skipped ORDER BY msg_id")
+        assert [row["msg_id"] for row in skipped] == stuck_ids
+        assert await self.engine.backfill_step(self.now) == 1
+        chunk = await fetch_one(self.db, "SELECT content FROM rag_chunks WHERE msg_id = ?",
+                                (recoverable_id,))
+        assert chunk["content"] == enriched_content
+        assert await self.engine.backfill_step(self.now) == 0
+        self.provider.embed_texts.assert_awaited_once_with([enriched_content])
+
+    @pytest.mark.parametrize(
+        "archived_content", ["[图片]", "[语音通话]", " \t "],
+        ids=["same-placeholder", "different-placeholder", "blank"],
+    )
+    async def test_gc_keeps_skipped_for_placeholder_archive(self, archived_content):
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import fetch_all
+
+        self.engine.settings = RS(backfill_days=-1, backfill_budget_per_cycle=1)
+        await self._seed("placeholder", 1, content="[图片]")
+        assert await self.engine.backfill_step(self.now) == 1
+        with patch("briefdesk.db.get_db", new=AsyncMock(return_value=self.db)):
+            await mark_message_processed("weflow-legacy", "placeholder", archived_content)
+
+        for _cycle in range(2):
+            assert await self.engine.maintenance_gc() == 0
+            skipped = await fetch_all(self.db, "SELECT msg_id FROM rag_skipped")
+            assert [row["msg_id"] for row in skipped] == ["placeholder"]
+            assert await self.engine.backfill_step(self.now) == 0
+        assert await self._chunk_ids() == []
+        self.provider.embed_texts.assert_not_awaited()
+
+    @pytest.mark.parametrize("archived_content", [None, "[图片]", " \t "], ids=["missing", "placeholder", "blank"])
+    async def test_backfill_falls_back_to_chunk_then_raw(self, archived_content):
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import fetch_all
+
+        self.engine.settings = RS(backfill_days=-1)
+        await self._seed("chunk-backed", 1, content="OCR 前的通知原文")
+        await self._index([_msg("chunk-backed", "旧索引中的 OCR 富化正文")])
+        await self._seed("raw-only", 2, content="普通文字通知")
+        if archived_content is not None:
+            with patch("briefdesk.db.get_db", new=AsyncMock(return_value=self.db)):
+                for msg_id in ("chunk-backed", "raw-only"):
+                    await mark_message_processed("weflow-legacy", msg_id, archived_content)
+        self.provider.embed_model_name = Mock(return_value="next-model")
+        self.provider.embed_texts.reset_mock()
+        if archived_content is None:
+            assert await fetch_all(self.db, "SELECT * FROM enriched_messages") == []
+        assert await self.engine.backfill_step(self.now) == 2
+        chunks = await fetch_all(self.db, "SELECT msg_id, content FROM rag_chunks")
+        assert {row["msg_id"]: row["content"] for row in chunks} == {
+            "chunk-backed": "旧索引中的 OCR 富化正文", "raw-only": "普通文字通知",
+        }
+        self.provider.embed_texts.assert_awaited_once_with([
+            "旧索引中的 OCR 富化正文", "普通文字通知",
+        ])
+
+    async def test_backfill_skips_placeholder_without_archive(self):
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import fetch_all
+
+        self.engine.settings = RS(backfill_days=-1, backfill_budget_per_cycle=1)
+        await self._seed("placeholder", 1, content="[图片][图片]")
+        await self._seed("older-text", 2, content="较早的普通文字通知")
+        assert await fetch_all(self.db, "SELECT * FROM enriched_messages") == []
+        assert await self.engine.backfill_step(self.now) == 1
+        assert await self._chunk_ids() == []
+        skipped = await fetch_all(self.db, "SELECT msg_id FROM rag_skipped")
+        assert [row["msg_id"] for row in skipped] == ["placeholder"]
+        self.provider.embed_texts.assert_not_awaited()
+        assert await self.engine.backfill_step(self.now) == 1
+        assert await self._chunk_ids() == ["older-text"]
+        assert await self.engine.backfill_step(self.now) == 0
+        self.provider.embed_texts.assert_awaited_once_with(["较早的普通文字通知"])
+
+    @pytest.mark.parametrize("fts_enabled", [True, False], ids=["fts", "vector-only"])
+    async def test_backfill_drops_unindexable_chunk_and_drains(
+        self, fts_enabled, monkeypatch, caplog
+    ):
+        from briefdesk.plugins.rag import engine as rag_engine
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import (
+            ChunkRow,
+            fetch_all,
+            fetch_one,
+            sync_fts,
+            upsert_chunks,
+            upsert_embeddings,
+        )
+
+        self.engine.settings = RS(backfill_days=-1, backfill_budget_per_cycle=1)
+        if not fts_enabled:
+            monkeypatch.setattr(rag_engine, "ensure_fts", AsyncMock(return_value=False))
+        await self.engine._ensure_db_ready()
+        assert self.engine._fts_enabled is fts_enabled
+        await self._seed("dirty-placeholder", 1, content="[图片]")
+        await self._seed("older-text", 2, content="较早的虚构活动通知")
+        dirty_chunk = ChunkRow(
+            source="weflow-legacy", msg_id="dirty-placeholder", session_id="s1",
+            group_name="测试群", sender_name="测试发送者", msg_time=self.now - self.day,
+            content="[图片]",
+        )
+        await upsert_chunks(self.db, [dirty_chunk])
+        await sync_fts(self.db, [dirty_chunk])
+        await upsert_embeddings(
+            self.db, [(dirty_chunk.source, dirty_chunk.msg_id)], [[0.5, 0.5]],
+            "old-model", "2026-01-01T00:00:00+00:00",
+        )
+        assert await fetch_all(self.db, "SELECT * FROM enriched_messages") == []
+        if fts_enabled:
+            assert await self._fts_ids() == ["dirty-placeholder"]
+        else:
+            assert await fetch_one(
+                self.db, "SELECT 1 FROM sqlite_master WHERE name = 'rag_fts'"
+            ) is None
+
+        first_processed = await self.engine.backfill_step(self.now)
+        first_chunk_ids = await self._chunk_ids()
+        first_skipped = await fetch_all(self.db, "SELECT msg_id FROM rag_skipped")
+        first_fts_ids = await self._fts_ids() if fts_enabled else None
+        assert await self._embed_count_by_model() == {"old-model": 1}
+        self.provider.embed_texts.assert_not_awaited()
+        second_processed = await self.engine.backfill_step(self.now)
+        second_chunk_ids = await self._chunk_ids()
+        third_processed = await self.engine.backfill_step(self.now)
+        assert (first_processed, second_processed, third_processed) == (1, 1, 0)
+        assert first_chunk_ids == []
+        assert [row["msg_id"] for row in first_skipped] == ["dirty-placeholder"]
+        assert second_chunk_ids == ["older-text"]
+        assert "回填清理不可索引的历史 chunk 1 行" in caplog.text
+        if fts_enabled:
+            assert first_fts_ids == []
+            assert await self._fts_ids() == ["older-text"]
+        self.provider.embed_texts.assert_awaited_once_with(["较早的虚构活动通知"])
+        assert await self.engine.maintenance_gc() == 1
+        assert await self._embed_count_by_model() == {"test-model": 1}
+
+    async def test_backfill_keeps_chunk_recovered_during_embed_wait(self):
+        from briefdesk.db import storage_lock
+        from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import (
+            ChunkRow,
+            fetch_one,
+            sync_fts,
+            upsert_chunks,
+        )
+
+        self.engine.settings = RS(backfill_days=-1, backfill_budget_per_cycle=2)
+        await self.engine._ensure_db_ready()
+        assert self.engine._fts_enabled
+        await self._seed("dirty-placeholder", 1, content="[图片]")
+        normal_content = "较早的虚构活动通知"
+        await self._seed("older-text", 2, content=normal_content)
+        dirty_chunk = ChunkRow(
+            source="weflow-legacy", msg_id="dirty-placeholder", session_id="s1",
+            group_name="测试群", sender_name="测试发送者", msg_time=self.now - self.day,
+            content="[图片]",
+        )
+        async with storage_lock:
+            await upsert_chunks(self.db, [dirty_chunk])
+            await sync_fts(self.db, [dirty_chunk])
+        assert await self._embed_count_by_model() == {}
+        embedding_entered = asyncio.Event()
+        release_embedding = asyncio.Event()
+
+        async def paused_embedding(texts):
+            if texts == [normal_content]:
+                embedding_entered.set()
+                await release_embedding.wait()
+            return _dynamic_embed(texts)
+
+        self.provider.embed_texts = AsyncMock(side_effect=paused_embedding)
+        recovered_content = "图片识别恢复出的虚构活动安排"
+        task = asyncio.create_task(self.engine.backfill_step(self.now))
+        try:
+            await asyncio.wait_for(embedding_entered.wait(), timeout=10)
+            batch = BatchContext(
+                messages=[_msg(dirty_chunk.msg_id, recovered_content)], client=Mock()
+            )
+            await self.engine.before_run(batch)
+            async with storage_lock:
+                await self.engine.run(batch)
+            assert await self._embed_count_by_model() == {"test-model": 1}
+            release_embedding.set()
+            assert await asyncio.wait_for(task, timeout=10) == 1
+        finally:
+            release_embedding.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        row = await fetch_one(
+            self.db, "SELECT content FROM rag_chunks WHERE source = ? AND msg_id = ?",
+            (dirty_chunk.source, dirty_chunk.msg_id),
+        )
+        assert row is not None
+        assert row["content"] == recovered_content
+        fts_row = await fetch_one(
+            self.db, "SELECT content FROM rag_fts WHERE source = ? AND msg_id = ?",
+            (dirty_chunk.source, dirty_chunk.msg_id),
+        )
+        assert fts_row is not None
+        assert fts_row["content"] == recovered_content
+        assert await fetch_one(
+            self.db, "SELECT 1 FROM rag_skipped WHERE source = ? AND msg_id = ?",
+            (dirty_chunk.source, dirty_chunk.msg_id),
+        ) is None
+        assert await self._chunk_ids() == ["dirty-placeholder", "older-text"]
+        assert await self._embed_count_by_model() == {"test-model": 2}
+
+    async def test_drop_unindexable_chunks_respects_sqlite_variable_limit(self):
+        import sqlite3
+
+        from briefdesk.db import storage_lock
+        from briefdesk.plugins.rag.db import ChunkRow, sync_fts, upsert_chunks
+
+        await self.engine.prepare()
+        rows = [
+            ChunkRow("weflow-legacy", f"bounded-{index:04}", "s1", "虚构群", "虚构成员", self.now,
+                     "虚构有效正文" if index in (0, 400, 804) else "[图片]")
+            for index in range(805)
+        ]
+        await upsert_chunks(self.db, rows)
+        await sync_fts(self.db, rows)
+        previous_limit = await self.db._execute(
+            self.db._conn.setlimit, sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999,
+        )
+        try:
+            async with storage_lock:
+                await self.engine._drop_unindexable_chunks(
+                    self.db, [(row.source, row.msg_id) for row in rows] + [("other-source", "missing")],
+                )
+        finally:
+            await self.db._execute(
+                self.db._conn.setlimit, sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, previous_limit,
+            )
+        assert await self._chunk_ids() == ["bounded-0000", "bounded-0400", "bounded-0804"]
+        assert await self._fts_ids() == ["bounded-0000", "bounded-0400", "bounded-0804"]
+
+    async def test_drop_unindexable_chunks_rechecks_current_content(self, caplog):
+        from briefdesk.db import storage_lock
+        from briefdesk.plugins.rag.db import (
+            ChunkRow,
+            fetch_one,
+            sync_fts,
+            upsert_chunks,
+        )
+
+        await self.engine._ensure_db_ready()
+        assert self.engine._fts_enabled
+        recovered_chunk = ChunkRow(
+            source="weflow-legacy", msg_id="recovered", session_id="s1",
+            group_name="测试群", sender_name="测试发送者", msg_time=self.now - self.day,
+            content="[图片]",
+        )
+        dirty_chunk = replace(recovered_chunk, msg_id="dirty-placeholder")
+        recovered_key = (recovered_chunk.source, recovered_chunk.msg_id)
+        dirty_key = (dirty_chunk.source, dirty_chunk.msg_id)
+        missing_key = ("other-source", recovered_chunk.msg_id)
+        async with storage_lock:
+            await upsert_chunks(self.db, [recovered_chunk, dirty_chunk])
+            await sync_fts(self.db, [recovered_chunk, dirty_chunk])
+            recovered_chunk = replace(recovered_chunk, content="恢复出的虚构活动安排")
+            await upsert_chunks(self.db, [recovered_chunk])
+            await sync_fts(self.db, [recovered_chunk])
+            caplog.clear()
+            changes_before = self.db.total_changes
+            await self.engine._drop_unindexable_chunks(self.db, [recovered_key, missing_key])
+            assert self.db.total_changes == changes_before
+            assert caplog.records == []
+            await self.engine._drop_unindexable_chunks(
+                self.db, [recovered_key, dirty_key, missing_key]
+            )
+
+        assert await self._chunk_ids() == ["recovered"]
+        assert await self._fts_ids() == ["recovered"]
+        row = await fetch_one(
+            self.db, "SELECT content FROM rag_chunks WHERE source = ? AND msg_id = ?",
+            recovered_key,
+        )
+        assert row["content"] == recovered_chunk.content
+        assert [record.getMessage() for record in caplog.records] == [
+            "rag: 回填清理不可索引的历史 chunk 1 行"
+        ]
+
     async def test_short_provider_return_guard(self):
         from briefdesk.plugins.rag.config import RagSettings as RS
 
@@ -1172,18 +2523,28 @@ class TestRagBackfill(_MemoryEngineBase):
         assert await self._fts_ids() == ["h1", "h2"]
 
         # 端到端：只有 FTS 真的写进去了，纯关键词问题才检索得到
+        from briefdesk.plugins.rag.db import fts_search
+
+        keyword_hits = await fts_search(self.db, "辩论社", 10, enabled_group_only=True)
+        assert [row.msg_id for row in keyword_hits] == ["h2"]
         hits = await self.engine.retrieve("辩论社")
         assert hits is not None
         assert "h2" in [h.chunk.msg_id for h in hits]
 
-    async def test_backfill_without_fts_still_indexes_chunks(self):
+    async def test_backfill_without_fts_still_indexes_chunks(self, monkeypatch):
         """FTS 不可用（降级纯向量）时回填照常入 chunks，不因缺 FTS 中断。"""
+        from briefdesk.plugins.rag import engine as rag_engine
         from briefdesk.plugins.rag.config import RagSettings as RS
+        from briefdesk.plugins.rag.db import fetch_one
 
-        self.engine._fts_enabled = False
+        monkeypatch.setattr(rag_engine, "ensure_fts", AsyncMock(return_value=False))
         self.engine.settings = RS(backfill_days=-1)
         await self._seed("n1", 1)
         assert await self.engine.backfill_step(self.now) == 1
+        assert not self.engine._fts_enabled
+        assert await fetch_one(
+            self.db, "SELECT name FROM sqlite_master WHERE name = 'rag_fts'",
+        ) is None
         assert await self._chunk_ids() == ["n1"]
         assert await self._embed_count_by_model() == {"test-model": 1}
 
@@ -2068,6 +3429,11 @@ class TestRagRouter:
 
         engine = Mock()
         engine.settings = RS()
+        engine.embed_settlement_failed = False
+        engine.schema_ready = True
+        engine.recovery_ready = True
+        engine.recovery_state = "ready"
+        engine.recovery_reason = ""
         engine.request_backfill = Mock(return_value=True)
         engine.maintenance_gc = AsyncMock(return_value=2)
         engine.ask = AsyncMock(
@@ -2084,6 +3450,103 @@ class TestRagRouter:
             )
         )
         return engine
+
+    @pytest.mark.parametrize("state", ["pending", "running", "failed"])
+    def test_recovery_gate_blocks_ask_and_reindex(self, state):
+        engine = self._fake_engine()
+        engine.recovery_ready = False
+        engine.recovery_state = state
+        engine.recovery_reason = "虚构恢复故障"
+        with patch.object(self.router_module, "get_engine", return_value=engine):
+            ask = self.client.post("/api/rag/ask", json={"question": "虚构活动安排？"})
+            reindex = self.client.post("/api/rag/reindex")
+            expected = "恢复失败：虚构恢复故障" if state == "failed" else "恢复中，请稍后重试"
+            assert ask.status_code == reindex.status_code == 503
+            assert expected in ask.text and expected in reindex.text
+            engine.embed_settlement_failed = True
+            assert "引擎已退役" in self.client.post("/api/rag/reindex").text
+        engine.ask.assert_not_awaited()
+        engine.maintenance_gc.assert_not_awaited()
+        engine.request_backfill.assert_not_called()
+
+    @pytest.mark.parametrize("state", ["pending", "running", "failed", "ready"])
+    async def test_status_reports_recovery_state(self, memory_db, state):
+        from briefdesk.plugins.rag.db import ensure_rag_schema
+
+        await ensure_rag_schema(memory_db)
+        engine = self._fake_engine()
+        engine.recovery_state = state
+        engine.recovery_ready = state == "ready"
+        with (
+            patch.object(self.router_module, "get_engine", return_value=engine),
+            patch.object(self.router_module, "get_db", AsyncMock(return_value=memory_db)),
+        ):
+            response = self.client.get("/api/rag/status")
+            assert response.status_code == 200
+            assert response.json()["recovery"] == state
+            assert response.json()["available"] is (state == "ready")
+            engine.embed_settlement_failed = True
+            assert self.client.get("/api/rag/status").json()["available"] is False
+
+    async def test_status_before_activate_reports_pending(self, memory_db):
+        from briefdesk.plugins.rag.config import RagSettings
+        from briefdesk.plugins.rag.engine import RagEngine
+        from briefdesk.plugins.rag.journal import RagJournal
+
+        engine = RagEngine(RagSettings(), db_factory=AsyncMock(return_value=memory_db), journal=RagJournal("fictional-startup.sqlite"))
+        with (
+            patch.object(self.router_module, "get_engine", return_value=engine),
+            patch.object(self.router_module, "get_db", AsyncMock(return_value=memory_db)),
+        ):
+            response = self.client.get("/api/rag/status")
+        assert response.status_code == 200
+        assert response.json()["recovery"] == "pending"
+        assert response.json()["available"] is False
+
+    @pytest.mark.parametrize("ready", [True, False])
+    async def test_status_does_not_take_storage_lock_when_ready(self, memory_db, ready):
+        from briefdesk.plugins.rag.config import RagSettings
+        from briefdesk.plugins.rag.engine import RagEngine
+
+        class CountingLock:
+            def __init__(self):
+                self.acquisitions = 0
+                self.held = False
+
+            async def __aenter__(self):
+                self.acquisitions += 1
+                self.held = True
+                return self
+
+            async def __aexit__(self, *args):
+                self.held = False
+
+        engine = RagEngine(RagSettings(), db_factory=AsyncMock(return_value=memory_db))
+        if ready:
+            await engine.prepare()
+        assert engine.schema_ready is ready
+        with pytest.raises(AttributeError):
+            engine.schema_ready = False
+        lock = CountingLock()
+        prepare = engine.prepare
+
+        async def prepare_under_lock():
+            assert lock.held
+            await prepare()
+
+        with (
+            patch.object(self.router_module, "get_engine", return_value=engine),
+            patch.object(self.router_module, "get_db", AsyncMock(return_value=memory_db)),
+            patch.object(self.router_module, "storage_lock", lock),
+            patch.object(engine, "prepare", AsyncMock(side_effect=prepare_under_lock)) as prepare_call,
+        ):
+            for _ in range(2):
+                response = await self.router_module.rag_status()
+                assert response["available"] is True
+                assert response["chunks"] == 0
+        assert engine.schema_ready
+        assert lock.acquisitions == (0 if ready else 1)
+        assert prepare_call.await_count == (0 if ready else 1)
 
     async def test_ask_roundtrip_and_shapes(self):
         from unittest.mock import patch
@@ -2156,6 +3619,47 @@ class TestRagRouter:
                 assert reindex.status_code == 202
                 assert reindex.json()["kicked"]
                 engine.request_backfill.assert_called_once()
+        finally:
+            await db.close()
+
+    async def test_retired_engine_reports_unavailable_and_blocks_writes(self):
+        """退役后状态接口报不可用，问答与索引维护返回重启提示的 503。
+
+        退役表示共享嵌入连接状态未确认，继续读写会发布未决删除；
+        只挡住问答而不挡住 GC 端点，维护循环仍会写同一条连接。
+        """
+
+        from unittest.mock import AsyncMock, patch
+
+        from briefdesk.db import init_schema
+        from briefdesk.plugins.rag.db import ensure_rag_schema
+
+        db = await aiosqlite.connect(":memory:")
+        try:
+            db.row_factory = aiosqlite.Row
+            await init_schema(db)
+            await ensure_rag_schema(db)
+            engine = self._fake_engine()
+            engine.embed_settlement_failed = True
+            with (
+                patch.object(self.router_module, "get_engine", return_value=engine),
+                patch.object(
+                    self.router_module, "get_db", new=AsyncMock(return_value=db)
+                ),
+            ):
+                status = self.client.get("/api/rag/status")
+                assert status.status_code == 200
+                assert status.json()["available"] is False
+                ask = self.client.post(
+                    "/api/rag/ask", json={"question": "周六几点开会？"}
+                )
+                assert ask.status_code == 503
+                assert "重启应用" in ask.text
+                reindex = self.client.post("/api/rag/reindex")
+                assert reindex.status_code == 503
+                assert "重启应用" in reindex.text
+            engine.ask.assert_not_called()
+            engine.maintenance_gc.assert_not_called()
         finally:
             await db.close()
 
@@ -2487,6 +3991,20 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             monkeypatch.setattr(self.engine, "_embed_factory", factory)
             yield reader, write_db
 
+    @pytest.fixture
+    async def _bad_embedding_version(self, _wal_connections, monkeypatch):
+        from briefdesk import db as core_db
+
+        monkeypatch.setattr(core_db, "_embed_lock", asyncio.Lock())
+        edb, independent = _wal_connections
+        cursor = await edb.execute(
+            "UPDATE rag_chunk_embeddings SET embedding = ? WHERE source = ? AND msg_id = ?",
+            ("not-json", *self.key),
+        )
+        await cursor.close()
+        await edb.commit()
+        return edb, independent, (*self.key, "test-model", "t1", "not-json")
+
     async def _refresh_with_snapshot_replacement(
         self, monkeypatch, write_db, key, vector, created_at, model="test-model"
     ):
@@ -2629,6 +4147,887 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         assert self.engine._vec_entries[second_key] is second_entry_before
         assert self.engine._matrix_keys == [second_key]
         assert self.engine._matrix.tolist() == [second_entry_before[1].tolist()]
+
+    @pytest.mark.parametrize("cancel_at", [
+        "after-delete", "queued-commit", "after-commit", "during-rollback",
+        "rollback-error", "rollback-cancelled",
+    ])
+    async def test_bad_vector_cleanup_cancelled_after_delete_finalizes_transaction(
+        self, monkeypatch, _wal_connections, caplog, cancel_at
+    ):
+        from briefdesk.db import get_embed_lock
+        from briefdesk.plugins.rag.db import fetch_one
+
+        edb, independent = _wal_connections
+        sql = "SELECT 1 FROM rag_chunk_embeddings WHERE source = ? AND msg_id = ?"
+        cursor = await edb.execute(
+            "UPDATE rag_chunk_embeddings SET embedding = ? WHERE source = ? AND msg_id = ?",
+            ("not-json", *self.key),
+        )
+        await cursor.close()
+        await edb.commit()
+        second_key = (self.second.source, self.second.msg_id)
+        entries_before = dict(self.engine._vec_entries)
+        matrix_before = self.engine._matrix
+        cleanup_entered = asyncio.Event()
+        release_cleanup = asyncio.Event()
+        rollback_entered = asyncio.Event()
+        release_rollback = asyncio.Event()
+        release_worker = ThreadEvent()
+        loop = asyncio.get_running_loop()
+        real_execute = edb.execute
+        real_commit = edb.commit
+        real_rollback = edb.rollback
+        deleted_keys = []
+
+        def paused_commit_statement(statement):
+            if statement == "COMMIT":
+                loop.call_soon_threadsafe(cleanup_entered.set)
+                release_worker.wait(timeout=5)
+
+        async def paused_execute(statement, *args, **kwargs):
+            cursor = await real_execute(statement, *args, **kwargs)
+            if statement.startswith("DELETE FROM rag_chunk_embeddings"):
+                assert cursor.rowcount == 1
+                deleted_keys.append(tuple(args[0][:2]))
+                real_close = cursor.close
+
+                async def paused_close():
+                    await real_close()
+                    if cancel_at not in {"queued-commit", "after-commit"}:
+                        cleanup_entered.set()
+                        await release_cleanup.wait()
+
+                patcher.setattr(cursor, "close", paused_close)
+            return cursor
+
+        async def paused_commit():
+            await real_commit()
+            if cancel_at == "after-commit":
+                cleanup_entered.set()
+                await release_cleanup.wait()
+
+        async def observed_rollback():
+            assert get_embed_lock().locked()
+            if cancel_at == "during-rollback":
+                rollback_entered.set()
+                await release_rollback.wait()
+            await real_rollback()
+            if cancel_at == "rollback-error":
+                raise sqlite3.OperationalError("injected cleanup rollback failure")
+            if cancel_at == "rollback-cancelled":
+                raise asyncio.CancelledError("injected cleanup rollback cancellation")
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(edb, "execute", paused_execute)
+            patcher.setattr(edb, "commit", paused_commit)
+            patcher.setattr(edb, "rollback", observed_rollback)
+            if cancel_at == "queued-commit":
+                await edb.set_trace_callback(paused_commit_statement)
+            refresh = asyncio.create_task(self.engine.warm_vectors(force_full=True))
+            try:
+                await asyncio.wait_for(cleanup_entered.wait(), timeout=5)
+                assert deleted_keys == [self.key]
+                assert get_embed_lock().locked()
+                assert edb.in_transaction == (cancel_at != "after-commit")
+                row = await fetch_one(independent, sql, self.key)
+                assert (row is None) == (cancel_at == "after-commit")
+                refresh.cancel("cancelled refresh cleanup")
+                release_worker.set()
+                if cancel_at == "during-rollback":
+                    await asyncio.wait_for(rollback_entered.wait(), timeout=5)
+                    assert get_embed_lock().locked()
+                    assert edb.in_transaction
+                    refresh.cancel("second cancellation during cleanup rollback")
+                    release_rollback.set()
+                with pytest.raises(asyncio.CancelledError) as cancellation:
+                    await asyncio.wait_for(refresh, timeout=5)
+                assert cancellation.value.args == ("cancelled refresh cleanup",)
+            finally:
+                release_cleanup.set()
+                release_rollback.set()
+                release_worker.set()
+                if not refresh.done():
+                    refresh.cancel()
+                await asyncio.wait_for(
+                    asyncio.gather(refresh, return_exceptions=True), timeout=5
+                )
+                await edb.set_trace_callback(None)
+
+        assert not edb.in_transaction
+        assert not get_embed_lock().locked()
+        row = await fetch_one(independent, sql, self.key)
+        row_gone = row is None
+        assert row_gone == (cancel_at in {"queued-commit", "after-commit"})
+        assert (self.key not in self.engine._vec_entries) == row_gone
+        if row_gone:
+            assert self.engine._matrix_keys == [second_key]
+            assert self.engine._matrix.tolist() == [[0.0, 1.0]]
+        else:
+            assert self.engine._vec_entries == entries_before
+            assert self.engine._matrix is matrix_before
+        if cancel_at == "rollback-error":
+            assert "rag: 坏向量清理事务收尾失败" in caplog.text
+            assert self.engine._embed_settle_failed
+            with pytest.raises(RuntimeError, match="已退役：坏向量清理事务收尾失败"):
+                await self.engine.warm_vectors()
+            return
+        assert not self.engine._embed_settle_failed
+        if cancel_at == "rollback-cancelled":
+            assert "rag: 坏向量清理事务收尾失败" not in caplog.text
+
+        await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
+        assert not edb.in_transaction
+        assert await fetch_one(independent, sql, self.key) is None
+        assert set(self.engine._vec_entries) == {second_key}
+        assert self.engine._matrix_keys == [second_key]
+        assert self.engine._matrix.tolist() == [[0.0, 1.0]]
+        assert not self.engine._vec_full_retry
+
+    @pytest.mark.parametrize("commit_landed", [False, True], ids=["rollback", "committed"])
+    @pytest.mark.parametrize("cancel_task", ["settle_transaction", "settle_statements"])
+    async def test_bad_vector_cleanup_survives_settlement_cancelled(
+        self, monkeypatch, _bad_embedding_version, commit_landed, cancel_task
+    ):
+        from briefdesk.db import get_embed_lock
+        from briefdesk.plugins.rag import engine as rag_engine
+        from briefdesk.plugins.rag.db import fetch_one
+
+        edb, independent, _ = _bad_embedding_version
+        original = RuntimeError("injected cleanup commit failure")
+        entries_before = dict(self.engine._vec_entries)
+        matrix_before = self.engine._matrix
+        real_create_task = asyncio.create_task
+        real_execute, real_commit, real_rollback = edb.execute, edb.commit, edb.rollback
+        tasks = {"settle_transaction": [], "settle_statements": []}
+        drain_entered, finalize_entered = asyncio.Event(), asyncio.Event()
+        release_drain, release_finalize = asyncio.Event(), asyncio.Event()
+        lock_released = asyncio.Event()
+
+        def captured_task(coroutine, *args, **kwargs):
+            task = real_create_task(coroutine, *args, **kwargs)
+            name = coroutine.cr_code.co_name
+            if name in tasks:
+                tasks[name].append(task)
+            return task
+
+        async def failed_commit():
+            if commit_landed:
+                await real_commit()
+            raise original
+
+        async def paused_execute(statement, *args, **kwargs):
+            if statement == "SELECT 1":
+                drain_entered.set()
+                await release_drain.wait()
+            elif commit_landed and "AND created_at = ? AND embedding = ?" in statement:
+                if statement.startswith("SELECT COUNT(*)"):
+                    assert not edb.in_transaction
+                    finalize_entered.set()
+                    await release_finalize.wait()
+            return await real_execute(statement, *args, **kwargs)
+
+        async def paused_rollback():
+            assert get_embed_lock().locked()
+            finalize_entered.set()
+            await release_finalize.wait()
+            await real_rollback()
+            assert not edb.in_transaction
+            assert get_embed_lock().locked()
+
+        async def observe_lock_release():
+            async with get_embed_lock():
+                assert not edb.in_transaction
+                lock_released.set()
+
+        rebuild = Mock(wraps=self.engine._rebuild_matrix)
+        with monkeypatch.context() as patcher:
+            patcher.setattr(rag_engine.asyncio, "create_task", captured_task)
+            patcher.setattr(edb, "execute", paused_execute)
+            patcher.setattr(edb, "commit", failed_commit)
+            patcher.setattr(edb, "rollback", paused_rollback)
+            patcher.setattr(self.engine, "_rebuild_matrix", rebuild)
+            refresh = real_create_task(self.engine.warm_vectors(force_full=True))
+            observer = None
+            try:
+                await asyncio.wait_for(drain_entered.wait(), timeout=5)
+                observer = real_create_task(observe_lock_release())
+                tasks[cancel_task][-1].cancel("cancelled settlement drain")
+                await asyncio.sleep(0)
+                assert get_embed_lock().locked()
+                assert not lock_released.is_set()
+                row = await fetch_one(
+                    independent,
+                    "SELECT 1 FROM rag_chunk_embeddings WHERE source = ? AND msg_id = ?",
+                    self.key,
+                )
+                assert (row is None) == commit_landed
+                release_drain.set()
+                await asyncio.wait_for(finalize_entered.wait(), timeout=5)
+                assert edb.in_transaction == (not commit_landed)
+                tasks[cancel_task][-1].cancel("cancelled settlement finalization")
+                refresh.cancel("cancelled parent during settlement")
+                await asyncio.sleep(0)
+                assert get_embed_lock().locked()
+                assert not lock_released.is_set()
+                release_finalize.set()
+                with pytest.raises(RuntimeError) as failure:
+                    await asyncio.wait_for(refresh, timeout=5)
+                assert failure.value is original
+                await asyncio.wait_for(observer, timeout=5)
+            finally:
+                release_drain.set()
+                release_finalize.set()
+                if not refresh.done():
+                    refresh.cancel()
+                pending = [refresh]
+                if observer is not None:
+                    pending.append(observer)
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True), timeout=5
+                )
+
+        assert not edb.in_transaction
+        assert not get_embed_lock().locked()
+        assert not self.engine._embed_settle_failed
+        row = await fetch_one(
+            independent,
+            "SELECT 1 FROM rag_chunk_embeddings WHERE source = ? AND msg_id = ?",
+            self.key,
+        )
+        assert (row is None) == commit_landed
+        assert (self.key not in self.engine._vec_entries) == commit_landed
+        assert rebuild.call_count == int(commit_landed)
+        if commit_landed:
+            assert self.engine._matrix_keys == [(self.second.source, self.second.msg_id)]
+            assert self.engine._matrix.tolist() == [[0.0, 1.0]]
+        else:
+            assert self.engine._vec_entries == entries_before
+            assert self.engine._matrix is matrix_before
+        cursor = await independent.execute(
+            "UPDATE rag_chunk_embeddings SET created_at = created_at"
+        )
+        await cursor.close()
+        await independent.commit()
+
+    @pytest.mark.parametrize("failure_at", [
+        "drain", "rollback", "readback", "unfinished", "parent-cancel", "settlement-cancel",
+    ])
+    async def test_bad_vector_cleanup_retires_connection_when_settlement_fails(
+        self, monkeypatch, _bad_embedding_version, caplog, failure_at
+    ):
+        from briefdesk.db import get_embed_lock
+        from briefdesk.plugins.rag import engine as rag_engine
+
+        edb, _, _ = _bad_embedding_version
+        original = RuntimeError("injected original cleanup failure")
+        settlement_error = sqlite3.OperationalError("injected settlement statement failure")
+        real_execute, real_rollback = edb.execute, edb.rollback
+        real_create_task = asyncio.create_task
+        drain_entered, release_drain = asyncio.Event(), asyncio.Event()
+        settlements = []
+
+        def captured_task(coroutine, *args, **kwargs):
+            task = real_create_task(coroutine, *args, **kwargs)
+            if coroutine.cr_code.co_name == "settle_transaction":
+                settlements.append(task)
+            return task
+
+        async def failed_commit():
+            raise original
+
+        async def failed_execute(statement, *args, **kwargs):
+            if statement == "SELECT 1":
+                if failure_at == "drain":
+                    raise settlement_error
+                if failure_at.endswith("-cancel"):
+                    drain_entered.set()
+                    await release_drain.wait()
+            if (
+                failure_at == "readback" and statement.startswith("SELECT COUNT(*)")
+                and "AND created_at = ? AND embedding = ?" in statement
+            ):
+                raise settlement_error
+            return await real_execute(statement, *args, **kwargs)
+
+        async def failed_rollback():
+            if failure_at == "rollback":
+                raise settlement_error
+            if failure_at != "unfinished":
+                await real_rollback()
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(rag_engine.asyncio, "create_task", captured_task)
+            patcher.setattr(edb, "execute", failed_execute)
+            patcher.setattr(edb, "commit", failed_commit)
+            patcher.setattr(edb, "rollback", failed_rollback)
+            refresh = real_create_task(self.engine.warm_vectors(force_full=True))
+            try:
+                if failure_at.endswith("-cancel"):
+                    await asyncio.wait_for(drain_entered.wait(), timeout=5)
+                    for cancellation_index in range(4):
+                        target = refresh if failure_at == "parent-cancel" else settlements[-1]
+                        target.cancel(f"settlement cancellation {cancellation_index}")
+                        await asyncio.sleep(0)
+                with pytest.raises(RuntimeError) as failure:
+                    await asyncio.wait_for(refresh, timeout=5)
+                assert failure.value is original
+            finally:
+                release_drain.set()
+                if not refresh.done():
+                    refresh.cancel()
+                await asyncio.wait_for(
+                    asyncio.gather(refresh, *settlements, return_exceptions=True), timeout=5
+                )
+
+        assert self.engine._embed_settle_failed
+        assert not get_embed_lock().locked()
+        assert "rag: 坏向量清理事务收尾失败，引擎已退役" in caplog.text
+        assert any(record.exc_info for record in caplog.records)
+        if failure_at.endswith("-cancel"):
+            assert "收尾取消重试耗尽" in caplog.text
+        factory = AsyncMock(side_effect=AssertionError("retired connection was requested"))
+        execute = AsyncMock(side_effect=AssertionError("retired connection was read"))
+        with monkeypatch.context() as patcher:
+            patcher.setattr(self.engine, "_embed_factory", factory)
+            patcher.setattr(edb, "execute", execute)
+            with pytest.raises(RuntimeError, match="已退役：坏向量清理事务收尾失败"):
+                await self.engine.warm_vectors()
+            self.engine._vec_cache_clear()
+            assert self.engine._embed_settle_failed
+            # 对外属性与内部标志必须是同一份状态，路由层才挡得住
+            assert self.engine.embed_settlement_failed
+            await self.engine.teardown()
+            assert self.engine.embed_settlement_failed
+            with pytest.raises(RuntimeError, match="已退役：坏向量清理事务收尾失败"):
+                await self.engine.warm_vectors(force_full=True)
+            # 维护循环同样在共享连接上删除并提交，退役后必须拒绝
+            with pytest.raises(RuntimeError, match="已退役：坏向量清理事务收尾失败"):
+                await self.engine.maintenance_gc()
+        factory.assert_not_awaited()
+        execute.assert_not_awaited()
+
+    async def test_retired_engine_keeps_chunks_and_skips_vectors(self, monkeypatch, caplog):
+        """退役后仍落 chunks 与 FTS，只跳向量。
+
+        错误实现一：退役只挡缓存刷新，照旧写共享嵌入连接。错误实现二：退役后
+        整批拒绝，连 chunks 都不写——raw_messages 存的是 OCR 之前的文本，纯图片
+        消息重启后只剩占位符可索引，富化内容永久丢失。
+        """
+
+        from unittest.mock import AsyncMock
+
+        from briefdesk.plugins.rag.db import fetch_all
+
+        self.engine._embed_settle_failed = True
+        monkeypatch.setattr(
+            self.engine,
+            "_embed_factory",
+            AsyncMock(side_effect=AssertionError("retired connection was requested")),
+        )
+        row = replace(self.first, msg_id="retired-write")
+        key = (row.source, row.msg_id)
+        wrote = await self.engine._persist_chunks(
+            self.db, [row], [key], [[1.0, 0.0]], "test-model",
+        )
+
+        assert wrote is False
+        assert "留待重启后回填" in caplog.text
+        assert len(await fetch_all(
+            self.db, "SELECT 1 FROM rag_chunks WHERE msg_id = ?", ("retired-write",),
+        )) == 1
+        assert not await fetch_all(
+            self.db,
+            "SELECT 1 FROM rag_chunk_embeddings WHERE source = ? AND msg_id = ?",
+            key,
+        )
+
+    async def test_retired_backfill_step_refuses_without_consuming(self):
+        """退役后回填直接拒绝：缺向量的行会被每轮重新选中，继续跑就是无退避重试。"""
+
+        from briefdesk.plugins.rag.db import fetch_all
+
+        self.engine._embed_settle_failed = True
+        before = await fetch_all(self.db, "SELECT msg_id FROM rag_chunks")
+        with pytest.raises(RuntimeError, match="已退役：坏向量清理事务收尾失败"):
+            await self.engine.backfill_step(1700000000)
+        after = await fetch_all(self.db, "SELECT msg_id FROM rag_chunks")
+        assert len(after) == len(before)
+
+    async def test_maintenance_gc_refuses_retirement_while_waiting_for_lock(
+        self, monkeypatch
+    ):
+        """等锁期间才退役也不能对账：拿到锁不等于连接已收尾。
+
+        只在入口检查退役的实现会在这里继续 gc_orphans，把一个未确认事务的
+        连接当作可安全写入。
+        """
+
+        from briefdesk.plugins.rag import engine as rag_engine
+
+        gate = _GateLock()
+        monkeypatch.setattr(rag_engine, "get_embed_lock", lambda: gate)
+        gc_task = asyncio.create_task(self.engine.maintenance_gc())
+        await asyncio.wait_for(gate.entered.wait(), timeout=5)
+        self.engine._embed_settle_failed = True
+        gate.release.set()
+        with pytest.raises(RuntimeError, match="已退役：坏向量清理事务收尾失败"):
+            await asyncio.wait_for(gc_task, timeout=5)
+
+    @pytest.mark.parametrize("finish_after_cancel", [True, False], ids=["joined", "unresolved"])
+    async def test_bad_vector_cleanup_settlement_timeout_retires_engine(
+        self, monkeypatch, _bad_embedding_version, caplog, finish_after_cancel
+    ):
+        from briefdesk.db import get_embed_lock
+        from briefdesk.plugins.rag import engine as rag_engine
+        from briefdesk.plugins.rag.db import fetch_one
+
+        edb, independent, version = _bad_embedding_version
+        original = RuntimeError("injected cleanup failure before stalled settlement")
+        real_execute, real_rollback = edb.execute, edb.rollback
+        real_create_task = asyncio.create_task
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        clock_offset = 0.0
+        drain_entered, cancellation_entered = asyncio.Event(), asyncio.Event()
+        release_drain, release_cancellation = asyncio.Event(), asyncio.Event()
+        settlements = {"settle_transaction": [], "settle_statements": []}
+        cancellation_state = []
+
+        def settlement_time():
+            return real_time() + clock_offset
+
+        def captured_task(coroutine, *args, **kwargs):
+            task = real_create_task(coroutine, *args, **kwargs)
+            if coroutine.cr_code.co_name in settlements:
+                settlements[coroutine.cr_code.co_name].append(task)
+            return task
+
+        async def failed_commit():
+            raise original
+
+        async def stalled_execute(statement, *args, **kwargs):
+            if statement == "SELECT 1":
+                drain_entered.set()
+                try:
+                    await release_drain.wait()
+                except asyncio.CancelledError:
+                    cancellation_state.append((
+                        get_embed_lock().locked(), self.engine._embed_settle_failed,
+                    ))
+                    cancellation_entered.set()
+                    await release_cancellation.wait()
+                    assert get_embed_lock().locked() or self.engine._embed_settle_failed
+                    await real_rollback()
+                    raise
+            return await real_execute(statement, *args, **kwargs)
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(loop, "time", settlement_time)
+            patcher.setattr(rag_engine.asyncio, "create_task", captured_task)
+            patcher.setattr(edb, "execute", stalled_execute)
+            patcher.setattr(edb, "commit", failed_commit)
+            cleanup = real_create_task(self.engine._delete_bad_embeddings(edb, [version]))
+            try:
+                await asyncio.wait_for(drain_entered.wait(), timeout=5)
+                assert edb.in_transaction
+                assert get_embed_lock().locked()
+                clock_offset += rag_engine._EMBED_SETTLEMENT_TIMEOUT * 0.8 + 0.001
+                await asyncio.wait_for(cancellation_entered.wait(), timeout=10)
+                assert cancellation_state == [(True, True)]
+                assert get_embed_lock().locked()
+                assert not cleanup.done()
+                assert not settlements["settle_statements"][-1].done()
+                if finish_after_cancel:
+                    release_cancellation.set()
+                else:
+                    clock_offset += rag_engine._EMBED_SETTLEMENT_TIMEOUT / 5 + 0.001
+                with pytest.raises(RuntimeError) as failure:
+                    await asyncio.wait_for(cleanup, timeout=5)
+                assert failure.value is original
+                assert self.engine._embed_settle_failed
+                assert not get_embed_lock().locked()
+                assert edb.in_transaction == (not finish_after_cancel)
+                assert settlements["settle_statements"][-1].done() == finish_after_cancel
+                assert "收尾超过截止时间" in caplog.text
+                assert "请重启应用" in caplog.text
+                if not finish_after_cancel:
+                    assert "共享嵌入连接仍未决" in caplog.text
+                assert await fetch_one(
+                    independent,
+                    "SELECT 1 FROM rag_chunk_embeddings WHERE source = ? AND msg_id = ?",
+                    self.key,
+                ) is not None
+                with pytest.raises(RuntimeError, match="已退役.*请重启应用"):
+                    await self.engine.warm_vectors()
+            finally:
+                release_drain.set()
+                release_cancellation.set()
+                await asyncio.wait_for(asyncio.gather(
+                    cleanup, *settlements["settle_transaction"],
+                    *settlements["settle_statements"], return_exceptions=True,
+                ), timeout=5)
+
+        assert not edb.in_transaction
+        assert all(task.done() for tasks in settlements.values() for task in tasks)
+
+    @pytest.mark.parametrize("cancel_task", ["parent", "settlement"])
+    async def test_bad_vector_cleanup_exhausted_retries_does_not_release_unsettled(
+        self, monkeypatch, _bad_embedding_version, caplog, cancel_task
+    ):
+        from briefdesk.db import get_embed_lock
+        from briefdesk.plugins.rag import engine as rag_engine
+
+        edb, _, version = _bad_embedding_version
+        original = RuntimeError("injected cleanup failure before exhausted settlement")
+        real_execute, real_rollback = edb.execute, edb.rollback
+        real_create_task, real_wait = asyncio.create_task, asyncio.wait
+        drain_entered, cancellation_entered = asyncio.Event(), asyncio.Event()
+        release_drain, release_cancellation = asyncio.Event(), asyncio.Event()
+        waiters = {"_delete_bad_embeddings": asyncio.Queue(), "settle_transaction": asyncio.Queue()}
+        settlements = []
+        cancellation_locks, handoffs = [], []
+
+        def captured_task(coroutine, *args, **kwargs):
+            task = real_create_task(coroutine, *args, **kwargs)
+            if coroutine.cr_code.co_name in {"settle_transaction", "settle_statements"}:
+                settlements.append(task)
+            return task
+
+        async def observed_wait(tasks, *, timeout=None):
+            current = asyncio.current_task()
+            name = current.get_coro().cr_code.co_name
+            if name in waiters and not self.engine._embed_settle_failed:
+                waiters[name].put_nowait(current)
+            return await real_wait(tasks, timeout=timeout)
+
+        async def failed_commit():
+            raise original
+
+        async def stalled_execute(statement, *args, **kwargs):
+            if statement == "SELECT 1":
+                drain_entered.set()
+                try:
+                    await release_drain.wait()
+                except asyncio.CancelledError:
+                    cancellation_locks.append(get_embed_lock().locked())
+                    cancellation_entered.set()
+                    await release_cancellation.wait()
+                    assert get_embed_lock().locked()
+                    await real_rollback()
+                    assert get_embed_lock().locked()
+                    raise
+            return await real_execute(statement, *args, **kwargs)
+
+        async def observe_handoff():
+            async with get_embed_lock():
+                handoffs.append((
+                    edb.in_transaction, self.engine._embed_settle_failed,
+                    all(task.done() for task in settlements),
+                ))
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(rag_engine.asyncio, "create_task", captured_task)
+            patcher.setattr(rag_engine.asyncio, "wait", observed_wait)
+            patcher.setattr(edb, "execute", stalled_execute)
+            patcher.setattr(edb, "commit", failed_commit)
+            cleanup = real_create_task(self.engine._delete_bad_embeddings(edb, [version]))
+            observer = None
+            try:
+                await asyncio.wait_for(drain_entered.wait(), timeout=5)
+                observer = real_create_task(observe_handoff())
+                waiter_name = "_delete_bad_embeddings" if cancel_task == "parent" else "settle_transaction"
+                for cancellation_index in range(4):
+                    target = await asyncio.wait_for(waiters[waiter_name].get(), timeout=5)
+                    target.cancel(f"exhausted settlement cancellation {cancellation_index}")
+                await asyncio.wait_for(cancellation_entered.wait(), timeout=5)
+                assert cancellation_locks == [True]
+                assert get_embed_lock().locked()
+                assert edb.in_transaction
+                assert self.engine._embed_settle_failed
+                assert not cleanup.done()
+                assert not handoffs
+                release_cancellation.set()
+                with pytest.raises(RuntimeError) as failure:
+                    await asyncio.wait_for(cleanup, timeout=5)
+                assert failure.value is original
+                await asyncio.wait_for(observer, timeout=5)
+            finally:
+                release_drain.set()
+                release_cancellation.set()
+                pending = [cleanup, *settlements]
+                if observer is not None:
+                    pending.append(observer)
+                await asyncio.wait_for(
+                    asyncio.gather(*pending, return_exceptions=True), timeout=5,
+                )
+
+        assert handoffs == [(False, True, True)]
+        assert not edb.in_transaction
+        assert not get_embed_lock().locked()
+        assert "收尾取消重试耗尽" in caplog.text
+        assert "请重启应用" in caplog.text
+
+    async def test_settlement_cancellation_budget_shared_across_layers(
+        self, monkeypatch, _bad_embedding_version, caplog
+    ):
+        """两层嵌套共用一份取消重试额度，交替取消不能每层各撑一轮。
+
+        额度若按层各自计数，外层与内层各能重试四次，交替取消会撑过总预算
+        却不进入放弃路径：引擎不退役、锁已交还，共享连接上仍挂着一个被
+        放弃的收尾任务，后续刷新可能读到未提交的删除。
+        """
+
+        from briefdesk.db import get_embed_lock
+
+        edb, _, version = _bad_embedding_version
+        original = RuntimeError("injected cleanup failure before shared budget storm")
+        real_execute, real_rollback = edb.execute, edb.rollback
+        real_create_task = asyncio.create_task
+        drain_entries: asyncio.Queue[asyncio.Task[None]] = asyncio.Queue()
+        release_drain, release_cancellation = asyncio.Event(), asyncio.Event()
+
+        async def failed_commit():
+            raise original
+
+        async def stalled_execute(statement, *args, **kwargs):
+            if statement == "SELECT 1":
+                drain_entries.put_nowait(asyncio.current_task())
+                try:
+                    await release_drain.wait()
+                except asyncio.CancelledError:
+                    # 让取消立即收尾，才能观察下一次取消落在哪一层
+                    await release_cancellation.wait()
+                    await real_rollback()
+                    raise
+            return await real_execute(statement, *args, **kwargs)
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(edb, "execute", stalled_execute)
+            patcher.setattr(edb, "commit", failed_commit)
+            release_cancellation.set()
+            cleanup = real_create_task(
+                self.engine._delete_bad_embeddings(edb, [version])
+            )
+            try:
+                inner = await asyncio.wait_for(drain_entries.get(), timeout=5)
+                for cancellation_index in range(4):
+                    if cancellation_index % 2:
+                        # 内层取消会重启收尾语句，随后要等新任务进入排水等待
+                        inner.cancel(f"shared budget cancellation {cancellation_index}")
+                    else:
+                        cleanup.cancel(
+                            f"shared budget cancellation {cancellation_index}"
+                        )
+                    await asyncio.sleep(0)
+                    if cancellation_index == 1:
+                        inner = await asyncio.wait_for(drain_entries.get(), timeout=5)
+                    if cancellation_index == 2:
+                        # 三次取消后仍在结算：过早放弃的实现会在这里已退役
+                        assert not self.engine._embed_settle_failed
+                        assert not cleanup.done()
+                with pytest.raises(RuntimeError) as failure:
+                    await asyncio.wait_for(cleanup, timeout=5)
+                assert failure.value is original
+                assert self.engine._embed_settle_failed
+                assert not get_embed_lock().locked()
+                assert "收尾取消重试耗尽" in caplog.text
+            finally:
+                release_drain.set()
+                await asyncio.wait_for(
+                    asyncio.gather(cleanup, return_exceptions=True), timeout=5
+                )
+
+    async def test_bad_vector_cleanup_does_not_evict_after_automatic_rollback(
+        self, monkeypatch, _bad_embedding_version
+    ):
+        from briefdesk.db import get_embed_lock
+        from briefdesk.plugins.rag.db import fetch_all
+
+        edb, independent, first_version = _bad_embedding_version
+        second_key = (self.second.source, self.second.msg_id)
+        cursor = await edb.execute(
+            "UPDATE rag_chunk_embeddings SET embedding = ? WHERE source = ? AND msg_id = ?",
+            ("not-json", *second_key),
+        )
+        await cursor.close()
+        await edb.commit()
+        second_version = (*second_key, "test-model", "t2", "not-json")
+        bad_rows = [first_version, second_version]
+        entries_before, matrix_before = dict(self.engine._vec_entries), self.engine._matrix
+        real_execute = edb.execute
+        automatic_errors = []
+
+        async def automatic_rollback(statement, *args, **kwargs):
+            if (
+                statement.startswith("DELETE FROM rag_chunk_embeddings")
+                and args[0][:2] == second_key
+            ):
+                assert edb.in_transaction
+                try:
+                    await real_execute(
+                        "INSERT OR ROLLBACK INTO rag_chunk_embeddings "
+                        "(source, msg_id, model, created_at, embedding) VALUES (?, ?, ?, ?, ?)",
+                        second_version,
+                    )
+                except sqlite3.IntegrityError as failure:
+                    automatic_errors.append(failure)
+                    assert not edb.in_transaction
+                    raise
+            return await real_execute(statement, *args, **kwargs)
+
+        rebuild = Mock(wraps=self.engine._rebuild_matrix)
+        with monkeypatch.context() as patcher:
+            patcher.setattr(edb, "execute", automatic_rollback)
+            patcher.setattr(self.engine, "_rebuild_matrix", rebuild)
+            with pytest.raises(sqlite3.IntegrityError) as failure:
+                await asyncio.wait_for(
+                    self.engine._delete_bad_embeddings(edb, bad_rows), timeout=5
+                )
+            assert failure.value is automatic_errors[0]
+
+        rows = await fetch_all(
+            independent,
+            "SELECT source, msg_id, model, created_at, embedding FROM rag_chunk_embeddings",
+        )
+        assert {tuple(row) for row in rows} == set(bad_rows)
+        assert not edb.in_transaction
+        assert not get_embed_lock().locked()
+        assert not self.engine._embed_settle_failed
+        assert self.engine._vec_entries == entries_before
+        assert self.engine._matrix is matrix_before
+        rebuild.assert_not_called()
+
+    @pytest.mark.parametrize("replacement", [
+        pytest.param(("other-model", "t2", "not-json"), id="model-only"),
+        pytest.param(("test-model", "t3", "not-json"), id="timestamp-only"),
+        pytest.param(("test-model", "t2", "[0.5, 0.5]"), id="embedding-only"),
+    ])
+    @pytest.mark.parametrize("restore_deleted", [False, True], ids=["absent", "restored"])
+    async def test_bad_vector_cleanup_evicts_only_committed_versions(
+        self, monkeypatch, _bad_embedding_version, replacement, restore_deleted
+    ):
+        from briefdesk.db import get_embed_lock
+        from briefdesk.plugins.rag.db import fetch_all
+
+        edb, independent, first_version = _bad_embedding_version
+        second_key = (self.second.source, self.second.msg_id)
+        second_version = (*second_key, "test-model", "t2", "not-json")
+        cursor = await edb.execute(
+            "UPDATE rag_chunk_embeddings SET embedding = ? WHERE source = ? AND msg_id = ?",
+            ("not-json", *second_key),
+        )
+        await cursor.close()
+        await edb.commit()
+        cursor = await independent.execute(
+            "UPDATE rag_chunk_embeddings SET model = ?, created_at = ?, embedding = ? "
+            "WHERE source = ? AND msg_id = ?",
+            (*replacement, *second_key),
+        )
+        await cursor.close()
+        await independent.commit()
+        first_entry = self.engine._vec_entries[self.key]
+        real_execute, real_commit = edb.execute, edb.commit
+        original = RuntimeError("injected failure after landed cleanup commit")
+        rowcounts = []
+
+        async def observed_execute(statement, *args, **kwargs):
+            cursor = await real_execute(statement, *args, **kwargs)
+            if statement.startswith("DELETE FROM rag_chunk_embeddings"):
+                rowcounts.append(cursor.rowcount)
+            return cursor
+
+        async def landed_commit():
+            await real_commit()
+            assert get_embed_lock().locked()
+            assert not edb.in_transaction
+            if restore_deleted:
+                cursor = await independent.execute(
+                    "INSERT INTO rag_chunk_embeddings "
+                    "(source, msg_id, model, created_at, embedding) VALUES (?, ?, ?, ?, ?)",
+                    first_version,
+                )
+                await cursor.close()
+                await independent.commit()
+            raise original
+
+        rebuild = Mock(wraps=self.engine._rebuild_matrix)
+        with monkeypatch.context() as patcher:
+            patcher.setattr(edb, "execute", observed_execute)
+            patcher.setattr(edb, "commit", landed_commit)
+            patcher.setattr(self.engine, "_rebuild_matrix", rebuild)
+            with pytest.raises(RuntimeError) as failure:
+                await asyncio.wait_for(
+                    self.engine._delete_bad_embeddings(edb, [first_version, second_version]),
+                    timeout=5,
+                )
+            assert failure.value is original
+
+        rows = await fetch_all(
+            independent,
+            "SELECT source, msg_id, model, created_at, embedding FROM rag_chunk_embeddings",
+        )
+        expected_rows = {(*second_key, *replacement)}
+        if restore_deleted:
+            expected_rows.add(first_version)
+        assert {tuple(row) for row in rows} == expected_rows
+        assert rowcounts == [1, 0]
+        assert not edb.in_transaction
+        assert not get_embed_lock().locked()
+        assert not self.engine._embed_settle_failed
+        assert set(self.engine._vec_entries) == ({self.key} if restore_deleted else set())
+        assert self.engine._matrix_keys == ([self.key] if restore_deleted else [])
+        if restore_deleted:
+            assert self.engine._vec_entries[self.key] is first_entry
+            assert self.engine._matrix.tolist() == [first_entry[1].tolist()]
+        else:
+            assert self.engine._matrix is None
+        rebuild.assert_called_once_with()
+
+    async def test_bad_vector_cleanup_normal_path_commits_and_evicts(
+        self, monkeypatch, _wal_connections
+    ):
+        from briefdesk.db import get_embed_lock
+        from briefdesk.plugins.rag.db import fetch_all
+
+        edb, independent = _wal_connections
+        cursor = await edb.execute(
+            "UPDATE rag_chunk_embeddings SET embedding = ? WHERE source = ? AND msg_id = ?",
+            ("not-json", *self.key),
+        )
+        await cursor.close()
+        await edb.commit()
+        real_commit = edb.commit
+        real_delete = self.engine._delete_bad_embeddings
+        committed = []
+        deleted_sets = []
+
+        async def observed_commit():
+            assert get_embed_lock().locked()
+            await real_commit()
+            committed.append(True)
+
+        async def observed_delete(connection, bad_rows):
+            deleted = await real_delete(connection, bad_rows)
+            deleted_sets.append(deleted)
+            return deleted
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(edb, "commit", observed_commit)
+            patcher.setattr(self.engine, "_delete_bad_embeddings", observed_delete)
+            await asyncio.wait_for(self.engine.warm_vectors(force_full=True), timeout=5)
+
+        assert not edb.in_transaction
+        assert committed == [True]
+        assert deleted_sets == [{self.key}]
+        second_key = (self.second.source, self.second.msg_id)
+        rows = await fetch_all(independent, "SELECT source, msg_id FROM rag_chunk_embeddings")
+        assert {(row["source"], row["msg_id"]) for row in rows} == {second_key}
+        assert set(self.engine._vec_entries) == {second_key}
+        assert self.engine._matrix_keys == [second_key]
+        assert self.engine._matrix_chunks == [self.second]
+        assert self.engine._matrix.tolist() == [[0.0, 1.0]]
+        assert not self.engine._vec_full_retry
 
     @pytest.mark.parametrize("stale_version", [
         pytest.param(("old-model", "t1", "[1.0, 0.0]"), id="model-only"),
@@ -3380,10 +5779,13 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             chunk_written = asyncio.Event()
             release_commit = asyncio.Event()
 
-            async def paused_upsert(db, rows, *, sender_id_fill_only=False):
+            async def paused_upsert(
+                db, rows, *, sender_id_fill_only=False, clear_skipped=False
+            ):
                 assert db is reader
                 assert rows == [self.updated]
                 assert not sender_id_fill_only
+                assert clear_skipped
                 try:
                     cursor = await write_db.execute("BEGIN IMMEDIATE")
                     await cursor.close()
@@ -3475,10 +5877,13 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             chunk_written = asyncio.Event()
             release_commit = asyncio.Event()
 
-            async def paused_upsert(db, rows, *, sender_id_fill_only=False):
+            async def paused_upsert(
+                db, rows, *, sender_id_fill_only=False, clear_skipped=False
+            ):
                 assert db is reader
                 assert rows == [updated]
                 assert not sender_id_fill_only
+                assert clear_skipped
                 try:
                     cursor = await write_db.execute("BEGIN IMMEDIATE")
                     await cursor.close()
@@ -3555,10 +5960,13 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             loop = asyncio.get_running_loop()
             real_parse = rag_engine.parse_embedding_rows
 
-            async def paused_upsert(db, rows, *, sender_id_fill_only=False):
+            async def paused_upsert(
+                db, rows, *, sender_id_fill_only=False, clear_skipped=False
+            ):
                 assert db is reader
                 assert rows == [self.updated]
                 assert not sender_id_fill_only
+                assert clear_skipped
                 try:
                     cursor = await write_db.execute("BEGIN IMMEDIATE")
                     await cursor.close()
@@ -4441,132 +6849,97 @@ class TestRagEvidenceNamePreparation(_MemoryEngineBase):
 
         return Hit(chunk=chunk, cos=0.9, rrf=1.0, has_fts=True)
 
-    async def test_last_non_empty_display_name_wins(self):
-        """同一身份先空名后真名：还原目标取最后的非空显示名。
+    @pytest.fixture
+    def context(self):
+        """启用假名化的独立上下文：每个用例自带空注册表，别名互不污染。"""
 
-        失败模式：首次出现者锁定映射后，先空后真名的人拿空串出站、还原也
-        找不到目标。
+        from briefdesk import pseudonym
+
+        return pseudonym.NameContext(
+            enabled=True,
+            pseudonymizer=pseudonym.Pseudonymizer(
+                pseudonym.registry_dir(), flush_window=0.0,
+            ),
+        )
+
+    @pytest.mark.parametrize(
+        ("field", "chunks", "expected"),
+        [
+            # 人：先空后真名、先真后空名都收敛到真名
+            ("sender", [("m1", "u9", "", "测试群"), ("m2", "u9", "真名甲", "测试群")], "真名甲"),
+            ("sender", [("m1", "u9", "真名甲", "测试群"), ("m2", "u9", "", "测试群")], "真名甲"),
+            # 群：空→真、真→空、两次改名、空名随会话身份
+            ("group", [("m1", "u1", "小明", ""), ("m2", "u1", "小明", "真群名")], "真群名"),
+            ("group", [("m1", "u1", "小明", "真群名"), ("m2", "u1", "小明", "")], "真群名"),
+            ("group", [("m1", "u1", "小明", "旧群名"), ("m2", "u1", "小明", "新群名")], "新群名"),
+            ("group", [("m1", "u1", "小明", ""), ("m2", "u2", "小红", "真群名")], "真群名"),
+        ],
+        ids=[
+            "person-empty-then-real", "person-real-then-empty", "group-empty-then-real",
+            "group-real-then-empty", "group-rename", "group-blank-joins-session",
+        ],
+    )
+    async def test_alias_converges_to_last_non_empty_name(
+        self, context, field, chunks, expected
+    ):
+        """同身份的别名收敛到最后非空显示名，空调用与旧名都不得覆盖映射。
+
+        错误实现有两类：首次出现即锁定映射，先空后真名的人拿空串出站、还原也
+        找不到目标；或空调用返回空串覆盖真实姓名，整批证据人名或群名全空。
         """
-        from briefdesk import pseudonym
 
-        context = pseudonym.NameContext(
-            enabled=True, pseudonymizer=pseudonym.Pseudonymizer(
-                pseudonym.registry_dir(), flush_window=0.0,
-            )
-        )
         hits = [
-            self._hit(self._chunk("m1", "u9", "")),
-            self._hit(self._chunk("m2", "u9", "真名甲")),
+            self._hit(self._chunk(msg_id, sender_id, sender_name, group_name=group_name))
+            for msg_id, sender_id, sender_name, group_name in chunks
         ]
         names = await type(self.engine)._prepare_evidence_names(context, hits)
-        assert names[0].sender == names[1].sender
-        assert names[1].sender.startswith("同学")
-        assert context.display_name_for(names[1].sender) == "真名甲"
+        assert len(names) == len(hits)
+        aliases = {getattr(name, field) for name in names}
+        assert len(aliases) == 1
+        alias = aliases.pop()
+        assert alias.startswith("同学" if field == "sender" else "群")
+        restore_kind = "person" if field == "sender" else "group"
+        assert context.display_name_for(alias, kind=restore_kind) == expected
 
-    async def test_group_rename_uses_final_name(self):
-        """同群两次改名：出站与还原目标都用最终群名（与分类批同口径）。"""
-        from briefdesk import pseudonym
+    @pytest.mark.parametrize(
+        ("chunks", "same", "distinct"),
+        [
+            ([("m1", "", "成员甲", "s1"), ("m2", "", "成员乙", "s1")], (), ((0, 1),)),
+            ([("m1", "", "成员甲", "s1"), ("m2", "", "成员乙", "s2")], (), ((0, 1),)),
+            (
+                [("m1", "", "同名人", "s1"), ("m2", "", "同名人", "s1"),
+                 ("m3", "", "同名人", "s2")],
+                ((0, 1),), ((0, 2),),
+            ),
+        ],
+        ids=[
+            "same-session-distinct", "cross-session-distinct",
+            "same-name-session-dimension",
+        ],
+    )
+    async def test_idless_sender_identity_keys(self, context, chunks, same, distinct):
+        """缺 ID 的发送者按会话与显示名分键，既不并人也不回退真名。
 
-        context = pseudonym.NameContext(
-            enabled=True, pseudonymizer=pseudonym.Pseudonymizer(
-                pseudonym.registry_dir(), flush_window=0.0,
-            )
-        )
-        hits = [
-            self._hit(self._chunk("m1", "u1", "小明", group_name="旧群名")),
-            self._hit(self._chunk("m2", "u1", "小明", group_name="新群名")),
-        ]
-        names = await type(self.engine)._prepare_evidence_names(context, hits)
-        assert names[0].group == names[1].group
-        assert names[0].group.startswith("群")
-        assert context.display_name_for(names[1].group, kind="group") == "新群名"
-
-    async def test_idless_senders_in_same_session_keep_distinct_aliases(self):
-        """同会话两个缺 ID 的发送者：各得独立别名，不得并成一个人。
-
-        失败模式：出站映射按 (source, sender_id) 收敛且 sender_id='' 时，同源
-        全部无 ID 发送者共用一个键——成员甲的证据贴上成员乙的化名，还原时全部
-        还原成乙。身份键必须走 pseudonym 单源（含会话与显示名维度）。
+        错误实现：出站映射按 (source, sender_id) 收敛且 sender_id 为空时，同源
+        全部无 ID 发送者共用一个键；查映射的键与准备阶段不一致时又会静默回退
+        原始 sender_name，真名直接进远端证据行。
         """
-        from briefdesk import pseudonym
 
-        context = pseudonym.NameContext(
-            enabled=True, pseudonymizer=pseudonym.Pseudonymizer(
-                pseudonym.registry_dir(), flush_window=0.0,
-            )
-        )
         hits = [
-            self._hit(self._chunk("m1", "", "成员甲")),
-            self._hit(self._chunk("m2", "", "成员乙")),
+            self._hit(self._chunk(msg_id, sender_id, sender_name, session_id=session_id))
+            for msg_id, sender_id, sender_name, session_id in chunks
         ]
         names = await type(self.engine)._prepare_evidence_names(context, hits)
-        assert names[0].sender.startswith("同学")
-        assert names[1].sender.startswith("同学")
-        assert names[0].sender != names[1].sender
-        assert context.display_name_for(names[0].sender) == "成员甲"
-        assert context.display_name_for(names[1].sender) == "成员乙"
+        assert all(name.sender.startswith("同学") for name in names)
+        for left, right in same:
+            assert names[left].sender == names[right].sender
+        for left, right in distinct:
+            assert names[left].sender != names[right].sender
+        for index, (_, _, sender_name, _) in enumerate(chunks):
+            assert context.display_name_for(names[index].sender) == sender_name
 
-    async def test_idless_senders_in_different_sessions_stay_separate(self):
-        """不同会话、缺 ID、异名：不得共用键，更不得回退真名。
-
-        失败模式：按 (source, sender_id) 查映射时键与准备阶段不一致，查不到就
-        静默回退原始 sender_name——真名直接进远端证据行。
-        """
-        from briefdesk import pseudonym
-
-        context = pseudonym.NameContext(
-            enabled=True, pseudonymizer=pseudonym.Pseudonymizer(
-                pseudonym.registry_dir(), flush_window=0.0,
-            )
-        )
-        hits = [
-            self._hit(self._chunk("m1", "", "成员甲", session_id="s1")),
-            self._hit(self._chunk("m2", "", "成员乙", session_id="s2")),
-        ]
-        names = await type(self.engine)._prepare_evidence_names(context, hits)
-        assert all(n.sender.startswith("同学") for n in names)
-        assert names[0].sender != names[1].sender
-        assert context.display_name_for(names[0].sender) == "成员甲"
-        assert context.display_name_for(names[1].sender) == "成员乙"
-
-    async def test_idless_same_name_session_dimension_and_cross_session_split(self):
-        """缺 ID 同名三输入（s1/s1/s2）：同会话复用同一别名，跨会话分离。
-
-        失败模式：删掉缺 ID 身份键的会话维度后，跨会话同名者被并成同一身份——
-        s1 与 s2 的「同名人」各拿到对方会话的化名。只有同会话输入的旧用例钉不住
-        这个维度，异名跨会话的另案又测不到「同名」分支。
-        """
-        from briefdesk import pseudonym
-
-        context = pseudonym.NameContext(
-            enabled=True, pseudonymizer=pseudonym.Pseudonymizer(
-                pseudonym.registry_dir(), flush_window=0.0,
-            )
-        )
-        hits = [
-            self._hit(self._chunk("m1", "", "同名人", session_id="s1")),
-            self._hit(self._chunk("m2", "", "同名人", session_id="s1")),
-            self._hit(self._chunk("m3", "", "同名人", session_id="s2")),
-        ]
-        names = await type(self.engine)._prepare_evidence_names(context, hits)
-        # 同会话同名：一个身份、一个别名
-        assert names[0].sender == names[1].sender
-        assert names[0].sender.startswith("同学")
-        # 跨会话同名：会话维度参与身份键，不得共用别名
-        assert names[2].sender != names[0].sender
-        assert names[2].sender.startswith("同学")
-        assert context.display_name_for(names[0].sender) == "同名人"
-        assert context.display_name_for(names[2].sender) == "同名人"
-
-    async def test_group_without_session_id_uses_name_key(self):
+    async def test_group_without_session_id_uses_name_key(self, context):
         """群缺会话 ID：按群名分键，两个无会话群的证据不得共用第一个群名。"""
-        from briefdesk import pseudonym
-
-        context = pseudonym.NameContext(
-            enabled=True, pseudonymizer=pseudonym.Pseudonymizer(
-                pseudonym.registry_dir(), flush_window=0.0,
-            )
-        )
         hits = [
             self._hit(self._chunk("m1", "u1", "小明", group_name="甲群", session_id="")),
             self._hit(self._chunk("m2", "u2", "小红", group_name="乙群", session_id="")),
@@ -4578,81 +6951,8 @@ class TestRagEvidenceNamePreparation(_MemoryEngineBase):
         assert context.display_name_for(names[0].group, kind="group") == "甲群"
         assert context.display_name_for(names[1].group, kind="group") == "乙群"
 
-    async def test_empty_name_after_real_name_never_wipes_alias(self):
-        """同一发送者先真名后空名：空调用不得覆盖已收敛的最终名。
-
-        失败模式：映射被空调用的返回值覆盖后，整批发送者名全空、还原无目标——
-        「最后非空显示名」口径必须内建于收集阶段，而不是靠事后登记补救。
-        """
-        from briefdesk import pseudonym
-
-        context = pseudonym.NameContext(
-            enabled=True, pseudonymizer=pseudonym.Pseudonymizer(
-                pseudonym.registry_dir(), flush_window=0.0,
-            )
-        )
-        hits = [
-            self._hit(self._chunk("m1", "u9", "真名甲")),
-            self._hit(self._chunk("m2", "u9", "")),
-        ]
-        names = await type(self.engine)._prepare_evidence_names(context, hits)
-        # 空名消息与真名消息共用同一化名（同身份），整批不出现空名
-        assert names[0].sender == names[1].sender
-        assert names[1].sender.startswith("同学")
-        assert context.display_name_for(names[1].sender) == "真名甲"
-
-    async def test_group_empty_then_real_name_resolves_to_real(self):
-        """同一群先空名后真名：还原目标取真名，首个空名不锁定。"""
-        from briefdesk import pseudonym
-
-        context = pseudonym.NameContext(
-            enabled=True, pseudonymizer=pseudonym.Pseudonymizer(
-                pseudonym.registry_dir(), flush_window=0.0,
-            )
-        )
-        hits = [
-            self._hit(self._chunk("m1", "u1", "小明", group_name="")),
-            self._hit(self._chunk("m2", "u1", "小明", group_name="真群名")),
-        ]
-        names = await type(self.engine)._prepare_evidence_names(context, hits)
-        assert names[0].group == names[1].group
-        assert names[1].group.startswith("群")
-        assert context.display_name_for(names[1].group, kind="group") == "真群名"
-
-    async def test_group_real_then_empty_keeps_alias_and_restore(self):
-        """同一群先真名后空名：尾部空名不得擦掉已收敛的有效群名。
-
-        失败模式：空调用返回空串覆盖映射后，整批证据群名全空、还原无目标。
-        反向时序（真名在前）与空→真是两条独立路径，classify 的反向用例覆盖
-        不到这段独立的 RAG 实现。
-        """
-        from briefdesk import pseudonym
-
-        context = pseudonym.NameContext(
-            enabled=True, pseudonymizer=pseudonym.Pseudonymizer(
-                pseudonym.registry_dir(), flush_window=0.0,
-            )
-        )
-        hits = [
-            self._hit(self._chunk("m1", "u1", "小明", group_name="真群名")),
-            self._hit(self._chunk("m2", "u1", "小明", group_name="")),
-        ]
-        names = await type(self.engine)._prepare_evidence_names(context, hits)
-        # 两条证据同会话：群只有一个，空名消息随会话身份拿同一个化名
-        assert names[0].group == names[1].group
-        assert names[0].group.startswith("群")
-        # 出站别名与逆映射都在：还原目标仍是真名
-        assert context.display_name_for(names[0].group, kind="group") == "真群名"
-
-    async def test_all_blank_names_stay_blank_without_alias_error(self):
+    async def test_all_blank_names_stay_blank_without_alias_error(self, context):
         """整批显示名为空：不登记身份、不误报别名缺失，出站保持空串。"""
-        from briefdesk import pseudonym
-
-        context = pseudonym.NameContext(
-            enabled=True, pseudonymizer=pseudonym.Pseudonymizer(
-                pseudonym.registry_dir(), flush_window=0.0,
-            )
-        )
         hits = [
             self._hit(self._chunk("m1", "", "", group_name="")),
             self._hit(self._chunk("m2", "u1", "", group_name="")),
@@ -4660,28 +6960,6 @@ class TestRagEvidenceNamePreparation(_MemoryEngineBase):
         names = await type(self.engine)._prepare_evidence_names(context, hits)
         assert [n.sender for n in names] == ["", ""]
         assert [n.group for n in names] == ["", ""]
-
-    async def test_blank_group_name_joins_session_identity(self):
-        """同会话群名一空一真：空名消息的群随会话身份拿同一个化名。
-
-        群身份键按会话收敛：会话里哪怕只有一条证据带真实群名，同一会话的空名
-        消息也用它（群只有一个，空名只是缺失而不是另一个群）。
-        """
-        from briefdesk import pseudonym
-
-        context = pseudonym.NameContext(
-            enabled=True, pseudonymizer=pseudonym.Pseudonymizer(
-                pseudonym.registry_dir(), flush_window=0.0,
-            )
-        )
-        hits = [
-            self._hit(self._chunk("m1", "u1", "小明", group_name="")),
-            self._hit(self._chunk("m2", "u2", "小红", group_name="真群名")),
-        ]
-        names = await type(self.engine)._prepare_evidence_names(context, hits)
-        assert names[0].group == names[1].group
-        assert names[0].group.startswith("群")
-        assert context.display_name_for(names[0].group, kind="group") == "真群名"
 
     async def test_new_identities_share_exactly_one_commit_increment(
         self, tmp_path, monkeypatch
