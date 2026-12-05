@@ -472,6 +472,9 @@ class RagEngine:
                     return
                 self.recovery_state = "running"
                 self._raise_if_retired()
+                # 租约获取保持同步调用：临界区只有几个本地文件操作；挪到线程池后，
+                # await 被取消时工作线程仍可能建出租约文件而调用方拿不到句柄，
+                # 正好复现「文件写着本进程 PID 却无人释放」的状态。
                 lease = self._journal.acquire_lease()
                 if lease is None:
                     self.recovery_state = "pending"

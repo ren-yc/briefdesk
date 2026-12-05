@@ -1,5 +1,6 @@
 """索引清单的落盘、隔离与恢复租约协议。"""
 
+import errno
 import hashlib
 import json
 import logging
@@ -166,6 +167,176 @@ def test_lease_competition_and_stale_takeover(journal, tmp_path):
     final.release()
 
 
+@pytest.mark.parametrize("replacement", [False, True])
+def test_lease_cleanup_when_guard_exit_fails(journal, monkeypatch, replacement):
+    from contextlib import contextmanager
+
+    lease_path = journal.directory / "lease"
+    real_guard = journal._lease_guard
+    waits = []
+
+    @contextmanager
+    def failing_guard(*, wait=True):
+        waits.append(wait)
+        with real_guard(wait=wait):
+            yield
+        if len(waits) != 1:
+            return
+        assert lease_path.read_text(encoding="utf-8") == str(os.getpid())
+        if replacement:
+            competitor = journal.directory / "competitor-lease"
+            competitor.write_text("fictional competitor", encoding="utf-8")
+            owned, current = lease_path.stat(), competitor.stat()
+            assert (owned.st_ino, owned.st_dev) != (current.st_ino, current.st_dev)
+            os.replace(competitor, lease_path)
+        raise OSError("虚构租约守卫退出失败")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(journal, "_lease_guard", failing_guard)
+        with pytest.raises(JournalIOError, match="虚构租约守卫退出失败"):
+            journal.acquire_lease()
+    assert waits == [True, False]
+    if replacement:
+        assert lease_path.read_text(encoding="utf-8") == "fictional competitor"
+    else:
+        assert not lease_path.exists()
+        lease = journal.acquire_lease()
+        assert lease is not None
+        lease.release()
+
+
+def test_lease_cleanup_unlinks_under_guard(journal, monkeypatch):
+    from contextlib import contextmanager
+
+    lease_path = journal.directory / "lease"
+    real_guard, real_unlink = journal._lease_guard, Path.unlink
+    waits, unlinked = [], []
+
+    @contextmanager
+    def failing_guard(*, wait=True):
+        waits.append(wait)
+        with real_guard(wait=wait):
+            yield
+        if wait:
+            raise OSError("虚构租约守卫退出失败")
+
+    def guarded_unlink(path, *args, **kwargs):
+        if path == lease_path:
+            _assert_lease_guard_held(journal)
+            unlinked.append(path)
+        return real_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(journal, "_lease_guard", failing_guard)
+        scoped.setattr(Path, "unlink", guarded_unlink)
+        with pytest.raises(JournalIOError, match="虚构租约守卫退出失败"):
+            journal.acquire_lease()
+    assert waits == [True, False]
+    assert unlinked == [lease_path]
+    assert not lease_path.exists()
+
+
+def test_lease_cleanup_keeps_file_when_guard_busy(journal, monkeypatch, caplog):
+    from contextlib import contextmanager
+
+    lease_path = journal.directory / "lease"
+    real_guard = journal._lease_guard
+    failure = OSError("虚构租约守卫退出失败")
+    waits = []
+
+    @contextmanager
+    def busy_guard(*, wait=True):
+        waits.append(wait)
+        if not wait:
+            raise JournalIOError("lease mutex is busy")
+        with real_guard():
+            yield
+        raise failure
+
+    monkeypatch.setattr(journal, "_lease_guard", busy_guard)
+    with caplog.at_level(logging.WARNING), pytest.raises(JournalIOError) as raised:
+        journal.acquire_lease()
+    assert raised.value.__cause__ is failure
+    assert str(raised.value) == str(failure)
+    assert waits == [True, False]
+    assert lease_path.is_file()
+    assert lease_path.read_text(encoding="utf-8") == str(os.getpid())
+    assert "保留文件交由后续年龄检查抢占" in caplog.text
+
+
+def test_lease_cleanup_keeps_lease_with_reused_inode(journal):
+    journal._ensure_directory()
+    lease_path = journal.directory / "lease"
+    lease_path.write_text("fictional owner", encoding="utf-8")
+    created = lease_path.stat()
+    stamp = created.st_mtime_ns
+
+    newer = stamp + 10_000_000_000
+    os.utime(lease_path, ns=(newer, newer))
+    assert lease_path.stat().st_mtime_ns != stamp
+    journal._cleanup_failed_lease(lease_path, created, stamp)
+    # 接管者的新文件可能复用同一个 inode：时间戳不同就不是本代文件，必须保留。
+    assert lease_path.is_file()
+    assert lease_path.read_text(encoding="utf-8") == "fictional owner"
+
+    journal._cleanup_failed_lease(lease_path, created, lease_path.stat().st_mtime_ns)
+    assert not lease_path.exists()
+
+
+def test_lease_cleanup_keeps_original_error(journal, monkeypatch, caplog):
+    from contextlib import contextmanager
+
+    lease_path = journal.directory / "lease"
+    real_guard = journal._lease_guard
+    failure = OSError("虚构租约守卫退出失败")
+    waits = []
+
+    @contextmanager
+    def broken_guard(*, wait=True):
+        waits.append(wait)
+        if not wait:
+            raise OSError("虚构补偿加锁失败")
+        with real_guard():
+            yield
+        raise failure
+
+    monkeypatch.setattr(journal, "_lease_guard", broken_guard)
+    with caplog.at_level(logging.WARNING), pytest.raises(JournalIOError) as raised:
+        journal.acquire_lease()
+    # 补偿自身出错（重取或清理失败）不得盖掉最初的失败：调用方要拿到原文与原因链。
+    assert raised.value.__cause__ is failure
+    assert str(raised.value) == str(failure)
+    assert waits == [True, False]
+    assert lease_path.is_file()
+    assert "保留文件交由后续年龄检查抢占" in caplog.text
+
+
+def test_lease_cleanup_warns_when_compensation_exit_fails(journal, monkeypatch, caplog):
+    from contextlib import contextmanager
+
+    real_guard = journal._lease_guard
+    failure = OSError("虚构租约守卫退出失败")
+    waits = []
+
+    @contextmanager
+    def flaky_guard(*, wait=True):
+        waits.append(wait)
+        with real_guard(wait=wait):
+            yield
+        if wait:
+            raise failure
+        raise OSError("虚构补偿守卫退出失败")
+
+    monkeypatch.setattr(journal, "_lease_guard", flaky_guard)
+    with caplog.at_level(logging.WARNING), pytest.raises(JournalIOError) as raised:
+        journal.acquire_lease()
+    # 补偿已经删完文件、只是退出守卫时出错：不能记成「没拿到锁、文件还留着」。
+    assert raised.value.__cause__ is failure
+    assert waits == [True, False]
+    assert "租约补偿清理后守卫退出失败" in caplog.text
+    assert not (journal.directory / "lease").exists()
+
+
 def test_lease_release_uses_guard(journal, monkeypatch):
     """释放也走互斥：mtime 检查与删除之间的挂起不能误删竞争者租约。"""
     from contextlib import contextmanager
@@ -219,6 +390,19 @@ def test_lease_guard_does_not_wrap_body_errors(journal):
         raise FileNotFoundError("synthetic missing lease")
 
 
+def test_lease_guard_nonblocking_busy(journal):
+    journal._ensure_directory()
+    with journal._lease_guard():
+        with (
+            pytest.raises(JournalIOError, match="租约互斥被占用") as raised,
+            journal._lease_guard(wait=False),
+        ):
+            pytest.fail("非阻塞守卫不得取得已持有的互斥锁")
+        assert isinstance(raised.value.__cause__, OSError)
+    with journal._lease_guard(wait=False):
+        pass
+
+
 @pytest.mark.skipif(os.name != "nt", reason="字节锁初始化只在 Windows 分支执行")
 def test_lease_guard_tolerates_concurrent_byte_init(journal, monkeypatch):
     """首个并发初始化时写入首字节可能被竞争者的锁挡住，不应升级为恢复失败。"""
@@ -236,6 +420,26 @@ def test_lease_guard_tolerates_concurrent_byte_init(journal, monkeypatch):
     with journal._lease_guard():
         pass
     assert state["failed"]
+
+
+def _assert_lease_guard_held(journal):
+    # 第二线程调度缓慢也会让等待超时；直接探测锁占用才能防止互斥断言空过。
+    # 回归见 test_lease_guard_serializes_takeover、test_lease_guard_released_on_error。
+    descriptor = os.open(journal.directory / "lease.lock", os.O_RDWR)
+    try:
+        with pytest.raises(OSError) as failure:
+            if os.name == "posix":
+                import fcntl
+
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                import msvcrt
+
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        assert failure.value.errno in (errno.EACCES, errno.EAGAIN)
+    finally:
+        os.close(descriptor)
 
 
 def test_lease_guard_serializes_takeover(journal, tmp_path, monkeypatch):
@@ -283,6 +487,7 @@ def test_lease_guard_serializes_takeover(journal, tmp_path, monkeypatch):
         assert expired_checked.wait(10)
         second.start()
         assert second_started.wait(10)
+        _assert_lease_guard_held(journal)
         entered_before_release = second_entered.wait(1)
     finally:
         resume_first.set()
@@ -345,6 +550,7 @@ def test_lease_guard_released_on_error(journal, tmp_path, monkeypatch):
         assert creation_failed.wait(10)
         second.start()
         assert second_started.wait(10)
+        _assert_lease_guard_held(journal)
         entered_before_release = second_entered.wait(1)
     finally:
         resume_first.set()
@@ -364,7 +570,8 @@ def test_lease_guard_released_on_error(journal, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("platform", ["posix", "nt"])
-def test_lease_guard_platform_protocol(journal, monkeypatch, platform):
+@pytest.mark.parametrize("wait", [True, False])
+def test_lease_guard_platform_protocol(journal, monkeypatch, platform, wait):
     journal._ensure_directory()
     proxy = SimpleNamespace(**vars(os))
     proxy.name = platform
@@ -379,12 +586,13 @@ def test_lease_guard_platform_protocol(journal, monkeypatch, platform):
             assert os.lseek(descriptor, 0, os.SEEK_CUR) == 0
         events.append(operation)
 
-    monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace(flock=lock, LOCK_EX=1, LOCK_UN=2))
-    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(locking=lock, LK_LOCK=1, LK_UNLCK=2))
+    monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace(flock=lock, LOCK_EX=1, LOCK_UN=2, LOCK_NB=4))
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(locking=lock, LK_LOCK=1, LK_UNLCK=2, LK_NBLCK=4))
     monkeypatch.setattr(journal_module, "os", proxy)
-    with journal._lease_guard():
-        assert events == [1]
-    assert events == [1, 2]
+    operation = 1 if wait else (5 if platform == "posix" else 4)
+    with journal._lease_guard(wait=wait):
+        assert events == [operation]
+    assert events == [operation, 2]
     assert descriptors[0] == descriptors[1]
     with pytest.raises(OSError):
         os.fstat(descriptors[0])

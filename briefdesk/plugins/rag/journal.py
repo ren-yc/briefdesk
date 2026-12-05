@@ -211,10 +211,11 @@ class RagJournal:
             self._write(seq, [entry for entry in pending if entry[:2] not in acknowledged])
 
     @contextmanager
-    def _lease_guard(self) -> Iterator[None]:
+    def _lease_guard(self, *, wait: bool = True) -> Iterator[None]:
         """租约协议串行化；锁文件只做互斥，不承载租约状态。
 
-        没有互斥时，失败清理与过期抢占会交错，极端挂起后可能误删竞争者租约。
+        没有互斥时，失败清理与过期抢占会交错，极端挂起后可能误删竞争者租约。wait=False 只尝试一次
+        就抛 JournalIOError，让补偿路径在残留自锁上不阻塞、直接保留现场。
         """
         try:
             descriptor = os.open(self.directory / "lease.lock", os.O_CREAT | os.O_RDWR, 0o600)
@@ -228,9 +229,10 @@ class RagJournal:
                     raise JournalIOError(str(exc)) from exc
 
                 try:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX)  # type: ignore[attr-defined]
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))  # type: ignore[attr-defined]
                 except OSError as exc:
-                    raise JournalIOError(str(exc)) from exc
+                    message = str(exc) if wait else f"租约互斥被占用：{exc}"
+                    raise JournalIOError(message) from exc
                 try:
                     yield
                 finally:
@@ -250,9 +252,11 @@ class RagJournal:
                     pass
                 os.lseek(descriptor, 0, os.SEEK_SET)
                 try:
-                    msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined]
+                    operation = msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK  # type: ignore[attr-defined]
+                    msvcrt.locking(descriptor, operation, 1)  # type: ignore[attr-defined]
                 except OSError as exc:
-                    raise JournalIOError(str(exc)) from exc
+                    message = str(exc) if wait else f"租约互斥被占用：{exc}"
+                    raise JournalIOError(message) from exc
                 try:
                     yield
                 finally:
@@ -264,22 +268,46 @@ class RagJournal:
             os.close(descriptor)
 
     @staticmethod
-    def _cleanup_failed_lease(path: Path, created: os.stat_result | None) -> None:
+    def _cleanup_failed_lease(path: Path, created: os.stat_result | None, stamp: int | None = None) -> None:
         # 先按年龄保留可能已被接管的过期文件；fstat 成功时还必须核对设备号与 inode。
+        # 设备号与 inode 会被文件系统复用，mtime 纳秒值一起比对才能区分「本次创建」与「接管者新建」，
+        # 否则补偿挂起到租约过期后，接管者的新文件可能顶着同一个 inode 被删掉。
         # fstat 失败没有身份快照，守卫内按未过期年龄清理，避免空租约阻塞重试。
         try:
             current = os.stat(path)
             if time.time() - current.st_mtime > LEASE_SECONDS:
                 logger.warning("rag: 失败租约可能已过期，保留文件交由后续抢占")
-            elif created is None or (created.st_ino, created.st_dev) == (current.st_ino, current.st_dev):
+                return
+            same_identity = created is None or (created.st_ino, created.st_dev) == (current.st_ino, current.st_dev)
+            same_generation = stamp is None or current.st_mtime_ns == stamp
+            if same_identity and same_generation:
                 path.unlink()
         except FileNotFoundError:
             pass
         except OSError:
             logger.warning("rag: 失败租约清理失败", exc_info=True)
 
+    def _discard_lease(self, path: Path, created: os.stat_result | None, stamp: int) -> None:
+        # 补偿检查后若挂起至租约过期，竞争者会接管，锁外删除会误删它的新租约。
+        # 退出失败可能残留自己的锁，只能非阻塞重取；重取或清理自身出错都保留文件，
+        # 不能让补偿路径的异常盖掉最初的失败（调用方要收到原文与原因链）。
+        # 回归见 test_lease_cleanup_unlinks_under_guard、test_lease_cleanup_keeps_file_when_guard_busy、
+        # test_lease_cleanup_keeps_lease_with_reused_inode、test_lease_cleanup_keeps_original_error。
+        entered = False
+        try:
+            with self._lease_guard(wait=False):
+                entered = True
+                self._cleanup_failed_lease(path, created, stamp)
+        except OSError:
+            if entered:
+                logger.warning("rag: 租约补偿清理后守卫退出失败，文件是否残留交由后续年龄检查抢占", exc_info=True)
+            else:
+                logger.warning("rag: 无法取得租约互斥锁，保留文件交由后续年龄检查抢占", exc_info=True)
+
     def acquire_lease(self) -> JournalLease | None:
         path = self.directory / "lease"
+        created: os.stat_result | None = None
+        lease: JournalLease | None = None
         try:
             self._ensure_directory()
             with self._lease_guard():
@@ -294,7 +322,6 @@ class RagJournal:
                         except FileNotFoundError:
                             pass
                         continue
-                    created = None
                     try:
                         try:
                             created = os.fstat(descriptor)
@@ -302,14 +329,16 @@ class RagJournal:
                                 handle.write(str(os.getpid()))
                             now = time.time_ns()
                             os.utime(path, ns=(now, now))
-                            return JournalLease(
-                            path, path.stat().st_mtime_ns, guard=self._lease_guard
-                        )
+                            stamp = path.stat().st_mtime_ns
                         finally:
                             os.close(descriptor)
                     except OSError:
                         self._cleanup_failed_lease(path, created)
                         raise
-            return None
+                    lease = JournalLease(path, stamp, guard=self._lease_guard)
+                    break
+            return lease
         except OSError as exc:
+            if lease is not None:
+                self._discard_lease(path, created, lease.stamp)
             raise JournalIOError(str(exc)) from exc

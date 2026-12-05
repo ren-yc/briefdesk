@@ -666,11 +666,32 @@ def assert_journal_isolation(python: Path, cwd: Path, data_dir: Path) -> None:
     if not default_root.resolve().is_relative_to(platform_root.resolve()):
         raise SmokeFailure(f"子进程平台默认根未落在测试独占目录：{default_root}")
     env.update(BRIEFDESK_DATA_DIR=str(data_dir), BRIEFDESK_KEYRING="0", PYTHONIOENCODING="utf-8")
+    probe_error: BaseException | None = None
     try:
         output = run([str(python), "-c", JOURNAL_PROBE], env=env, timeout=180, cwd=cwd)
+    except BaseException as error:
+        probe_error = error
+        raise
     finally:
-        if any(path.is_file() for path in (default_root / "rag").rglob("*")):
-            raise SmokeFailure("RAG 侧车泄漏到测试独占的平台默认目录")
+        try:
+            leaked = any(path.is_file() for path in (default_root / "rag").rglob("*"))
+        except OSError as inspection_error:
+            message = f"RAG 侧车泄漏检查失败: {inspection_error}"
+            if probe_error is not None:
+                probe_error.add_note(message)
+            else:
+                raise SmokeFailure(message) from inspection_error
+        else:
+            if leaked:
+                message = "RAG 侧车泄漏到测试独占的平台默认目录"
+                if isinstance(probe_error, (SmokeFailure, SmokeCommandError)):
+                    # main 只打印异常文本；仅保留异常链会丢失探针失败原因。
+                    # 回归见 test_journal_probe_preserves_failure_with_leak。
+                    raise SmokeFailure(f"{probe_error}; {message}") from probe_error
+                if probe_error is not None:
+                    probe_error.add_note(message)
+                else:
+                    raise SmokeFailure(message)
     marker = next((line for line in reversed(output.splitlines()) if line.startswith("JOURNAL-OK ")), None)
     if marker is None:
         raise SmokeFailure("RAG 侧车探针未输出标记")
@@ -1098,6 +1119,10 @@ def main() -> int:
         primary_error = error
     except SmokeCommandError as error:
         primary_error = SmokeFailure(f"命令管理失败: {error}")
+        # 包装成 SmokeFailure 会丢掉原异常的 notes，而探针的补充诊断（例如泄漏检查失败）
+        # 只写在 notes 里；不转抄的话 stderr 只剩命令管理失败一句。
+        for note in getattr(error, "__notes__", []) or []:
+            primary_error.add_note(note)
     except BaseException as error:  # 意外异常与中断按原类型继续传播
         # 脚本自身的 bug（ValueError/AttributeError/KeyError…）和 Ctrl-C 恰恰最
         # 需要现场的场合：置传播标记后原样 re-raise 保留 traceback 语义，现场路径

@@ -377,6 +377,107 @@ class TestVendorAssertCallSite:
         assert "vendor 消费者断言未通过" in capsys.readouterr().err
 
 class TestJournalProbeContract:
+    @pytest.mark.parametrize("error_type", [SmokeFailure, wheel_smoke.SmokeCommandError, ValueError, KeyboardInterrupt])
+    @pytest.mark.parametrize("leak", [False, True])
+    def test_journal_probe_preserves_failure_with_leak(self, tmp_path, monkeypatch, capsys, error_type, leak):
+        probe = wheel_smoke.assert_journal_isolation
+        module, scene, commands = TestSuccessPathExitCode()._stub_success_main(monkeypatch, tmp_path, lambda _: None)
+        monkeypatch.setattr(module, "assert_journal_isolation", probe)
+        default_root = scene / "journal-platform-default" / "briefdesk"
+        failure = error_type("fictional journal probe failure")
+        calls = []
+
+        def fake_run(command, *, env, timeout, cwd):
+            calls.append(command)
+            if len(calls) == 1:
+                return str(default_root)
+            if leak:
+                leaked = default_root / "rag" / "fictional-db"
+                leaked.mkdir(parents=True)
+                (leaked / "pending.json").write_text("{}", encoding="utf-8")
+            raise failure
+
+        monkeypatch.setattr(module, "run", fake_run)
+        if error_type in (SmokeFailure, wheel_smoke.SmokeCommandError):
+            assert module.main() == 1
+            output = capsys.readouterr().err
+            assert "fictional journal probe failure" in output
+        else:
+            with pytest.raises(error_type) as raised:
+                module.main()
+            assert raised.value is failure
+            output = "\n".join(getattr(failure, "__notes__", []))
+        assert ("泄漏到测试独占的平台默认目录" in output) is leak
+        assert len(calls) == 2
+        assert commands.close_calls == 1
+        assert scene.exists()
+
+    @pytest.mark.parametrize("error_type", [None, SmokeFailure, wheel_smoke.SmokeCommandError, ValueError, KeyboardInterrupt])
+    def test_journal_probe_handles_leak_check_failure(self, tmp_path, monkeypatch, error_type):
+        default_root = tmp_path / "journal-platform-default" / "briefdesk"
+        probe_error = error_type("fictional journal probe failure") if error_type is not None else None
+        inspection_error = OSError("fictional journal traversal failure")
+        calls = []
+
+        def fake_run(command, *, env, timeout, cwd):
+            calls.append(command)
+            if len(calls) == 1:
+                return str(default_root)
+            if probe_error is not None:
+                raise probe_error
+            return "JOURNAL-OK {}"
+
+        def fail_traversal(path, pattern):
+            assert path == default_root / "rag"
+            assert pattern == "*"
+            raise inspection_error
+
+        monkeypatch.setattr(wheel_smoke, "run", fake_run)
+        monkeypatch.setattr(Path, "rglob", fail_traversal)
+        with pytest.raises(error_type or SmokeFailure) as raised:
+            wheel_smoke.assert_journal_isolation(tmp_path / "python", tmp_path, tmp_path / "data")
+        if probe_error is not None:
+            assert raised.value is probe_error
+            notes = "\n".join(probe_error.__notes__)
+            assert "RAG 侧车泄漏检查失败" in notes
+            assert str(inspection_error) in notes
+        else:
+            assert "RAG 侧车泄漏检查失败" in str(raised.value)
+            assert str(inspection_error) in str(raised.value)
+            assert raised.value.__cause__ is inspection_error
+        assert len(calls) == 2
+
+    def test_journal_probe_inspection_failure_reaches_main_output(self, tmp_path, monkeypatch, capsys):
+        probe = wheel_smoke.assert_journal_isolation
+        module, scene, _ = TestSuccessPathExitCode()._stub_success_main(monkeypatch, tmp_path, lambda _: None)
+        monkeypatch.setattr(module, "assert_journal_isolation", probe)
+        default_root = scene / "journal-platform-default" / "briefdesk"
+        inspection_error = OSError("fictional journal traversal failure")
+        real_rglob = Path.rglob
+        calls = []
+
+        def fake_run(command, *, env, timeout, cwd):
+            calls.append(command)
+            if len(calls) == 1:
+                return str(default_root)
+            raise wheel_smoke.SmokeCommandError("fictional journal probe failure")
+
+        def fail_traversal(path, pattern):
+            if path == default_root / "rag":
+                raise inspection_error
+            return real_rglob(path, pattern)
+
+        monkeypatch.setattr(module, "run", fake_run)
+        monkeypatch.setattr(Path, "rglob", fail_traversal)
+        # 探针抛的是 SmokeCommandError，main 会把它包装成 SmokeFailure；包装后仍要能
+        # 在 stderr 里看到泄漏检查的失败原因，否则诊断只留在被丢弃的异常对象上。
+        assert module.main() == 1
+        output = capsys.readouterr().err
+        assert "fictional journal probe failure" in output
+        assert "RAG 侧车泄漏检查失败" in output
+        assert str(inspection_error) in output
+        assert len(calls) == 2
+
     def test_journal_probe_runs_before_app_with_isolated_venv(self, tmp_path, monkeypatch):
         module, scene, _, calls = TestVendorAssertCallSite()._stub_with_recorder(monkeypatch, tmp_path)
 

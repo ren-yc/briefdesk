@@ -25,11 +25,14 @@
 
 ### 破坏性变更
 
+- macOS 上从较旧版本的 `platformdirs` 升级、已设置 `XDG_DATA_HOME` 且未设置 `BRIEFDESK_DATA_DIR`、`DB_PATH` 的安装，默认数据根改为 `$XDG_DATA_HOME/briefdesk`，可能打开空数据库；原 `~/Library/Application Support/briefdesk` 中的数据不受影响，将进程环境变量 `BRIEFDESK_DATA_DIR` 设为该旧根目录的绝对路径即可恢复访问。回归：`test_rag_journal_sidecar_uses_injected_data_root`、`test_journal_probe_verifies_subprocess_default_root`。
 - `build_answer_prompt` 的 `names` 改为必填：不再回退 chunk 上的显示名，调用方必须为每条证据准备展示名，长度与命中条数不符直接报错。回归：`test_evidence_pseudonymized_for_remote_endpoint`、`test_evidence_names_kept_for_local_endpoint`。
 - rag 表新增 `rag_chunks.sender_id`：回滚必须保留字段投影读取器与新增列，直接退到旧代码会因 `SELECT c.*` 多出一列而 `TypeError`，FTS 关键词腿在读取时抛错并中止整次检索，向量腿虽不经过该读取器、实际也取不到结果。回归：`test_rollback_reader_ignores_unknown_columns`。
 
 ### 修复
 
+- RAG 租约守卫退出失败后，补偿非阻塞重取互斥锁并在锁内核对设备号、inode 与租约时间戳后清理；锁忙时告警保留文件、清理后守卫退出失败时按实际状态另行告警，都交由过期抢占，避免挂起后误删竞争者租约、因残留自己的锁而死锁，也不让补偿异常盖掉最初的失败。回归：`test_lease_cleanup_when_guard_exit_fails`、`test_lease_cleanup_unlinks_under_guard`、`test_lease_cleanup_keeps_file_when_guard_busy`、`test_lease_cleanup_keeps_lease_with_reused_inode`、`test_lease_cleanup_keeps_original_error`、`test_lease_cleanup_warns_when_compensation_exit_fails`、`test_lease_guard_nonblocking_busy`、`test_lease_guard_platform_protocol`。
+- RAG 侧车冒烟的泄漏检查遍历失败时，探针已失败则给原异常附加说明，探针成功则抛出带检查异常链的 `SmokeFailure`，避免收尾检查覆盖原始失败。回归：`test_journal_probe_handles_leak_check_failure`、`test_journal_probe_inspection_failure_reaches_main_output`。
 - RAG 清单每个实例首次写入前同步 `rag/<库键>`、`rag` 与数据根三层，并对 `mkdir(parents=True)` 在数据根之上新建的目录逐层同步父目录项；同步范围到第一个既有祖先为止，更上层的既有祖先不参与，因此数据根已存在时只可穿越而不可读的上层目录不再阻塞索引。待同步清单在首次建目录前确定，建目录途中失败也不丢，同一实例下次写入重试整条链；重启后的新实例重做三层。相对数据根在构造时锚定为绝对路径，进程 `chdir` 后清单不落到别处，符号链接数据根经别名同步。租约创建时 `fstat` 失败也按年龄清理本次未过期的文件，保留过期文件并告警。回归：`test_directory_chain_syncs_created_ancestors_only`、`test_directory_chain_syncs_for_new_instance`、`test_directory_chain_failure_retries_after_restart`、`test_journal_skips_unreadable_ancestor_above_data_root`、`test_mkdir_failure_keeps_chain_for_retry`、`test_relative_data_root_anchors_to_absolute_path`、`test_symlinked_data_root_syncs_through_alias`、`test_failed_lease_creation_cleans_up_when_fstat_fails`、`test_failed_lease_creation_preserves_stale_when_fstat_fails`。
 - 去重新增卡片、处理标记与富化正文档案同事务提交，档案失败或取消不再留下无法进入缓存的卡片，其它卡片写入口保持原提交行为。回归：`test_new_card_archive_failure_rolls_back_and_retries`、`test_insert_item_with_marker_commits_once_and_keeps_real_id`。
 - RAG 恢复在嵌入前与写回前复核启用会话及群聊范围，范围外的键清理派生索引后确认，不再因恢复发送正文；历史脏 chunk 按键块复核，避免超过 SQLite 变量上限。回归：`test_recovery_drops_out_of_scope_without_embedding`、`test_recovery_rechecks_scope_after_embedding`、`test_drop_unindexable_chunks_respects_sqlite_variable_limit`。
