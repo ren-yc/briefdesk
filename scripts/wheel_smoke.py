@@ -652,6 +652,25 @@ def assert_pseudonym_isolation(python: Path, cwd: Path, data_dir: Path) -> None:
     log(f"安装态守卫通过：别名登记落在 {registry.parent}，安装目录零泄漏")
 
 
+def _rag_leak_present(root: Path) -> bool:
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        try:
+            entries = os.scandir(directory)
+        except FileNotFoundError:
+            if directory == root:
+                return False
+            raise
+        with entries:
+            for entry in entries:
+                if entry.is_file():
+                    return True
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(Path(entry.path))
+    return False
+
+
 def assert_journal_isolation(python: Path, cwd: Path, data_dir: Path) -> None:
     """真写索引侧车，默认落点使用测试独占目录，避免应用并发写入造成误报。"""
     import hashlib
@@ -674,7 +693,7 @@ def assert_journal_isolation(python: Path, cwd: Path, data_dir: Path) -> None:
         raise
     finally:
         try:
-            leaked = any(path.is_file() for path in (default_root / "rag").rglob("*"))
+            leaked = _rag_leak_present(default_root / "rag")
         except OSError as inspection_error:
             message = f"RAG 侧车泄漏检查失败: {inspection_error}"
             if probe_error is not None:

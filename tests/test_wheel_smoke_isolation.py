@@ -416,7 +416,8 @@ class TestJournalProbeContract:
     def test_journal_probe_handles_leak_check_failure(self, tmp_path, monkeypatch, error_type):
         default_root = tmp_path / "journal-platform-default" / "briefdesk"
         probe_error = error_type("fictional journal probe failure") if error_type is not None else None
-        inspection_error = OSError("fictional journal traversal failure")
+        inspection_error = PermissionError("fictional journal traversal failure")
+        real_scandir = wheel_smoke.os.scandir
         calls = []
 
         def fake_run(command, *, env, timeout, cwd):
@@ -427,13 +428,13 @@ class TestJournalProbeContract:
                 raise probe_error
             return "JOURNAL-OK {}"
 
-        def fail_traversal(path, pattern):
-            assert path == default_root / "rag"
-            assert pattern == "*"
-            raise inspection_error
+        def fail_traversal(path):
+            if Path(path) == default_root / "rag":
+                raise inspection_error
+            return real_scandir(path)
 
         monkeypatch.setattr(wheel_smoke, "run", fake_run)
-        monkeypatch.setattr(Path, "rglob", fail_traversal)
+        monkeypatch.setattr(wheel_smoke.os, "scandir", fail_traversal)
         with pytest.raises(error_type or SmokeFailure) as raised:
             wheel_smoke.assert_journal_isolation(tmp_path / "python", tmp_path, tmp_path / "data")
         if probe_error is not None:
@@ -452,8 +453,8 @@ class TestJournalProbeContract:
         module, scene, _ = TestSuccessPathExitCode()._stub_success_main(monkeypatch, tmp_path, lambda _: None)
         monkeypatch.setattr(module, "assert_journal_isolation", probe)
         default_root = scene / "journal-platform-default" / "briefdesk"
-        inspection_error = OSError("fictional journal traversal failure")
-        real_rglob = Path.rglob
+        inspection_error = PermissionError("fictional journal traversal failure")
+        real_scandir = wheel_smoke.os.scandir
         calls = []
 
         def fake_run(command, *, env, timeout, cwd):
@@ -462,13 +463,13 @@ class TestJournalProbeContract:
                 return str(default_root)
             raise wheel_smoke.SmokeCommandError("fictional journal probe failure")
 
-        def fail_traversal(path, pattern):
-            if path == default_root / "rag":
+        def fail_traversal(path):
+            if Path(path) == default_root / "rag":
                 raise inspection_error
-            return real_rglob(path, pattern)
+            return real_scandir(path)
 
         monkeypatch.setattr(module, "run", fake_run)
-        monkeypatch.setattr(Path, "rglob", fail_traversal)
+        monkeypatch.setattr(wheel_smoke.os, "scandir", fail_traversal)
         # 探针抛的是 SmokeCommandError，main 会把它包装成 SmokeFailure；包装后仍要能
         # 在 stderr 里看到泄漏检查的失败原因，否则诊断只留在被丢弃的异常对象上。
         assert module.main() == 1
@@ -476,6 +477,31 @@ class TestJournalProbeContract:
         assert "fictional journal probe failure" in output
         assert "RAG 侧车泄漏检查失败" in output
         assert str(inspection_error) in output
+        assert len(calls) == 2
+
+    def test_journal_probe_missing_rag_directory_has_no_leak(self, tmp_path, monkeypatch):
+        import hashlib
+        import json
+        import os
+
+        default_root = tmp_path / "journal-platform-default" / "briefdesk"
+        default_root.mkdir(parents=True)
+        data_root = tmp_path / "isolated"
+        identity = os.path.normcase(os.path.realpath(data_root / "data" / "smoke.sqlite"))
+        expected = data_root / "rag" / hashlib.sha256(identity.encode()).hexdigest()[:16] / "pending.json"
+        calls = []
+
+        def fake_run(command, *, env, timeout, cwd):
+            calls.append(command)
+            if len(calls) == 1:
+                return str(default_root)
+            return "JOURNAL-OK " + json.dumps({
+                "default_root": str(default_root), "path": str(expected), "exists": True, "installed": [],
+            })
+
+        monkeypatch.setattr(wheel_smoke, "run", fake_run)
+        assert not (default_root / "rag").exists()
+        wheel_smoke.assert_journal_isolation(tmp_path / "python", tmp_path, data_root)
         assert len(calls) == 2
 
     def test_journal_probe_runs_before_app_with_isolated_venv(self, tmp_path, monkeypatch):

@@ -18,6 +18,8 @@ from briefdesk import paths
 
 logger = logging.getLogger(__name__)
 MAX_KEYS = 4096
+# 待清理的租约身份上限：每代一条，正常路径下至多一两条；上限只防病态增长。
+MAX_PENDING_DISCARDS = 8
 LEASE_SECONDS = 600
 Key = tuple[str, str]
 PendingKey = tuple[str, str, int]
@@ -64,6 +66,8 @@ class RagJournal:
         # 待同步的目录项清单：None 表示本实例还没算过，空列表表示已同步完成，
         # 非空表示上次同步失败、调用方下次写入时重试（已同步的层级重复同步无副作用）。
         self._pending_directory_sync: list[Path] | None = None
+        # 租约清理未取得互斥锁时留待下次获取重试；文件仍在，必须保留身份以免误删接管者。
+        self._pending_discards: list[tuple[Path, os.stat_result | None, int]] = []
 
     @staticmethod
     def _sync_directory(directory: Path) -> None:
@@ -268,7 +272,8 @@ class RagJournal:
             os.close(descriptor)
 
     @staticmethod
-    def _cleanup_failed_lease(path: Path, created: os.stat_result | None, stamp: int | None = None) -> None:
+    def _cleanup_failed_lease(path: Path, created: os.stat_result | None, stamp: int | None = None) -> bool:
+        """按归属清理失败租约；返回 False 表示清理本身出错、文件可能仍在，调用方应保留待办。"""
         # 先按年龄保留可能已被接管的过期文件；fstat 成功时还必须核对设备号与 inode。
         # 设备号与 inode 会被文件系统复用，mtime 纳秒值一起比对才能区分「本次创建」与「接管者新建」，
         # 否则补偿挂起到租约过期后，接管者的新文件可能顶着同一个 inode 被删掉。
@@ -277,32 +282,73 @@ class RagJournal:
             current = os.stat(path)
             if time.time() - current.st_mtime > LEASE_SECONDS:
                 logger.warning("rag: 失败租约可能已过期，保留文件交由后续抢占")
-                return
+                return True
             same_identity = created is None or (created.st_ino, created.st_dev) == (current.st_ino, current.st_dev)
             same_generation = stamp is None or current.st_mtime_ns == stamp
             if same_identity and same_generation:
                 path.unlink()
+            return True
         except FileNotFoundError:
-            pass
+            return True
         except OSError:
             logger.warning("rag: 失败租约清理失败", exc_info=True)
+            return False
+
+    @staticmethod
+    def _same_snapshot(left: os.stat_result | None, right: os.stat_result | None) -> bool:
+        if left is None or right is None:
+            return left is right
+        return (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
+
+    def _remember_discard(self, path: Path, created: os.stat_result | None, stamp: int) -> None:
+        # 同一路径的不同代必须并存：按路径替换、或只按时间戳去重，都可能把仍在盘上的那一代顶掉，
+        # 下一轮重试只认被留下的身份、把真正还在的文件放走。身份按设备号、inode 与时间戳整体比较。
+        # 溢出时按时间戳保新弃旧：淘汰最旧一代顶多让它等过期抢占，淘汰最新一代等于白记一笔。
+        # 同实例可能有其他协程/线程在写队列，入队、排序与截断都在实例锁内完成。
+        with self._lock:
+            if not any(
+                entry[0] == path and entry[2] == stamp and self._same_snapshot(entry[1], created)
+                for entry in self._pending_discards
+            ):
+                self._pending_discards.append((path, created, stamp))
+                self._pending_discards.sort(key=lambda entry: entry[2])
+                del self._pending_discards[:-MAX_PENDING_DISCARDS]
 
     def _discard_lease(self, path: Path, created: os.stat_result | None, stamp: int) -> None:
         # 补偿检查后若挂起至租约过期，竞争者会接管，锁外删除会误删它的新租约。
-        # 退出失败可能残留自己的锁，只能非阻塞重取；重取或清理自身出错都保留文件，
+        # 退出失败可能残留自己的锁，只能非阻塞重取；重取或清理自身出错都保留文件与身份，
         # 不能让补偿路径的异常盖掉最初的失败（调用方要收到原文与原因链）。
+        # 清理已经删掉文件、只是守卫退出失败时不得重新入队：下一代可能复用同一组身份，
+        # 再按旧快照删除就会误删接管者。
         # 回归见 test_lease_cleanup_unlinks_under_guard、test_lease_cleanup_keeps_file_when_guard_busy、
-        # test_lease_cleanup_keeps_lease_with_reused_inode、test_lease_cleanup_keeps_original_error。
+        # test_lease_cleanup_keeps_lease_with_reused_inode、test_lease_cleanup_keeps_original_error、
+        # test_pending_discard_retried_on_next_acquire、test_pending_discard_survives_cleanup_failure、
+        # test_resolved_discard_is_not_requeued。
         entered = False
+        cleanup_ran = False
+        resolved = True
         try:
             with self._lease_guard(wait=False):
                 entered = True
-                self._cleanup_failed_lease(path, created, stamp)
+                resolved = self._cleanup_failed_lease(path, created, stamp)
+                cleanup_ran = True
         except OSError:
+            if not (cleanup_ran and resolved):
+                self._remember_discard(path, created, stamp)
             if entered:
                 logger.warning("rag: 租约补偿清理后守卫退出失败，文件是否残留交由后续年龄检查抢占", exc_info=True)
             else:
                 logger.warning("rag: 无法取得租约互斥锁，保留文件交由后续年龄检查抢占", exc_info=True)
+            return
+        if not resolved:
+            # 清理失败不能当成已了结：文件还在，丢掉身份就得等租约过期才能再碰它。
+            self._remember_discard(path, created, stamp)
+
+    def _retry_pending_discards(self) -> None:
+        with self._lock:
+            pending, self._pending_discards = self._pending_discards, []
+        for path, created, stamp in pending:
+            self._discard_lease(path, created, stamp)
 
     def acquire_lease(self) -> JournalLease | None:
         path = self.directory / "lease"
@@ -310,6 +356,7 @@ class RagJournal:
         lease: JournalLease | None = None
         try:
             self._ensure_directory()
+            self._retry_pending_discards()
             with self._lease_guard():
                 for _ in range(2):
                     try:

@@ -264,6 +264,189 @@ def test_lease_cleanup_keeps_file_when_guard_busy(journal, monkeypatch, caplog):
     assert "保留文件交由后续年龄检查抢占" in caplog.text
 
 
+def test_pending_discard_retried_on_next_acquire(journal, monkeypatch, caplog):
+    from contextlib import contextmanager
+
+    lease_path = journal.directory / "lease"
+    real_guard, real_unlink = journal._lease_guard, Path.unlink
+    failure = OSError("虚构租约守卫退出失败")
+    waits, unlinked = [], []
+
+    @contextmanager
+    def flaky_guard(*, wait=True):
+        waits.append(wait)
+        if len(waits) == 2:
+            assert wait is False
+            raise OSError("虚构补偿互斥锁忙")
+        with real_guard(wait=wait):
+            yield
+        if len(waits) == 1:
+            raise failure
+
+    def guarded_unlink(path, *args, **kwargs):
+        if path == lease_path:
+            _assert_lease_guard_held(journal)
+            unlinked.append(path)
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(journal, "_lease_guard", flaky_guard)
+    monkeypatch.setattr(Path, "unlink", guarded_unlink)
+    with caplog.at_level(logging.WARNING), pytest.raises(JournalIOError) as raised:
+        journal.acquire_lease()
+    assert raised.value.__cause__ is failure
+    assert lease_path.is_file()
+    assert unlinked == []
+    assert len(journal._pending_discards) == 1
+    pending_path, created, stamp = journal._pending_discards[0]
+    current = lease_path.stat()
+    assert pending_path == lease_path
+    assert created is not None
+    assert (created.st_dev, created.st_ino) == (current.st_dev, current.st_ino)
+    assert stamp == current.st_mtime_ns
+
+    lease = journal.acquire_lease()
+    assert lease is not None
+    assert waits == [True, False, False, True]
+    assert unlinked == [lease_path]
+    assert lease_path.read_text(encoding="utf-8") == str(os.getpid())
+    assert journal._pending_discards == []
+    assert sum("无法取得租约互斥锁" in record.getMessage() for record in caplog.records) == 1
+    lease.release()
+
+
+def test_pending_discard_survives_cleanup_failure(journal, monkeypatch):
+    from contextlib import contextmanager
+
+    lease_path = journal.directory / "lease"
+    real_guard, real_unlink = journal._lease_guard, Path.unlink
+    failure = OSError("虚构租约守卫退出失败")
+    guard_calls, unlink_failed = [], []
+
+    @contextmanager
+    def flaky_guard(*, wait=True):
+        guard_calls.append(wait)
+        if len(guard_calls) == 2:
+            raise OSError("虚构补偿互斥锁忙")
+        with real_guard(wait=wait):
+            yield
+        if len(guard_calls) == 1:
+            raise failure
+
+    def failing_unlink(path, *args, **kwargs):
+        if path == lease_path and not unlink_failed:
+            unlink_failed.append(path)
+            raise PermissionError("虚构删除失败")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(journal, "_lease_guard", flaky_guard)
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+    with pytest.raises(JournalIOError) as raised:
+        journal.acquire_lease()
+    assert raised.value.__cause__ is failure
+    assert len(journal._pending_discards) == 1
+
+    # 重试进入锁内但删除失败：文件还在，身份必须继续保留，不能当成已了结。
+    assert journal.acquire_lease() is None
+    assert lease_path.is_file()
+    assert len(journal._pending_discards) == 1
+
+    lease = journal.acquire_lease()
+    assert lease is not None
+    assert journal._pending_discards == []
+    lease.release()
+
+
+def test_pending_discard_keeps_distinct_generations(journal):
+    journal._ensure_directory()
+    lease_path = journal.directory / "lease"
+    base = time.time_ns()
+    lease_path.write_text("old", encoding="utf-8")
+    os.utime(lease_path, ns=(base, base))
+    old = lease_path.stat()
+    lease_path.unlink()
+    lease_path.write_text("new", encoding="utf-8")
+    os.utime(lease_path, ns=(base + 1_000_000_000, base + 1_000_000_000))
+    newer = lease_path.stat()
+    assert old.st_mtime_ns != newer.st_mtime_ns
+
+    journal._remember_discard(lease_path, old, old.st_mtime_ns)
+    journal._remember_discard(lease_path, newer, newer.st_mtime_ns)
+    # 旧代后到也不能顶掉新代：两份身份都要留着，否则新代的文件没人认领。
+    journal._remember_discard(lease_path, old, old.st_mtime_ns)
+    assert len(journal._pending_discards) == 2
+    assert any(entry[2] == newer.st_mtime_ns for entry in journal._pending_discards)
+
+    journal._retry_pending_discards()
+    assert not lease_path.exists()
+    assert journal._pending_discards == []
+
+
+def test_pending_discard_distinguishes_same_stamp(journal):
+    journal._ensure_directory()
+    lease_path = journal.directory / "lease"
+    other = journal.directory / "competitor-lease"
+    stamp = time.time_ns()
+    lease_path.write_text("current", encoding="utf-8")
+    other.write_text("older", encoding="utf-8")
+    os.utime(lease_path, ns=(stamp, stamp))
+    os.utime(other, ns=(stamp, stamp))
+    current, older = lease_path.stat(), other.stat()
+    assert (older.st_dev, older.st_ino) != (current.st_dev, current.st_ino)
+
+    journal._remember_discard(lease_path, current, stamp)
+    journal._remember_discard(lease_path, older, stamp)
+    # 同时间戳但 inode 不同就是两代：只按时间戳去重会把当前代挤掉。
+    assert len(journal._pending_discards) == 2
+
+    journal._retry_pending_discards()
+    assert not lease_path.exists()
+    assert journal._pending_discards == []
+
+
+def test_pending_discard_overflow_keeps_newest(journal):
+    journal._ensure_directory()
+    lease_path = journal.directory / "lease"
+    lease_path.write_text("current", encoding="utf-8")
+    base = time.time_ns()
+    stamps = [base + offset * 1_000_000_000 for offset in range(journal_module.MAX_PENDING_DISCARDS + 1)]
+    # 当前代先到，更旧的代后来：按到达顺序截断会把它挤出队列。
+    for nano in [stamps[-1], *stamps[:-1]]:
+        os.utime(lease_path, ns=(nano, nano))
+        journal._remember_discard(lease_path, lease_path.stat(), nano)
+
+    kept = [entry[2] for entry in journal._pending_discards]
+    assert len(kept) == journal_module.MAX_PENDING_DISCARDS
+    assert stamps[-1] in kept
+    assert stamps[0] not in kept
+
+
+def test_resolved_discard_is_not_requeued(journal, monkeypatch):
+    from contextlib import contextmanager
+
+    lease_path = journal.directory / "lease"
+    real_guard = journal._lease_guard
+    failure = OSError("虚构租约守卫退出失败")
+    calls = []
+
+    @contextmanager
+    def flaky_guard(*, wait=True):
+        calls.append(wait)
+        with real_guard(wait=wait):
+            yield
+        if len(calls) == 1:
+            raise failure
+        # 补偿已经删掉文件，只是退出守卫时出错：不得把已了结的身份重新入队。
+        raise OSError("虚构补偿守卫退出失败")
+
+    monkeypatch.setattr(journal, "_lease_guard", flaky_guard)
+    with pytest.raises(JournalIOError) as raised:
+        journal.acquire_lease()
+    assert raised.value.__cause__ is failure
+    assert calls == [True, False]
+    assert not lease_path.exists()
+    assert journal._pending_discards == []
+
+
 def test_lease_cleanup_keeps_lease_with_reused_inode(journal):
     journal._ensure_directory()
     lease_path = journal.directory / "lease"
