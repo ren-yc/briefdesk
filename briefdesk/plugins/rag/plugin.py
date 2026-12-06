@@ -13,7 +13,6 @@ PluginDisabledError 自禁用——同 ocr 缺可选依赖、qqflow 缺必填配
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import time
 from pathlib import Path
@@ -36,6 +35,7 @@ from briefdesk.plugins.rag.engine import (
     set_engine,
 )
 from briefdesk.plugins.rag.journal import RagJournal
+from briefdesk.plugins.rag.storage import RagStorage
 from briefdesk.settings_schema import build_settings_schema
 from briefdesk.types import BatchContext
 
@@ -144,10 +144,14 @@ class RagPlugin(StagePlugin, WebPlugin):
             return
         # 预热建表入锁：建 rag 表 + FTS 探测提前到装配期并持
         # storage_lock——否则首次建表的 commit 会推迟到维护循环首个
-        # backfill_step 的锁外窗口。prepare 不关闭连接（get_db 共享单例）
+        # backfill_step 的锁外窗口。索引 worker 由 teardown 关闭
         async with storage_lock:
+            if self._engine.storage is None:
+                self._engine.storage = RagStorage(config.db_path)
             await self._engine.prepare()
         await self._engine.recover_pending()
+        if self._engine.recovery_ready:
+            await self._engine.warm_vectors()
         self._engine.on_backfill_kick = self._spawn_backfill
         self._spawn_backfill()
 
@@ -170,6 +174,8 @@ class RagPlugin(StagePlugin, WebPlugin):
 
         backoff_step = 0
         while self._engine is not None:
+            if self._engine.embed_settlement_failed:
+                return
             processed = 0
             failed = False
             try:
@@ -185,6 +191,8 @@ class RagPlugin(StagePlugin, WebPlugin):
                 logger.exception("rag: 回填轮异常，退避续跑")
                 failed = True
             if failed:
+                if self._engine.embed_settlement_failed:
+                    return
                 wait = embed_fail_backoff(backoff_step)
                 backoff_step += 1
                 logger.warning("rag: 回填嵌入失败，%.0fs 后重试", wait)
@@ -200,6 +208,8 @@ class RagPlugin(StagePlugin, WebPlugin):
                 raise
             except Exception:
                 logger.exception("rag: GC/预热异常，下周期重试")
+            if self._engine.embed_settlement_failed:
+                return
             # 休眠可被 reindex/降级自愈踢醒（_spawn_backfill set 事件），
             # 立即回到回填排空，而非等满一个维护间隔
             try:
@@ -212,21 +222,24 @@ class RagPlugin(StagePlugin, WebPlugin):
             self._kick_event.clear()
 
     async def teardown(self) -> None:
-        if self._backfill_task is not None:
-            self._backfill_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._backfill_task
+        tasks = [task for task in (self._backfill_task, self._gc_task) if task is not None]
+        for task in tasks:
+            task.cancel()
+        try:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for result in results:
+                if isinstance(result, Exception):
+                    raise result
+        finally:
             self._backfill_task = None
-        if self._gc_task is not None:
-            self._gc_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._gc_task
             self._gc_task = None
-        self._gc_dirty = False  # teardown 清脏标志，防残留状态跨生命周期
-        if self._engine is not None:
-            await self._engine.teardown()
-        self._engine = None
-        set_engine(None)
+            self._gc_dirty = False
+            try:
+                if self._engine is not None:
+                    await self._engine.teardown()
+            finally:
+                self._engine = None
+                set_engine(None)
 
     def _on_items_deleted(self, item_ids: list[str]) -> None:
         """同步 handler（发布方持锁）：卡片删除后即时触发一次孤儿对账。
@@ -273,7 +286,12 @@ class RagPlugin(StagePlugin, WebPlugin):
     async def run(self, batch: BatchContext, ctx: PluginContext) -> None:
         # 锁内：纯 SQLite 落库
         if self._engine is not None:
-            await self._engine.run(batch)
+            try:
+                await self._engine.run(batch)
+            except Exception as error:
+                self._engine.recovery_state = "failed"
+                self._engine.recovery_reason = str(error)
+                logger.exception("rag: 批次索引失败，未确认意图留待恢复，核心入库继续")
 
 
 plugin = RagPlugin()

@@ -12,12 +12,24 @@ config 早已冻结成真实路径。会话级临时目录在解释器退出时�
 包未安装时收集阶段即 ImportError，不依赖 ini 解析顺序。
 """
 
+import asyncio
 import atexit
+import faulthandler
+import inspect
 import os
 import shutil
+import sys
 import tempfile
+import time
+import traceback
+from contextlib import asynccontextmanager
+from functools import wraps
 from pathlib import Path
+from threading import Timer
+from types import SimpleNamespace
+from typing import TextIO
 from unittest.mock import Mock
+from weakref import WeakSet
 
 _SESSION_TMP = Path(tempfile.mkdtemp(prefix="briefdesk-tests-"))
 atexit.register(shutil.rmtree, _SESSION_TMP, True)
@@ -35,6 +47,104 @@ import pytest_asyncio  # noqa: F401
 from briefdesk import paths, settings_env
 from briefdesk.config import Settings
 from briefdesk.db import init_schema
+
+
+class _RagStorageClock:
+    """只推进索引截止时间；真实事件循环与 SQLite worker 仍正常运行。
+
+    正常收尾不因机器负载耗尽预算；超时用例先确认等待已注册，再推进到截止时间。
+    外层 wait_for 仅防止握手协议失效，不作为被测超时的触发器。
+    """
+
+    REAL_TIMEOUT_SECONDS = 30.0
+
+    def __init__(self):
+        self.now = 0.0
+        self.wait_started = asyncio.Queue()
+        self.close_started = asyncio.Queue()
+        self._wait_timers = {}
+        self._close_timers = {}
+        self._wait = asyncio.wait
+        self._timeout = asyncio.timeout
+        self._loop = asyncio.get_running_loop()
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    def get_running_loop(self):
+        return SimpleNamespace(time=lambda: self.now)
+
+    def advance_to(self, deadline):
+        assert deadline >= self.now
+        self.now = deadline
+        for timer, expires_at in tuple(self._wait_timers.items()):
+            if expires_at <= self.now and not timer.done():
+                timer.set_result(None)
+        for timer, expires_at in tuple(self._close_timers.items()):
+            if expires_at <= self.now and not timer.expired():
+                timer.reschedule(self._loop.time())
+
+    async def wait(self, tasks, *, timeout):
+        tasks = set(tasks)
+        remaining = set(tasks)
+        expiration = self._loop.create_future()
+        deadline = self.now + timeout
+        self._wait_timers[expiration] = deadline
+        self.wait_started.put_nowait(deadline)
+        if timeout <= 0:
+            expiration.set_result(None)
+        real_deadline = self._loop.time() + self.REAL_TIMEOUT_SECONDS
+        try:
+            while remaining and not expiration.done():
+                finished, _ = await self._wait(
+                    remaining | {expiration}, return_when=asyncio.FIRST_COMPLETED,
+                    timeout=max(0.0, real_deadline - self._loop.time()),
+                )
+                if not finished:
+                    raise RuntimeError("虚拟时钟未推进，真实兜底超时：asyncio.wait")
+                remaining.difference_update(finished)
+            finished = {task for task in tasks if task.done()}
+            return finished, tasks - finished
+        finally:
+            self._wait_timers.pop(expiration)
+            expiration.cancel()
+
+    @asynccontextmanager
+    async def timeout(self, seconds):
+        deadline = self.now + seconds
+        try:
+            async with self._timeout(self.REAL_TIMEOUT_SECONDS) as timer:
+                self._close_timers[timer] = deadline
+                self.close_started.put_nowait(deadline)
+                try:
+                    yield timer
+                finally:
+                    self._close_timers.pop(timer)
+        except TimeoutError as failure:
+            if timer.expired() and self.now < deadline:
+                raise RuntimeError("虚拟时钟未推进，真实兜底超时：asyncio.timeout") from failure
+            raise
+
+
+@pytest.fixture
+async def rag_storage_clock(monkeypatch):
+    from briefdesk.plugins.rag import storage
+
+    clock = _RagStorageClock()
+    monkeypatch.setattr(storage, "asyncio", clock)
+    yield clock
+    assert not clock._wait_timers
+    assert not clock._close_timers
+
+
+@pytest.fixture
+def fast_pseudonymizer(tmp_path, monkeypatch):
+    """非窗口语义用例使用独立注册表，避免每个新身份等待默认合并窗口。"""
+    from briefdesk import pseudonym
+
+    instance = pseudonym.Pseudonymizer(tmp_path / "pseudonym", flush_window=0.0)
+    monkeypatch.setattr(pseudonym, "get_pseudonymizer", lambda: instance)
+    return instance
 
 
 @pytest.fixture(autouse=True)
@@ -79,7 +189,7 @@ def temp_db(tmp_path):
 
     返回路径而非连接——需要真实文件库的用例（关闭门闩、备份/恢复、WAL）
     都要求自己按各自口径建连接（部分还需同一文件的两条连接）；生命周期
-    由 pytest 的 tmp_path 托管，无需用例关闭连接。
+    路径由 pytest 的 tmp_path 托管；实际连接与 worker 必须由使用方关闭。
     """
     return str(tmp_path / "briefdesk-test.sqlite")
 
@@ -95,3 +205,181 @@ def fake_embed_provider():
         return provider
 
     return _make
+
+
+_HANG_DUMP_HANDLES: dict[str, TextIO] = {}
+_CLEANUP_TIMEOUT_SECONDS = 10.0
+_CANCEL_TIMEOUT_SECONDS = 1.0
+_REAL_ASYNCIO_WAIT = asyncio.wait
+_TEST_LOOPS: WeakSet[asyncio.AbstractEventLoop] = WeakSet()
+
+
+_TEST_TIMEOUT_SECONDS = float(os.environ.get("BRIEFDESK_TEST_TIMEOUT_SECONDS", "0") or "0")
+_WATCHDOG_DEADLINE_KEY = pytest.StashKey[float]()
+
+
+def _hang_dump_stream():
+    """栈写到独立文件：pytest 的 fd 级捕获会吞掉 stderr 里的 dump。
+
+    CI 用 BRIEFDESK_HANG_DUMP 指定路径，并由一个 always() 步骤回显；未指定时
+    退回默认 stderr，本地行为不变。
+    """
+    path = os.environ.get("BRIEFDESK_HANG_DUMP", "")
+    if not path:
+        return None
+    stream = _HANG_DUMP_HANDLES.get(path)
+    if stream is None or stream.closed:
+        # 句柄必须活到 faulthandler 真正写栈那一刻，不能用 with 关掉。
+        stream = open(  # noqa: SIM115
+            path, "a", encoding="utf-8", buffering=1
+        )
+        _HANG_DUMP_HANDLES[path] = stream
+    return stream
+
+
+def pytest_sessionfinish():
+    for stream in _HANG_DUMP_HANDLES.values():
+        stream.close()
+    _HANG_DUMP_HANDLES.clear()
+
+
+def _dump_pending_tasks(reason):
+    stream = _hang_dump_stream() or sys.stderr
+    print(f"\nasyncio 未完成任务：{reason}", file=stream)
+    tasks = {task for loop in tuple(_TEST_LOOPS) if not loop.is_closed()
+             for task in asyncio.all_tasks(loop) if not task.done()}
+    for task in sorted(tasks, key=lambda pending: pending.get_name()):
+        print(repr(task), file=stream)
+        frames = task.get_stack()
+        coroutines = [task.get_coro()]
+        seen = set()
+        while coroutines:
+            coroutine = coroutines.pop()
+            if coroutine is None or id(coroutine) in seen:
+                continue
+            seen.add(id(coroutine))
+            frame = getattr(coroutine, "cr_frame", None) or getattr(coroutine, "ag_frame", None)
+            if frame is not None:
+                if frame not in frames:
+                    frames.append(frame)
+                generator = frame.f_locals.get("generator")
+                if inspect.isasyncgen(generator):
+                    coroutines.append(generator)
+            coroutines.append(
+                getattr(coroutine, "cr_await", None)
+                or getattr(coroutine, "ag_await", None)
+                or getattr(coroutine, "gi_yieldfrom", None)
+            )
+        for frame in frames:
+            traceback.print_stack(frame, limit=1, file=stream)
+    stream.flush()
+    return tasks
+
+
+async def _bounded_cleanup(awaitable, *, label, baseline=None, timeout=None):
+    task = asyncio.ensure_future(awaitable)
+    loop = task.get_loop()
+    _TEST_LOOPS.add(loop)
+    if isinstance(task, asyncio.Task) and task is not awaitable:
+        task.set_name(label)
+    limit = _CLEANUP_TIMEOUT_SECONDS if timeout is None else timeout
+    _, pending = await _REAL_ASYNCIO_WAIT({task}, timeout=limit)
+    if not pending:
+        return task.result()
+    unfinished = _dump_pending_tasks(f"{label} 清理超时（{limit} 秒）")
+    owned = pending | (
+        {unfinished_task for unfinished_task in unfinished
+         if unfinished_task.get_loop() is loop and unfinished_task not in baseline}
+        if baseline is not None else set()
+    )
+    owned.discard(asyncio.current_task())
+    names = ", ".join(repr(unfinished_task) for unfinished_task in unfinished)
+    for unfinished_task in owned:
+        unfinished_task.cancel(f"{label} 清理超时")
+    _, stubborn = await _REAL_ASYNCIO_WAIT(owned, timeout=_CANCEL_TIMEOUT_SECONDS)
+    if stubborn:
+        _dump_pending_tasks(f"{label} 取消确认超时")
+    for finished_task in owned - stubborn:
+        if not finished_task.cancelled():
+            finished_task.exception()
+    raise RuntimeError(f"{label} 清理超时；未完成任务：{names}")
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_fixture_setup(fixturedef, request):
+    original = fixturedef.func
+    if not inspect.isasyncgenfunction(original):
+        result = yield
+        if isinstance(result, asyncio.Runner):
+            _TEST_LOOPS.add(result.get_loop())
+        return result
+    fixture_function = original.__func__ if inspect.ismethod(original) else original
+
+    @wraps(original)
+    async def bounded_fixture(*args, **kwargs):
+        generator = fixture_function(*args, **kwargs)
+        _TEST_LOOPS.add(asyncio.get_running_loop())
+        baseline = set(asyncio.all_tasks())
+        yield await anext(generator)
+
+        async def finish():
+            try:
+                await anext(generator)
+            except StopAsyncIteration:
+                return
+            raise RuntimeError("异步夹具只能 yield 一次")
+
+        await _bounded_cleanup(
+            finish(), label=f"夹具 {original.__qualname__} finalizer", baseline=baseline,
+        )
+
+    fixturedef.func = (
+        bounded_fixture.__get__(original.__self__) if inspect.ismethod(original) else bounded_fixture
+    )
+    try:
+        return (yield)
+    finally:
+        fixturedef.func = original
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_protocol(item, nextitem):
+    """按用例武装看门狗：超时就打印全线程栈并退出。
+
+    为什么用环境变量控制而不默认开启：本地偶发长用例不必被打断，而 CI 上
+    停滞会吃掉整个 job 的预算、只留下「被取消」这一条信息。看门狗把那种
+    结局换成「指名到用例 + 全线程栈」的失败，才有东西可查。
+    """
+    timer = None
+    if _TEST_TIMEOUT_SECONDS > 0:
+        item.stash[_WATCHDOG_DEADLINE_KEY] = time.monotonic() + _TEST_TIMEOUT_SECONDS
+        timer = Timer(
+            max(0, _TEST_TIMEOUT_SECONDS - 0.05), _dump_pending_tasks,
+            args=(f"看门狗：{getattr(item, 'nodeid', '<unknown>')}",),
+        )
+        timer.daemon = True
+        timer.start()
+        faulthandler.dump_traceback_later(
+            _TEST_TIMEOUT_SECONDS, exit=True, file=_hang_dump_stream()
+        )
+    try:
+        return (yield)
+    finally:
+        if _TEST_TIMEOUT_SECONDS > 0:
+            faulthandler.cancel_dump_traceback_later()
+            del item.stash[_WATCHDOG_DEADLINE_KEY]
+        if timer is not None:
+            timer.cancel()
+            timer.join(timeout=_CANCEL_TIMEOUT_SECONDS)
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_exception_interact(node, call, report):
+    try:
+        return (yield)
+    finally:
+        deadline = node.stash.get(_WATCHDOG_DEADLINE_KEY, None)
+        if deadline is not None:
+            faulthandler.dump_traceback_later(
+                max(0.001, deadline - time.monotonic()), exit=True, file=_hang_dump_stream(),
+            )

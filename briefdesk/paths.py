@@ -7,6 +7,7 @@
 测试与冒烟脚本都无法把数据/缓存重定向到临时目录，写入点也会绕过隔离断言。
 """
 
+import hashlib
 import logging
 import os
 import tomllib
@@ -25,6 +26,21 @@ from platformdirs import (
 logger = logging.getLogger(__name__)
 
 APP_NAME = "briefdesk"
+
+
+def rag_database_key(db_path: str | os.PathLike[str]) -> str:
+    """按核心库的规范化绝对路径标识索引与意图清单。"""
+    identity = os.path.normcase(os.path.realpath(db_path))
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+
+
+def rag_index_dir(
+    db_path: str | os.PathLike[str],
+    *, data_root: str | os.PathLike[str] | None = None,
+) -> Path:
+    """索引目录与清单共用库键；覆盖根在调用时锚定为绝对路径。"""
+    root = Path(data_root) if data_root is not None else user_data_dir()
+    return (root / "rag" / rag_database_key(db_path)).absolute()
 
 
 def user_config_dir() -> Path:

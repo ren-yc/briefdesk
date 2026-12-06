@@ -11,9 +11,8 @@
 
 作用域语义（隐私边界，见 architecture.md）：启用会话恒为前提；
 RAG_GROUP_ONLY（默认开）进一步限定群聊——停用会话即时不可问出。
-rag 五表（chunks/embeddings/fts/meta/skipped）是 raw_messages 的派生索引；向量表
-走专用连接（get_embed_db 同款隔离约定），脏行删除不与主连接上的管道事务
-互相提交；共享连接上的写统一持 db.get_embed_lock()/pipeline 存储锁。
+RAG 五表与 FTS 影子表同属独立索引库；核心事实只读，索引写入由单元事务发布。
+核心锁只能在索引锁之前获取，取消未能确认终态时隔离整条索引连接。
 """
 
 from __future__ import annotations
@@ -33,16 +32,13 @@ from briefdesk import ai_ports
 from briefdesk.config import config
 from briefdesk.db import (
     get_db,
-    get_embed_db,
-    get_embed_lock,
-    mark_embed_connection_unresolved,
     storage_lock,
 )
 from briefdesk.masking import PLACEHOLDER_ONLY_RE
 from briefdesk.plugins.rag.config import RagSettings
 from briefdesk.plugins.rag.db import (
     ChunkRow,
-    ChunkWriteOutcomeUnknownError,
+    backfill_candidates,
     clear_skipped,
     delete_chunks,
     ensure_fts,
@@ -55,13 +51,15 @@ from briefdesk.plugins.rag.db import (
     get_meta,
     mark_skipped,
     parse_embedding_rows,
-    scope_sql,
+    skipped_recheck_candidates,
+    skipped_recheck_keys,
     sync_fts,
     upsert_chunks,
     upsert_embeddings,
 )
 from briefdesk.plugins.rag.journal import JournalIOError, JournalLease, RagJournal
 from briefdesk.plugins.rag.prompts import EvidenceNames, build_answer_prompt
+from briefdesk.plugins.rag.storage import RagStorage
 from briefdesk.pseudonym import (
     NameContext,
     PseudonymError,
@@ -77,7 +75,6 @@ _RRF_K = 60  # RRF 平滑常数（论文默认，抑制单路名次噪声）
 _VEC_MIN_COS = 0.05  # 向量路最低余弦：低于此视为噪声不入融合
 _EMBED_FAIL_BACKOFF_BASE = 60.0  # 回填失败退避基数（秒）
 _EMBED_FAIL_BACKOFF_CAP = 600.0  # 退避封顶（秒）
-_EMBED_SETTLEMENT_TIMEOUT = 5.0
 _SKIPPED_RECHECK_BUDGET = 200
 _INDEX_KEYS_CHUNK = 400
 
@@ -166,7 +163,7 @@ class RagEngine:
         self,
         settings: RagSettings,
         db_factory: Callable[[], Awaitable[aiosqlite.Connection]] | None = None,
-        embed_factory: Callable[[], Awaitable[aiosqlite.Connection]] | None = None,
+        storage: RagStorage | None = None,
         journal: RagJournal | None = None,
     ) -> None:
         self.settings = settings
@@ -177,9 +174,10 @@ class RagEngine:
         # 释放租约失败时保留对象，下一轮先补释放，避免「清单已空」把连接级
         # 故障直接改写成 ready：租约文件还在磁盘上，别的进程仍会被挡住。
         self._lease_release_pending: JournalLease | None = None
-        # 生产用核心连接单例；测试注入内存库工厂（签名兼容 get_db/get_embed_db）
+        # 核心事实只读；索引存储独立管理连接与生命周期。
         self._db_factory = db_factory or (lambda: get_db())
-        self._embed_factory = embed_factory or (lambda: get_embed_db())
+        self.storage = storage
+        self._closed = False
         # FTS 可用性惰性探测结果（None=未探测；False=纯向量模式）
         self._fts_enabled: bool | None = None
         self._schema_ready = False
@@ -190,8 +188,7 @@ class RagEngine:
         self._vec_watermark = ""
         self._vec_count_seen = 0
         self._vec_full_retry = False
-        # 退役表示清理事务无法确认收尾，继续读共享连接会发布未决删除；
-        # 清缓存或 teardown 不能恢复它，共享连接不可假定安全，必须重启应用。
+        # 退役状态不可逆；缓存清空或关闭不能恢复未决索引连接。
         self._embed_settle_failed = False
         self._vec_invalidations = 0
         self._vec_applied_invalidations = 0
@@ -225,58 +222,52 @@ class RagEngine:
 
     @property
     def embed_settlement_failed(self) -> bool:
-        """退役标志：坏向量清理结算失败后共享嵌入连接不可假定安全。
+        """索引整条连接的隔离状态，绝不污染核心去重连接。"""
+        return self._closed or self._embed_settle_failed or bool(
+            self.storage and (self.storage.is_quarantined or self.storage.is_closed)
+        )
 
-        只读给路由层做可见性（状态接口报不可用、问答与索引维护停止），
-        恢复方式是重启应用而不是原地清标志。
-        """
-
-        return self._embed_settle_failed
+    @property
+    def status_snapshot(self) -> dict[str, object]:
+        if self.storage is not None:
+            return self.storage.status_snapshot
+        return {"rag_chunks": 0, "rag_chunk_embeddings": 0, "fts_tokenizer": ""}
 
     def _raise_if_retired(self) -> None:
-        """退役后拒绝共享嵌入连接上的读写，连接状态尚未确认。
-
-        调用点覆盖缓存刷新、孤儿对账与回填：只挡路由层挡不住维护循环，
-        它同样在这条连接上删除并提交，会把未决删除发布出去。连接级标记
-        由退役时置位，去重等其它使用者的写入与读取也一并失败关闭。
-        """
-
-        if self._embed_settle_failed:
-            raise RuntimeError(
-                "RAG 引擎已退役：坏向量清理事务收尾失败，"
-                "共享嵌入连接不可假定安全，请重启应用"
-            )
+        if self.embed_settlement_failed:
+            raise RuntimeError("RAG 索引连接已隔离，请重启应用")
+        if self.storage is not None:
+            self.storage.require_usable()
 
     async def teardown(self) -> None:
-        self._vec_entries.clear()
-        self._vec_count_seen = 0
-        self._vec_watermark = ""
-        self._vec_full_retry = False
-        self._matrix = None
-        self._matrix_keys = []
-        self._matrix_chunks = []
+        self._closed = True
+        try:
+            if self.storage is not None:
+                await self.storage.close()
+        finally:
+            self._vec_cache_clear()
+            self._vec_full_retry = False
 
-    async def _ensure_db_ready(self) -> aiosqlite.Connection:
-        db = await self._db_factory()
+    async def _ensure_db_ready(self) -> None:
+        self._raise_if_retired()
+        if self.storage is None:
+            self.storage = RagStorage(config.db_path)
         if not self._schema_ready:
-            # 并发首次调用会交错迁移与提交；锁内复查，避免等待者重复迁移。
+            core = await self._db_factory()
             async with self._schema_lock:
                 if not self._schema_ready:
-                    await ensure_rag_schema(db)
-                    self._fts_enabled = await ensure_fts(db)
-                    if not self._fts_enabled:
+                    facts = await fetch_all(core, "SELECT source, msg_id, sender_id FROM raw_messages")
+                    sender_ids = {(row["source"], row["msg_id"]): row["sender_id"] or "" for row in facts}
+                    async with self.storage.transaction() as index:
+                        await ensure_rag_schema(index, sender_ids)
+                        enabled = await ensure_fts(index)
+                    self._fts_enabled = enabled
+                    if not enabled:
                         logger.warning("rag: FTS 不可用，降级纯向量检索")
                     self._schema_ready = True
-        return db
 
     async def prepare(self) -> None:
-        """装配期预热入口（唯一）：建 rag 表 + FTS 探测，提前到 activate。
-
-        调用方必须持 storage_lock（rag 插件在 activate 中锁内调用）——否则
-        首次建表 + set_meta 的 commit 发生在锁外，违反锁纪律。不承担连接
-        关闭责任：生产 _db_factory 即 get_db() 的模块级共享单例，全仓无人
-        关闭该连接；在此关闭会破坏单例（后续 run/ask 拿到已关连接）。
-        """
+        """持核心存储锁装配索引表；不初始化或提交核心库，关闭由引擎负责。"""
         await self._ensure_db_ready()
 
     @staticmethod
@@ -302,40 +293,13 @@ class RagEngine:
     # ------------------------------------------------------------ 索引路径 --
 
     async def _persist_chunks(
-        self,
-        db: aiosqlite.Connection,
-        rows: list[ChunkRow],
-        emb_items: list[tuple[str, str]],
-        emb_vecs: list[list[float]],
-        model: str,
-        *,
-        sender_id_fill_only: bool = False,
-        clear_skipped: bool = True,
+        self, rows: list[ChunkRow], emb_items: list[tuple[str, str]],
+        emb_vecs: list[list[float]], model: str, *,
+        sender_id_fill_only: bool = False, clear_skipped: bool = True,
+        skipped_keys: list[tuple[str, str]] | None = None,
+        unindexable_chunk_keys: list[tuple[str, str]] | None = None,
     ) -> bool:
-        """落库唯一出口：chunks → FTS 同步 → 向量（专用连接）。
-
-        实时批次与历史回填共用本方法，令「入了 chunks 却漏同步 FTS」在成功
-        路径上不可能发生；chunk 写入与 FTS 同步之间被取消仍可能缺 FTS 行。
-        写前记录进程外意图，三处提交成功才确认已写向量的键；未完成的键
-        由启动恢复重新嵌入后补齐，避免 raw 被删或仅 FTS 缺失时反连接无法发现。
-        model 由调用方传入而非在此现取：回填的反连接谓词已按某个 model 值筛过
-        行，落库必须写同一个值，否则下一轮又把这批选回来（空转死循环）。
-        返回是否写入了向量，供调用方决定要不要触发自愈回填。
-
-        chunk 写入成功、本批回滚已确认或事务已结束时才收尾；回滚未获确认且
-        事务仍打开时保留登记，否则提交前快照会确认随后才发布的身份更新。
-
-        连接纪律：调用方持有 storage_lock 与否由调用路径决定（run 在管道锁内、
-        backfill_step 自行持锁）；本方法对共享 embed 连接的写统一持
-        db.get_embed_lock()——dedup 的向量落库共用同一条连接，语句级互斥
-        防止一方的 commit 把另一方未完成的批量写入提前提交。
-
-        退役后本方法只跳过向量：共享嵌入连接状态未确认，继续写可能把未决删除
-        一并提交；但 chunks 与 FTS 必须照常落库，因为 raw_messages 存的是 OCR
-        之前的文本，丢掉这批写入会让纯图片消息在重启后只剩占位符可索引。
-        跳过向量不会形成无退避的重跑，回填在退役态直接拒绝（见 backfill_step），
-        缺失向量由重启后的回填补齐。
-        """
+        """先持久化意图，再把 chunk、FTS 与向量作为一个索引单元发布。"""
         keys = [(row.source, row.msg_id) for row in rows]
         if keys and self._journal is not None:
             try:
@@ -344,58 +308,35 @@ class RagEngine:
                 logger.exception("rag: 意图清单写入失败，跳过本批索引写入")
                 self.last_cycle_embed_failed = True
                 return False
-        # 缓存成员关系既不能证明行是全新的，也不能证明 SQL 中尚无此行；
-        # 按缓存状态筛选只是猜缓存没有的答案，每种猜法都会留下缺口。
-        # 水位之上的 embedding 已提交但尚未缓存时，元数据更新可与刷新交错，
-        # 让刷新安装提交前身份并越过其水位，后续增量读取永不再访该行。
-        # 所有非空批次都在提交前登记世代及未收尾写入，不等刷新锁。
-        # 写入活跃时，每个后续刷新都全量重读；脏状态合并为每次刷新一次，
-        # 而非每个批次一次，以此换取写入命运确定后的下次刷新不再服务旧身份。
-        # 回滚成功即已丢弃本批，RELEASE 失败不改命运；事务已结束也不能再晚发布。
-        # 回滚失败且事务仍打开才保留登记，否则提交前快照可能确认尚未发布的世代。
+        self._raise_if_retired()
+        await self._ensure_db_ready()
+        assert self.storage is not None
         registered = bool(rows)
         if registered:
             self._vec_invalidations += 1
             self._vec_unsettled_writes += 1
-        outcome_known = True
         try:
-            await upsert_chunks(
-                db, rows, sender_id_fill_only=sender_id_fill_only, clear_skipped=clear_skipped
-            )
-        except ChunkWriteOutcomeUnknownError:
-            outcome_known = False
-            raise
+            async with self.storage.transaction() as index:
+                await self._drop_unindexable_chunks(index, unindexable_chunk_keys or [])
+                await mark_skipped(index, skipped_keys or [])
+                await upsert_chunks(index, rows, sender_id_fill_only=sender_id_fill_only,
+                                    clear_skipped=clear_skipped)
+                if self._fts_enabled:
+                    await sync_fts(index, rows)
+                if emb_items:
+                    await upsert_embeddings(
+                        index, emb_items, emb_vecs, model,
+                        datetime.now(UTC).isoformat(timespec="seconds"),
+                    )
         finally:
-            if registered and outcome_known:
+            if registered and not self.storage.is_quarantined:
                 self._vec_unsettled_writes -= 1
-        if self._fts_enabled:
-            await sync_fts(db, rows)
-        if not emb_items:
-            return False
-        if self._embed_settle_failed:
-            # 退役后不碰共享连接，但富化文本必须落库：raw 存的是 OCR 前的
-            # 文本，这里跳过 chunks 会让纯图片消息在重启后只剩占位符可索引。
-            logger.warning(
-                "rag: 引擎已退役，本批 %d 条向量留待重启后回填", len(emb_items)
-            )
-            return False
-        now_iso = datetime.now(UTC).isoformat(timespec="seconds")
-        edb = await self._embed_factory()
-        async with get_embed_lock():
-            # 等锁期间可能刚退役：拿到锁不等于连接已收尾
-            if self._embed_settle_failed:
-                logger.warning(
-                    "rag: 等待嵌入锁期间引擎退役，本批 %d 条向量留待回填",
-                    len(emb_items),
-                )
-                return False
-            await upsert_embeddings(edb, emb_items, emb_vecs, model, now_iso)
-        if self._journal is not None and not self._embed_settle_failed:
+        if emb_items and self._journal is not None:
             try:
                 self._journal.ack(emb_items)
             except JournalIOError:
                 logger.warning("rag: 意图清单确认失败，保留本批键等待恢复", exc_info=True)
-        return True
+        return bool(emb_items)
 
     async def _pending_content(
         self, db: aiosqlite.Connection, key: tuple[str, str],
@@ -403,7 +344,9 @@ class RagEngine:
     ) -> tuple[ChunkRow | None, bool]:
         source, msg_id = key
         raw = await fetch_one(db, "SELECT * FROM raw_messages WHERE source=? AND msg_id=?", key)
-        chunk = await fetch_one(db, "SELECT * FROM rag_chunks WHERE source=? AND msg_id=?", key)
+        assert self.storage is not None
+        async with self.storage.read() as index:
+            chunk = await fetch_one(index, "SELECT * FROM rag_chunks WHERE source=? AND msg_id=?", key)
         archive = await fetch_one(db, "SELECT content FROM enriched_messages WHERE source=? AND msg_id=?", key)
         content = _pick_backfill_content(
             archive["content"] if archive is not None else "",
@@ -427,26 +370,22 @@ class RagEngine:
             msg_time=raw["timestamp"] if raw is not None else chunk["msg_time"] if chunk is not None else 0,
         ), hosted
 
-    async def _delete_pending_indexes(
-        self, db: aiosqlite.Connection, keys: list[tuple[str, str]],
-    ) -> None:
+    async def _delete_pending_indexes(self, keys: list[tuple[str, str]]) -> None:
         if not keys:
             return
+        self._raise_if_retired()
+        assert self.storage is not None
         self._vec_invalidations += 1
-        await delete_chunks(db, keys)
-        if self._fts_enabled:
-            cursor = await db.executemany("DELETE FROM rag_fts WHERE source=? AND msg_id=?", keys)
-            await cursor.close()
-            await db.commit()
-        async with get_embed_lock():
-            self._raise_if_retired()
-            edb = await self._embed_factory()
-            cursor = await edb.executemany(
+        async with self.storage.transaction() as index:
+            await delete_chunks(index, keys)
+            if self._fts_enabled:
+                cursor = await index.executemany("DELETE FROM rag_fts WHERE source=? AND msg_id=?", keys)
+                await cursor.close()
+            cursor = await index.executemany(
                 "DELETE FROM rag_chunk_embeddings WHERE source=? AND msg_id=?", keys,
             )
             await cursor.close()
-            await edb.commit()
-        await clear_skipped(db, keys)
+            await clear_skipped(index, keys)
 
     async def recover_pending(self) -> None:
         """恢复待办键时一律重嵌入：旧向量无法证明与当前正文同版本。"""
@@ -481,7 +420,8 @@ class RagEngine:
                     self.recovery_reason = "其他进程正在恢复"
                     return
                 async with storage_lock:
-                    db = await self._ensure_db_ready()
+                    await self._ensure_db_ready()
+                    db = await self._db_factory()
                 model = ai_ports.embed_model_name()
                 for start in range(0, len(pending), self.settings.backfill_batch):
                     keys = [entry[:2] for entry in pending[start:start + self.settings.backfill_batch]]
@@ -512,11 +452,11 @@ class RagEngine:
                             elif key in snapshots and current.content == snapshots[key][0].content:
                                 current_rows.append(current)
                                 current_vectors.append(snapshots[key][1])
-                        await self._delete_pending_indexes(db, dropped)
+                        await self._delete_pending_indexes(dropped)
                         if dropped:
                             self._journal.ack(dropped)
                         if current_rows and not await self._persist_chunks(
-                            db, current_rows, [(row.source, row.msg_id) for row in current_rows],
+                            current_rows, [(row.source, row.msg_id) for row in current_rows],
                             current_vectors, model, sender_id_fill_only=True, clear_skipped=True,
                         ):
                             raise RuntimeError("恢复索引写入未完成")
@@ -569,7 +509,7 @@ class RagEngine:
     async def run(self, batch: BatchContext) -> None:
         """锁内落库：纯 SQLite 操作，禁止任何网络调用。"""
 
-        db = await self._ensure_db_ready()
+        db = await self._db_factory()
         allowed = await self._allowed_sessions(db, self.settings.group_only, None)
         item_map = {(r.msg.source, r.msg.msg_id): r.item_id for r in batch.inserted}
         rows: list[ChunkRow] = []
@@ -599,7 +539,7 @@ class RagEngine:
                 emb_vecs.append(vec)
         if not rows:
             return
-        embedded = await self._persist_chunks(db, rows, emb_items, emb_vecs, model)
+        embedded = await self._persist_chunks(rows, emb_items, emb_vecs, model)
         # 内容已入索引但零向量：嵌入能力在而预嵌入没发生 → 自愈踢一次
         if (
             not embedded
@@ -622,7 +562,7 @@ class RagEngine:
         0 关闭，-1 全量。last_cycle_embed_failed 供维护循环做失败退避。
 
         写路径持 pipeline 存储锁（本方法运行于维护循环、不在锁内）：
-        chunks/FTS/skipped 落主连接，不变量见 db.storage_lock 的权威论证；
+        核心事实在索引锁外读取，chunks/FTS/skipped 落独立索引单元；
         嵌入（网络）在锁外。
         """
 
@@ -631,43 +571,47 @@ class RagEngine:
         # 无退避的重复消费；重启后由首轮回填补齐。
         self._raise_if_retired()
         # 先建表再判 days=0：维护循环在全新库上也要能安全空转（GC/预热依赖表）
-        db = await self._ensure_db_ready()
+        await self._ensure_db_ready()
         if self.settings.backfill_days == 0:
             return 0
         model = ai_ports.embed_model_name()
-        # 作用域谓词与检索侧共用单源（这里过滤 raw_messages，别名 r）；
-        # NOT EXISTS 排除已登记 skipped 的无 chunk 占位符行——这些消息持续
-        # 满足反连接却永远不被消费，不排除会每轮占满预算窗口，令更早的
-        # 真实消息饿死
-        scope, scope_params = scope_sql(self.settings.group_only, alias="r")
-        # 只按来源优先会让一次 OCR 失败的档案遮蔽更早成功写入的 chunk 正文，
-        # 把可索引行误判为占位符；三个来源分别读取，按可索引性择优。
-        sql = (
-            "SELECT r.source, r.msg_id, r.session_id, r.group_name, "
-            "r.sender_name, r.sender_id, r.timestamp AS msg_time, "
-            "a.content AS archived_content, c.content AS chunk_content, "
-            "r.content AS raw_content "
-            "FROM raw_messages r "
-            "LEFT JOIN enriched_messages a ON a.source = r.source AND a.msg_id = r.msg_id "
-            "LEFT JOIN rag_chunks c ON c.source = r.source AND c.msg_id = r.msg_id "
-            "LEFT JOIN rag_chunk_embeddings e ON e.source = r.source "
-            "AND e.msg_id = r.msg_id "
-            "WHERE (c.msg_id IS NULL OR e.msg_id IS NULL OR e.model <> ?)"
-            " AND (trim(COALESCE(a.content, ''), ' ' || char(9)) <> ''"
-            " OR trim(COALESCE(c.content, ''), ' ' || char(9)) <> ''"
-            " OR trim(COALESCE(r.content, ''), ' ' || char(9)) <> '')"
-            " AND NOT EXISTS (SELECT 1 FROM rag_skipped k "
-            "WHERE k.source = r.source AND k.msg_id = r.msg_id)"
-            + scope
-        )
-        # 绑定顺序须随 SQL 文本顺序：model → scope（当前无参）→ 窗口 → LIMIT
-        params: list[object] = [model, *scope_params]
-        if self.settings.backfill_days > 0:
-            sql += " AND r.timestamp >= ?"
-            params.append(now_ts - self.settings.backfill_days * 86400)
-        sql += " ORDER BY r.timestamp DESC LIMIT ?"
-        params.append(self.settings.backfill_budget_per_cycle)
-        raw_rows = await fetch_all(db, sql, params)
+        assert self.storage is not None
+        raw_rows: list[dict] = []
+        after: tuple[int, str, str] | None = None
+        budget = self.settings.backfill_budget_per_cycle
+        while len(raw_rows) < budget:
+            async with storage_lock:
+                self._raise_if_retired()
+                core = await self._db_factory()
+                allowed = await self._allowed_sessions(core, self.settings.group_only, None)
+                sql = "SELECT source,msg_id,session_id,timestamp FROM raw_messages WHERE 1=1"
+                params: list[object] = []
+                if self.settings.backfill_days > 0:
+                    sql += " AND timestamp >= ?"
+                    params.append(now_ts - self.settings.backfill_days * 86400)
+                if after is not None:
+                    sql += " AND (timestamp < ? OR (timestamp = ? AND (source,msg_id) > (?,?)))"
+                    params.extend((after[0], *after))
+                facts = [dict(row) for row in await fetch_all(
+                    core, sql + " ORDER BY timestamp DESC,source,msg_id LIMIT ?", [*params, _INDEX_KEYS_CHUNK],
+                )]
+                if not facts:
+                    break
+                async with self.storage.read() as db:
+                    candidates = await backfill_candidates(db, facts, model, allowed, len(facts))
+                start = 0
+                while start < len(candidates) and len(raw_rows) < budget:
+                    batch = candidates[start:start + budget - len(raw_rows)]
+                    bodies = await self._backfill_bodies(core, batch)
+                    raw_rows.extend(row for row in bodies if any(
+                        (row[field] or "").strip(" \t")
+                        for field in ("archived_content", "chunk_content", "raw_content")
+                    ))
+                    start += len(batch)
+                after = (facts[-1]["timestamp"], facts[-1]["source"], facts[-1]["msg_id"])
+            if len(facts) < _INDEX_KEYS_CHUNK:
+                break
+            await asyncio.sleep(0)
         rows: list[ChunkRow] = []
         skipped_keys: list[tuple[str, str]] = []
         unindexable_chunk_keys: list[tuple[str, str]] = []
@@ -682,7 +626,7 @@ class RagEngine:
                     source=raw_row["source"], msg_id=raw_row["msg_id"],
                     session_id=raw_row["session_id"], group_name=raw_row["group_name"],
                     sender_name=raw_row["sender_name"], msg_time=raw_row["msg_time"],
-                    content=content, sender_id=raw_row["sender_id"],
+                    content=content, sender_id=raw_row["sender_id"], item_id=raw_row["item_id"],
                 ))
             else:
                 skipped_keys.append((raw_row["source"], raw_row["msg_id"]))
@@ -691,7 +635,7 @@ class RagEngine:
         # 无可索引正文的行登记 skipped（无 chunk 时出队，正文入索引即清账）。
         # 登记 commit 与落库同持存储锁，此处仅计算键。
         if not rows:
-            async with storage_lock:
+            async with storage_lock, self.storage.transaction() as db:
                 await self._drop_unindexable_chunks(db, unindexable_chunk_keys)
                 await mark_skipped(db, skipped_keys)
             return len(skipped_keys)
@@ -723,22 +667,40 @@ class RagEngine:
         # 其余行仍入 chunks（反连接下轮按缺向量重新选回）
         paired = min(len(vectors), len(rows))
         async with storage_lock:
-            await self._drop_unindexable_chunks(db, unindexable_chunk_keys)
-            if skipped_keys:
-                await mark_skipped(db, skipped_keys)
             await self._persist_chunks(
-                db,
                 rows,
                 [(r.source, r.msg_id) for r in rows[:paired]],
                 vectors[:paired],
                 model,
                 sender_id_fill_only=True,
+                skipped_keys=skipped_keys,
+                unindexable_chunk_keys=unindexable_chunk_keys,
             )
         self.last_cycle_embed_failed = failed or self.last_cycle_embed_failed
         logger.info("rag: 回填本轮处理 %d 条（含向量 %d 条）", len(rows), paired)
         return len(rows)
 
     # ------------------------------------------------------------ 维护循环 --
+
+    async def _backfill_bodies(self, core: aiosqlite.Connection, candidates: list[dict]) -> list[dict]:
+        if not candidates:
+            return []
+        placeholders = ", ".join("(?, ?)" for _ in candidates)
+        bodies = await fetch_all(
+            core, f"WITH candidate_keys(source,msg_id) AS (VALUES {placeholders}) "
+            "SELECT r.source,r.msg_id,r.session_id,r.group_name,r.sender_name,"
+            "r.sender_id,r.timestamp AS msg_time,a.content AS archived_content,"
+            "r.content AS raw_content,COALESCE(i.id,'') AS item_id "
+            "FROM candidate_keys k JOIN raw_messages r "
+            "ON r.source=k.source AND r.msg_id=k.msg_id "
+            "LEFT JOIN enriched_messages a "
+            "ON a.source=r.source AND a.msg_id=r.msg_id "
+            "LEFT JOIN items i ON i.source=r.source AND i.source_msg_id=r.msg_id",
+            [value for row in candidates for value in (row["source"], row["msg_id"])],
+        )
+        by_key = {(row["source"], row["msg_id"]): dict(row) for row in bodies}
+        return [{**by_key[(row["source"], row["msg_id"])], "chunk_content": row["chunk_content"]}
+                for row in candidates if (row["source"], row["msg_id"]) in by_key]
 
     async def _drop_unindexable_chunks(
         self, db: aiosqlite.Connection, keys: list[tuple[str, str]]
@@ -770,65 +732,62 @@ class RagEngine:
                     "DELETE FROM rag_fts WHERE source = ? AND msg_id = ?", dirty,
                 )
                 await cursor.close()
-                await db.commit()
             deleted += len(dirty)
         if deleted:
             logger.warning("rag: 回填清理不可索引的历史 chunk %d 行", deleted)
 
-    async def _recover_skipped_with_content(self, db: aiosqlite.Connection) -> int:
-        """限额复核无 chunk 的跳过登记，仅为可索引档案重新开放回填。"""
-
-        # 档案与 raw 相同的占位符不再取出，避免反复占用复核窗口；
-        # 与 raw 不同仍可能是占位符，删除前必须复用 _indexable 判定。
-        # 固定窗口会被不可索引的档案永久占满，按稳定键轮转才能复核后续候选。
-        sql = (
-            "SELECT k.source, k.msg_id, a.content FROM rag_skipped k "
-            "JOIN enriched_messages a ON a.source = k.source AND a.msg_id = k.msg_id "
-            "WHERE NOT EXISTS (SELECT 1 FROM rag_chunks c "
-            "WHERE c.source = k.source AND c.msg_id = k.msg_id) "
-            "AND trim(a.content) <> '' "
-            "AND trim(a.content) <> trim(COALESCE(("
-            "SELECT r.content FROM raw_messages r "
-            "WHERE r.source = k.source AND r.msg_id = k.msg_id), '')) "
-        )
-        params: list[object] = []
-        if self._skipped_recheck_cursor is not None:
-            sql += "AND (k.source, k.msg_id) > (?, ?) "
-            params.extend(self._skipped_recheck_cursor)
-        sql += "ORDER BY k.source, k.msg_id LIMIT ?"
-        params.append(_SKIPPED_RECHECK_BUDGET)
-        rows = await fetch_all(db, sql, params)
-        keys = [(row["source"], row["msg_id"]) for row in rows if _indexable(row["content"])]
-        await clear_skipped(db, keys)
-        self._skipped_recheck_cursor = (
-            (rows[-1]["source"], rows[-1]["msg_id"])
-            if len(rows) == _SKIPPED_RECHECK_BUDGET else None
-        )
-        return len(keys)
-
     async def maintenance_gc(self) -> int:
-        """孤儿对账：chunks/FTS 在主连接清，向量在专用连接清。
-
-        写库持 pipeline 存储锁 + 共享 embed 连接互斥锁（与 backfill_step
-        同一纪律；reindex 端点同样经此方法，锁语义单点收口）。存储锁的必要性：
-        主连接上的 DELETE+commit 若与管道/删除路径的隐式多语句事务交叉，
-        会把对方半程写入提前提交；embed 锁的必要性：
-        gc_orphans 直接在专用连接上写而不自持锁，互斥须由调用方给出。
-
-        退役后直接拒绝：对账同样在共享连接上删除并提交，未决删除可能随这次
-        提交一起发布；缺失的对账在重启后的首轮维护补齐。
-        """
-
+        """先在核心锁内取宿主事实，再获取索引锁完成同事务对账。"""
         self._raise_if_retired()
-        db = await self._db_factory()
-        edb = await self._embed_factory()
-        async with storage_lock, get_embed_lock():
-            # 等锁期间可能刚退役：拿到锁不等于连接已收尾
-            self._raise_if_retired()
-            removed = await gc_orphans(db, edb)
-            # 维护循环先排空回填再 GC；清账后下一维护周期会选中档案正文。
-            # 重启或实时 chunk 写入失败留下的跳过登记由此恢复，无须重处理消息。
-            recovered = await self._recover_skipped_with_content(db)
+        await self._ensure_db_ready()
+        assert self.storage is not None
+        async with storage_lock:
+            core = await self._db_factory()
+            raw_keys = {(row["source"], row["msg_id"])
+                        for row in await fetch_all(core, "SELECT source,msg_id FROM raw_messages")}
+            async with self.storage.transaction() as index:
+                self._raise_if_retired()
+                removed = await gc_orphans(index, raw_keys)
+        recovered = 0
+        checked = 0
+        while checked < _SKIPPED_RECHECK_BUDGET:
+            async with storage_lock:
+                self._raise_if_retired()
+                core = await self._db_factory()
+                async with self.storage.read() as index:
+                    pending = await skipped_recheck_keys(
+                        index, self._skipped_recheck_cursor, _INDEX_KEYS_CHUNK,
+                    )
+                if not pending:
+                    self._skipped_recheck_cursor = None
+                    break
+                placeholders = ", ".join("(?, ?)" for _ in pending)
+                archives = await fetch_all(
+                    core, "SELECT a.source,a.msg_id,a.content,COALESCE(r.content,'') AS raw_content "
+                    "FROM enriched_messages a LEFT JOIN raw_messages r "
+                    "ON a.source=r.source AND a.msg_id=r.msg_id "
+                    f"WHERE (a.source,a.msg_id) IN (VALUES {placeholders})",
+                    [value for key in pending for value in key],
+                )
+                contents = {(row["source"], row["msg_id"]): (row["content"], row["raw_content"])
+                            for row in archives}
+                async with self.storage.transaction() as index:
+                    self._raise_if_retired()
+                    rows = await skipped_recheck_candidates(
+                        index, contents, self._skipped_recheck_cursor, _SKIPPED_RECHECK_BUDGET - checked,
+                    )
+                    keys = [(row["source"], row["msg_id"]) for row in rows if _indexable(row["content"])]
+                    await clear_skipped(index, keys)
+                recovered += len(keys)
+                checked += len(rows)
+                self._skipped_recheck_cursor = (
+                    (rows[-1]["source"], rows[-1]["msg_id"])
+                    if checked == _SKIPPED_RECHECK_BUDGET else pending[-1]
+                )
+            if checked < _SKIPPED_RECHECK_BUDGET and len(pending) < _INDEX_KEYS_CHUNK:
+                self._skipped_recheck_cursor = None
+                break
+            await asyncio.sleep(0)
         if removed:
             logger.info("rag: GC 清理孤儿索引 %d 行", removed)
         if recovered:
@@ -896,20 +855,12 @@ class RagEngine:
             logger.info("rag: 嵌入模型切换 %s -> %s，重建向量缓存", self._vec_model, model)
             self._vec_cache_clear()
             self._vec_model = model
-        edb = await self._embed_factory()
-        # 共享 embed 连接上的读也持互斥锁：本方法结尾的 bad-key 删除会 commit，
-        # 不持锁的 commit 可能把 dedup 未完成的批量向量写入提前提交
-        async with get_embed_lock():
-            row = await fetch_one(
-                edb, "SELECT COUNT(*) AS c FROM rag_chunk_embeddings"
-            )
-            total = int(row["c"]) if row is not None else 0
-            if not force_full and total < self._vec_count_seen:
-                self._vec_cache_clear()  # 有删除（GC），水位失效，整表重建
-            raw_rows, max_created = await fetch_new_embeddings(
-                edb, model, "" if force_full else self._vec_watermark,
-                self.settings.group_only,
-            )
+        await self._ensure_db_ready()
+        core = await self._db_factory()
+        allowed = await self._allowed_sessions(core, self.settings.group_only, None)
+        raw_rows, max_created, total = await self._read_embedding_snapshot(
+            model, "" if force_full else self._vec_watermark, allowed,
+        )
         if force_full:
             # 先记录整表 key 差集，解析与脏行删除成功后才裁剪缓存并重组矩阵；
             # 解析或脏行删除失败、取消时不能留下已裁剪字典与旧矩阵。
@@ -991,7 +942,7 @@ class RagEngine:
                     bad_rows.append(row_versions[(chunk.source, chunk.msg_id)])
             entries = kept
         if bad_rows:
-            deleted_keys = await self._delete_bad_embeddings(edb, bad_rows)
+            deleted_keys = await self._delete_bad_embeddings(bad_rows)
             # 只逐出实际删除的 key，且到矩阵重组之间不再 await，保证删除失败
             # 或取消且版本仍在库中时保留原缓存与矩阵；异常收尾由清理方法
             # 回读已提交版本，逐出消失版本并重组矩阵。坏 key 仍在 fetched_keys 中，
@@ -1026,179 +977,60 @@ class RagEngine:
                 self._vec_applied_invalidations, invalidations
             )
 
+    async def _read_embedding_snapshot(
+        self, model: str, watermark: str, allowed_sessions: set[tuple[str, str]],
+    ) -> tuple[list[dict], str, int]:
+        """索引锁只保护快照读取，解析与缓存安装不持有连接视图。"""
+        assert self.storage is not None
+        async with self.storage.read() as index:
+            row = await fetch_one(index, "SELECT COUNT(*) AS c FROM rag_chunk_embeddings")
+            total = int(row["c"]) if row is not None else 0
+            if watermark and total < self._vec_count_seen:
+                self._vec_cache_clear()
+                watermark = ""
+            rows, max_created = await fetch_new_embeddings(index, model, watermark, allowed_sessions)
+        return rows, max_created, total
+
     async def _delete_bad_embeddings(
-        self, edb: aiosqlite.Connection,
-        bad_rows: list[tuple[str, str, str, str, str]],
+        self, bad_rows: list[tuple[str, str, str, str, str]],
     ) -> set[tuple[str, str]]:
-        # SQL 快照释放锁后，工作线程解析期间同 key 可被 ON CONFLICT 替换；
-        # 冲突更新也改写 model，必须匹配模型、时间戳与向量原文的完整版本；
-        # 否则同秒同载荷仅换模型的新行也会被误删，新模型刷新将缺失向量。
-        # 清理独占共享嵌入连接的事务，提交或回滚必须在锁内收尾；否则遗留
-        # 写锁会阻塞主连接，下一次刷新还可能读到尚未提交的删除。
+        """匹配完整向量版本删除；取消后由索引存储确认队列与事务终态。"""
+        self._raise_if_retired()
+        assert self.storage is not None
         deleted_keys: set[tuple[str, str]] = set()
-        async with get_embed_lock():
-            try:
+
+        async def confirm_versions(index: aiosqlite.Connection) -> None:
+            gone: set[tuple[str, str]] = set()
+            for row in bad_rows:
+                count = await fetch_one(
+                    index, "SELECT COUNT(*) AS c FROM rag_chunk_embeddings "
+                    "WHERE source=? AND msg_id=? AND model=? AND created_at=? AND embedding=?",
+                    row,
+                )
+                if count is None:
+                    raise RuntimeError("坏向量版本查询未返回计数")
+                if count["c"] == 0:
+                    gone.add((row[0], row[1]))
+            for key in gone:
+                self._vec_entries.pop(key, None)
+            if gone:
+                self._rebuild_matrix()
+
+        try:
+            async with self.storage.transaction(on_failure=confirm_versions) as index:
                 for row in bad_rows:
-                    cursor = await edb.execute(
-                        "DELETE FROM rag_chunk_embeddings WHERE source = ? AND msg_id = ? "
-                        "AND model = ? AND created_at = ? AND embedding = ?",
-                        row,
+                    cursor = await index.execute(
+                        "DELETE FROM rag_chunk_embeddings WHERE source=? AND msg_id=? "
+                        "AND model=? AND created_at=? AND embedding=?", row,
                     )
                     if cursor.rowcount > 0:
                         deleted_keys.add((row[0], row[1]))
                     await cursor.close()
-                await edb.commit()
-            except BaseException:
-                # 排队语句是否真的执行过只有收尾任务跑完才能确认：工作线程
-                # 卡住时 DELETE 可能已入队却从未执行，此时 in_transaction
-                # 读到的仍是旧状态（假），据此宣告安全交接会把未决删除放行。
-                drain_confirmed = False
-
-                async def settle_statements() -> None:
-                    nonlocal drain_confirmed
-                    # aiosqlite 取消等待不撤回已排队的 COMMIT；同连接查询先
-                    # 排空此前操作，再在锁内结束仍打开的事务，不能交给下一位
-                    # 锁持有者回滚，也不能让它读到尚未提交的删除。
-                    cursor = await edb.execute("SELECT 1")
-                    await cursor.close()
-                    if edb.in_transaction:
-                        await edb.rollback()
-                    if edb.in_transaction:
-                        raise RuntimeError("坏向量清理回滚后事务仍未结束")
-                    # 同连接查询返回且事务已结束，才证明此前排队的 DELETE 与
-                    # COMMIT 都已执行完；取消或超时都会跳过这里。
-                    drain_confirmed = True
-                    # 事务结束也可能是 SQLite 自动回滚，rowcount 只说明执行过
-                    # DELETE，不证明提交；逐键回读完整版本的已提交状态，替换
-                    # 后的旧版本也须逐出，新向量由下一次增量刷新拾取。
-                    gone_keys: set[tuple[str, str]] = set()
-                    for row in bad_rows:
-                        count = await fetch_one(
-                            edb,
-                            "SELECT COUNT(*) AS c FROM rag_chunk_embeddings "
-                            "WHERE source = ? AND msg_id = ? AND model = ? "
-                            "AND created_at = ? AND embedding = ?",
-                            row,
-                        )
-                        if count is None:
-                            raise RuntimeError("坏向量版本查询未返回计数")
-                        if count["c"] == 0:
-                            gone_keys.add((row[0], row[1]))
-                    if gone_keys:
-                        # 所有回读完成后才同步逐出并只重组一次，中间不 await，
-                        # 避免检索看到缓存与矩阵分别属于不同的已提交状态。
-                        for key in gone_keys:
-                            self._vec_entries.pop(key, None)
-                        self._rebuild_matrix()
-
-                loop = asyncio.get_running_loop()
-                deadline = loop.time() + _EMBED_SETTLEMENT_TIMEOUT
-                settlement_deadline = deadline - _EMBED_SETTLEMENT_TIMEOUT / 5
-                cancellation_retries = 0
-                giving_up = False
-                settlements: set[asyncio.Task[None]] = set()
-
-                async def shield_settlement(
-                    start: Callable[[], asyncio.Task[None]],
-                ) -> None:
-                    nonlocal cancellation_retries
-                    settlement = start()
-                    settlements.add(settlement)
-                    while True:
-                        try:
-                            finished, _ = await asyncio.wait(
-                                {settlement},
-                                timeout=max(0.0, settlement_deadline - loop.time()),
-                            )
-                            if not finished:
-                                raise TimeoutError("坏向量清理事务收尾超过截止时间")
-                            settlement.result()
-                            return
-                        except asyncio.CancelledError as cancellation:
-                            if giving_up:
-                                raise
-                            cancellation_retries += 1
-                            if cancellation_retries > 3:
-                                raise RuntimeError(
-                                    "坏向量清理事务收尾取消重试耗尽"
-                                ) from cancellation
-                            if settlement.cancelled():
-                                settlement = start()
-                                settlements.add(settlement)
-
-                async def settle_transaction() -> None:
-                    # 两层 wait 都不将父任务取消传给子任务，子任务取消则重启幂等收尾。
-                    # 共享重试额度与总截止时间，预留最后一段时间确认取消完成；
-                    # wait 的超时不依赖收到取消，工作线程挂住也能进入退役路径。
-                    await shield_settlement(
-                        lambda: asyncio.create_task(settle_statements())
-                    )
-
-                try:
-                    await shield_settlement(
-                        lambda: asyncio.create_task(settle_transaction())
-                    )
-                except BaseException as failure:
-                    # 退役置位连接级未决标记：本引擎不再刷新，去重持久化与缓存加载同样失败关闭；
-                    # 恢复只有重启应用一条路，不能把解锁当作安全交接。
-                    # 放弃后先取消全部收尾任务并在同一截止内等它们真正结束，
-                    # 仍未结束只能标记连接未决，不能把解锁误报成安全交接。
-                    self._embed_settle_failed = True
-                    # 这条连接不只 RAG 在用：dedup 的向量落库与缓存加载都要跟着失败关闭
-                    mark_embed_connection_unresolved()
-                    giving_up = True
-                    logger.exception(
-                        "rag: 坏向量清理事务收尾失败，引擎已退役：%s；请重启应用",
-                        type(failure).__name__,
-                    )
-                    pending = {task for task in settlements if not task.done()}
-                    for task in pending:
-                        task.cancel()
-                    while pending:
-                        try:
-                            _, pending = await asyncio.wait(
-                                pending, timeout=max(0.0, deadline - loop.time()),
-                            )
-                            break
-                        except asyncio.CancelledError:
-                            if loop.time() >= deadline:
-                                break
-                    for task in settlements:
-                        if not task.done():
-                            task.add_done_callback(
-                                lambda finished: (
-                                    None if finished.cancelled() else finished.exception()
-                                )
-                            )
-                        elif not task.cancelled():
-                            task.exception()
-                    # 收尾任务被取消或没跑完时已排队的语句无从确认，未完成排水
-                    # 按未决处理；连接对象可能已关闭，状态读取本身会抛错，读错
-                    # 同样按未决处理，且不能让读取异常顶掉上面的原始失败。
-                    unresolved = not drain_confirmed
-                    if not unresolved:
-                        try:
-                            unresolved = edb.in_transaction
-                        except Exception as status_error:  # noqa: BLE001 — 连接已关闭时属性读取即抛错
-                            logger.warning(
-                                "rag: 共享嵌入连接状态不可读（%s），按未决处理",
-                                type(status_error).__name__,
-                            )
-                            unresolved = True
-                    if pending:
-                        logger.error(
-                            "rag: 结算取消后仍有 %d 个收尾任务未结束，"
-                            "共享嵌入连接仍未决，去重持久化、回填与 GC "
-                            "均不可假定安全，请重启应用",
-                            len(pending),
-                        )
-                    elif unresolved:
-                        logger.error(
-                            "rag: 结算未能确认排水完成，共享嵌入连接仍未决"
-                            "（事务可能仍打开），去重持久化、回填与 GC "
-                            "均不可假定安全，请重启应用"
-                        )
-                raise
+        except BaseException:
+            if self.storage.is_quarantined:
+                self._embed_settle_failed = True
+                logger.exception("rag: 坏向量清理事务收尾失败，引擎已退役；请重启应用")
+            raise
         return deleted_keys
 
     def request_backfill(self) -> bool:
@@ -1233,10 +1065,17 @@ class RagEngine:
                 "rag: 查询嵌入失败，降级为 FTS-only 检索（仅关键词可命中）",
                 exc_info=True,
             )
-        db = await self._ensure_db_ready()
+        await self._ensure_db_ready()
         async with self._refresh_lock:
             await self._refresh_vector_cache()
-        allowed = await self._allowed_sessions(db, self.settings.group_only, session_id)
+        fts_rows: list[ChunkRow] = []
+        async with storage_lock:
+            db = await self._db_factory()
+            allowed = await self._allowed_sessions(db, self.settings.group_only, session_id)
+            if self._fts_enabled:
+                assert self.storage is not None
+                async with self.storage.read() as index:
+                    fts_rows = await fts_search(index, cleaned, self.settings.fts_limit, allowed)
         if (
             not self._vec_entries
             and not self._stale_warned
@@ -1268,13 +1107,6 @@ class RagEngine:
                     q_vec, mats, self.settings.top_k, _VEC_MIN_COS
                 ):
                     vec_hits.append((chunks[idx], float(sim)))
-        fts_rows: list[ChunkRow] = []
-        if self._fts_enabled:
-            fts_rows = await fts_search(
-                db, cleaned, self.settings.fts_limit, session_id,
-                enabled_group_only=self.settings.group_only,
-            )
-
         fused: dict[tuple[str, str], _FusionEntry] = {}
         for rank, (chunk, sim) in enumerate(vec_hits, start=1):
             entry = fused.setdefault(

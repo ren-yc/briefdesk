@@ -84,7 +84,7 @@ class TestParseResponseObservations:
         assert retry == [1]
         assert [o.outcome for o in obs] == ["include", "uncertain"]
 
-    async def test_semantic_refine_demotion_flips_observation(self):
+    async def test_semantic_refine_demotion_flips_observation(self, fast_pseudonymizer):
         """语义裁判否决的条目观察必须从 include 翻为 uncertain。
 
         回归点：字面模糊条目在 _parse_response 时点已记 include（含

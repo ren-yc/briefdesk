@@ -94,6 +94,18 @@ jobs:
 
       - name: Test (pytest)
         run: python -m pytest tests/
+        env:
+          # 单条用例超时即打印全线程栈并退出：CI 上停滞原本只表现为
+          # 「整个 job 被取消」，拿不到任何现场。
+          BRIEFDESK_TEST_TIMEOUT_SECONDS: "90"
+          BRIEFDESK_HANG_DUMP: hang-dump.txt
+
+      # pytest 在 fd 层捕获输出，faulthandler 的 dump 进不了作业日志；
+      # 看门狗把栈写进独立文件，这里无条件回显，进程异常退出也照样打印。
+      - name: Replay hang diagnostics
+        if: always()
+        shell: pwsh
+        run: if (Test-Path hang-dump.txt) { Get-Content hang-dump.txt }
 
   # 独立的 Linux 冒烟 job：只覆盖 POSIX 侧的子进程与终止语义（Windows job 跑不到
   # 这些差异），不扩全量矩阵——全量仍只在 windows-latest 跑。选中的文件是纯

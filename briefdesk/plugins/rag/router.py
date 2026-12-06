@@ -10,8 +10,6 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
 from briefdesk import ai_ports
-from briefdesk.db import get_db, storage_lock
-from briefdesk.plugins.rag.db import count_status
 from briefdesk.plugins.rag.engine import RagEngine, get_engine
 
 router = APIRouter()
@@ -76,7 +74,7 @@ def _require_engine() -> RagEngine:
 def _require_active_engine() -> RagEngine:
     """问答与索引维护只在引擎未退役时放行。
 
-    退役表示坏向量清理的结算没能确认共享嵌入连接已收尾，继续读写会发布
+    退役表示坏向量清理的结算没能确认索引连接已收尾，继续读写会发布
     未决删除；恢复路径只有重启应用，所以这里给出重启提示而不是重试建议。
     """
 
@@ -109,11 +107,7 @@ async def rag_status() -> dict:
     """索引状态：条数/嵌入模型/FTS 可用性/回填窗口；退役时报不可用。"""
 
     engine = _require_engine()
-    if not engine.schema_ready:
-        async with storage_lock:
-            await engine.prepare()
-    db = await get_db()
-    st = await count_status(db)
+    st = engine.status_snapshot
     return {
         "chunks": st["rag_chunks"],
         "embedded": st["rag_chunk_embeddings"],
