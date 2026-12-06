@@ -199,7 +199,28 @@ def fake_embed_provider():
     return _make
 
 
+_HANG_DUMP_HANDLE = None
+
+
 _TEST_TIMEOUT_SECONDS = float(os.environ.get("BRIEFDESK_TEST_TIMEOUT_SECONDS", "0") or "0")
+
+
+def _hang_dump_stream():
+    """栈写到独立文件：pytest 的 fd 级捕获会吞掉 stderr 里的 dump。
+
+    CI 用 BRIEFDESK_HANG_DUMP 指定路径，并由一个 always() 步骤回显；未指定时
+    退回默认 stderr，本地行为不变。
+    """
+    global _HANG_DUMP_HANDLE
+    path = os.environ.get("BRIEFDESK_HANG_DUMP", "")
+    if not path:
+        return None
+    if _HANG_DUMP_HANDLE is None or _HANG_DUMP_HANDLE.closed:
+        # 句柄必须活到 faulthandler 真正写栈那一刻，不能用 with 关掉。
+        _HANG_DUMP_HANDLE = open(  # noqa: SIM115
+            path, "a", encoding="utf-8", buffering=1
+        )
+    return _HANG_DUMP_HANDLE
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
@@ -211,7 +232,9 @@ def pytest_runtest_protocol(item, nextitem):
     结局换成「指名到用例 + 全线程栈」的失败，才有东西可查。
     """
     if _TEST_TIMEOUT_SECONDS > 0:
-        faulthandler.dump_traceback_later(_TEST_TIMEOUT_SECONDS, exit=True)
+        faulthandler.dump_traceback_later(
+            _TEST_TIMEOUT_SECONDS, exit=True, file=_hang_dump_stream()
+        )
     try:
         return (yield)
     finally:
