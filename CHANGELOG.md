@@ -33,6 +33,8 @@
 
 ### 修复
 
+- RAG 批次索引异常不再中断核心入库或取消其余并发分类；隔离连接仍先记录候选键，错误保留日志与恢复状态，重启后补齐未确认索引。回归：`test_quarantined_index_keeps_pipeline_and_classify_running`、`test_index_plugin_does_not_swallow_cancellation`。
+- RAG 回填正文改用 VALUES 候选键表驱动核心消息主键查询，保留档案与卡片的 LEFT JOIN、候选顺序及逐候选 chunk 正文。回归：`test_backfill_bodies_only_candidates_in_candidate_order`、`test_backfill_bodies_candidate_cte_drives_primary_key_lookup`。
 - RAG 启动先恢复待办再预热；恢复失败跳过预热并由维护循环重试，避免旧维度多数误删已确认向量。回归：`test_activate_recovers_dimensions_before_warming`。
 - 关键词检索在核心存储锁内读取会话权限并等待索引锁，停用提交后的请求不再召回该会话。回归：`test_keyword_scope_remains_locked_while_waiting_for_index`。
 - 历史回填从核心卡片恢复消息关联，新索引的证据保留 `item_id`，无关联消息仍为空。回归：`test_backfill_restores_core_card_links_on_empty_index`。

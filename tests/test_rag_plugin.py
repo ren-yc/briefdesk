@@ -417,6 +417,132 @@ class TestRagJournalRecovery:
         assert len(await self._rows("rag_chunk_embeddings")) == 1
         assert self.journal.read() == []
 
+    @pytest.mark.parametrize("already_quarantined", [True, False])
+    async def test_quarantined_index_keeps_pipeline_and_classify_running(
+        self, already_quarantined, monkeypatch, caplog,
+    ):
+        from briefdesk import pipeline
+        from briefdesk.plugins.dedup.plugin import DedupPlugin
+        from briefdesk.types import ClassifyOutcome, ClassifyResult, DedupResult
+        from tests._helpers import _pipeline_client
+
+        plugin = RagPlugin()
+        plugin._engine = self.engine
+        dedup = DedupPlugin()
+        dedup._engine = Mock(
+            preembed_batch=AsyncMock(return_value=None),
+            check_dedup=AsyncMock(return_value=DedupResult(is_duplicate=False)),
+            add_to_cache=Mock(),
+            flush_pending_embeddings=AsyncMock(),
+        )
+        count = 1 if already_quarantined else 3
+        messages = [_msg(f"fictional-message-{index}") for index in range(count)]
+        first_key = (messages[0].source, messages[0].msg_id)
+        other_started = asyncio.Event()
+        release_others = asyncio.Event()
+        classify_tasks = []
+        completed_keys = []
+
+        async def classify(batch, ctx):
+            classify_tasks.append(asyncio.current_task())
+            key = (batch.messages[0].source, batch.messages[0].msg_id)
+            if not already_quarantined:
+                if key == first_key:
+                    await other_started.wait()
+                else:
+                    if len(classify_tasks) == count:
+                        other_started.set()
+                    await release_others.wait()
+            batch.outcomes = ClassifyOutcome(results=[
+                ClassifyResult(msg_index=0, category="活动通知", summary="虚构通知"),
+            ], failed=[])
+            completed_keys.append(key)
+
+        async def publish(payload):
+            release_others.set()
+
+        if already_quarantined:
+            self.engine.storage.quarantine("模拟索引隔离")
+        else:
+            persist = self.engine._persist_chunks
+
+            async def quarantine_on_write(*args, **kwargs):
+                if not self.engine.storage.is_quarantined:
+                    assert len(classify_tasks) == count
+                    assert not release_others.is_set()
+                    assert all(not task.done() for task in classify_tasks[1:])
+                    self.engine.storage.quarantine("模拟批次索引故障")
+                return await persist(*args, **kwargs)
+
+            monkeypatch.setattr(self.engine, "_persist_chunks", quarantine_on_write)
+
+        ctx = _ctx()[0]
+        stage_map = {
+            "classify": [SimpleNamespace(run=classify)],
+            "dedup": [dedup],
+            "post_insert": [plugin],
+        }
+        monkeypatch.setattr("briefdesk.db.get_db", self.factory)
+        monkeypatch.setattr(pipeline, "get_context", lambda: ctx)
+        monkeypatch.setattr(pipeline, "get_stages", lambda slot: stage_map.get(slot, []))
+        monkeypatch.setattr(pipeline, "_processing_paused", False)
+        monkeypatch.setattr(pipeline, "publish_items_updated", publish)
+        monkeypatch.setattr(pipeline, "publish_sync_progress", AsyncMock())
+        caplog.set_level("ERROR", logger="briefdesk.plugins.rag.plugin")
+        try:
+            async with asyncio.timeout(5):
+                assert await pipeline.process_all_batches(
+                    messages, _pipeline_client(), batch_size=1, origin="test",
+                )
+                followup = _msg("fictional-followup")
+                assert await pipeline.process_all_batches(
+                    [followup], _pipeline_client(), batch_size=1, origin="test",
+                )
+        finally:
+            release_others.set()
+            await asyncio.gather(*classify_tasks, return_exceptions=True)
+
+        expected = {(msg.source, msg.msg_id) for msg in [*messages, followup]}
+        assert set(completed_keys) == expected
+        assert all(task.done() and not task.cancelled() for task in classify_tasks)
+        for table, msg_column in (
+            ("raw_messages", "msg_id"), ("processed_messages", "msg_id"),
+            ("enriched_messages", "msg_id"), ("items", "source_msg_id"),
+        ):
+            cursor = await self.core_db.execute(f"SELECT source,{msg_column} FROM {table}")
+            try:
+                assert {tuple(row) for row in await cursor.fetchall()} == expected
+            finally:
+                await cursor.close()
+        assert not self.core_db.in_transaction
+        assert self.engine.recovery_state == "failed"
+        assert "模拟" in self.engine.recovery_reason or "已隔离" in self.engine.recovery_reason
+        assert {entry[:2] for entry in self.journal.read()} == expected
+        assert caplog.text.count("未确认意图留待恢复，核心入库继续") == len(expected)
+        await self.engine.storage.close()
+        with sqlite3.connect(self.engine.storage.path) as index:
+            for table in ("rag_chunks", "rag_fts", "rag_chunk_embeddings", "rag_skipped"):
+                assert index.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+        restarted = self._restart()
+        await restarted.recover_pending()
+        assert restarted.recovery_ready
+        assert self.journal.read() == []
+        async with restarted.storage.read() as index:
+            cursor = await index.execute("SELECT source,msg_id FROM rag_chunk_embeddings")
+            try:
+                assert {tuple(row) for row in await cursor.fetchall()} == expected
+            finally:
+                await cursor.close()
+
+    async def test_index_plugin_does_not_swallow_cancellation(self):
+        plugin = RagPlugin()
+        plugin._engine = self.engine
+        with (
+            patch.object(self.engine, "run", side_effect=asyncio.CancelledError),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await plugin.run(BatchContext(messages=[_msg()], client=Mock()), _ctx()[0])
+
     async def test_journal_write_failure_skips_index_write(self, caplog):
         from briefdesk.plugins.rag.journal import JournalIOError
 
@@ -1803,6 +1929,87 @@ class TestRagBackfill(_MemoryEngineBase):
         self.now = 1_800_000_000
         self.day = 86400
         yield
+
+    @pytest.fixture
+    async def candidate_body_query(self, monkeypatch):
+        from briefdesk.plugins.rag import engine as rag_engine
+
+        keys = [("weflow-legacy", "m-z"), ("other-source", "m-a"), ("weflow-legacy", "m-a")]
+        rows = [
+            (source, msg_id, "s1", "虚构群", "fictional-sender", "虚构成员", msg_id, self.now)
+            for source, msg_id in keys
+        ]
+        rows.extend(
+            ("weflow-legacy", f"noise-{index}", "s1", "虚构群", "fictional-sender",
+             "虚构成员", "非候选正文", self.now)
+            for index in range(4096)
+        )
+        cursor = await self.core_db.executemany(
+            "INSERT INTO raw_messages(source,msg_id,session_id,group_name,sender_id,"
+            "sender_name,content,timestamp) VALUES(?,?,?,?,?,?,?,?)", rows,
+        )
+        await cursor.close()
+        cursor = await self.core_db.execute(
+            "INSERT INTO enriched_messages VALUES(?,?,?,?)",
+            (*keys[0], "虚构档案正文", "fictional-time"),
+        )
+        await cursor.close()
+        cursor = await self.core_db.execute(
+            "INSERT INTO items(id,source,source_msg_id,category,title,source_quote,"
+            "source_group,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            ("fictional-card", *keys[1], "活动通知", "虚构通知", "虚构正文", "虚构群", "fictional-time"),
+        )
+        await cursor.close()
+        await self.core_db.commit()
+        candidates = [
+            {"source": source, "msg_id": msg_id, "chunk_content": f"虚构 chunk {position}"}
+            for position, (source, msg_id) in enumerate([
+                *keys, ("missing-source", "missing-message"), keys[0],
+            ])
+        ]
+        fetch = AsyncMock(wraps=rag_engine.fetch_all)
+        monkeypatch.setattr(rag_engine, "fetch_all", fetch)
+        return candidates, fetch
+
+    async def test_backfill_bodies_only_candidates_in_candidate_order(self, candidate_body_query):
+        from briefdesk.plugins.rag.db import fetch_all
+
+        candidates, fetch = candidate_body_query
+
+        async def reverse_database_rows(*args, **kwargs):
+            return list(reversed(await fetch_all(*args, **kwargs)))
+
+        fetch.side_effect = reverse_database_rows
+        bodies = await self.engine._backfill_bodies(self.core_db, candidates)
+        expected = [row for row in candidates if row["source"] != "missing-source"]
+        assert [(row["source"], row["msg_id"]) for row in bodies] == [
+            (row["source"], row["msg_id"]) for row in expected
+        ]
+        assert [row["chunk_content"] for row in bodies] == [row["chunk_content"] for row in expected]
+        assert [row["raw_content"] for row in bodies] == [row["msg_id"] for row in expected]
+        assert [row["archived_content"] for row in bodies] == ["虚构档案正文", None, None, "虚构档案正文"]
+        assert [row["item_id"] for row in bodies] == ["", "fictional-card", "", ""]
+
+    async def test_backfill_bodies_candidate_cte_drives_primary_key_lookup(self, candidate_body_query):
+        candidates, fetch = candidate_body_query
+        await self.engine._backfill_bodies(self.core_db, candidates)
+        fetch.assert_awaited_once()
+        core, sql, parameters = fetch.await_args.args
+        cursor = await core.execute("EXPLAIN QUERY PLAN " + sql, parameters)
+        try:
+            plan = [row["detail"].upper() for row in await cursor.fetchall()]
+        finally:
+            await cursor.close()
+        assert any(
+            detail.startswith("SEARCH R USING INDEX SQLITE_AUTOINDEX_RAW_MESSAGES_")
+            and "(SOURCE=? AND MSG_ID=?)" in detail for detail in plan
+        ), plan
+        assert not any(re.search(r"\bSCAN R\b", detail) for detail in plan), plan
+        assert sql.startswith("WITH candidate_keys(source,msg_id) AS (VALUES ")
+        assert "FROM candidate_keys k JOIN raw_messages r ON r.source=k.source AND r.msg_id=k.msg_id" in sql
+        assert "LEFT JOIN enriched_messages a ON a.source=r.source AND a.msg_id=r.msg_id" in sql
+        assert "LEFT JOIN items i ON i.source=r.source AND i.source_msg_id=r.msg_id" in sql
+        assert parameters == [value for row in candidates for value in (row["source"], row["msg_id"])]
 
     async def _seed(self, msg_id, age_days, session_id="s1", content=None):
         cursor = await self.core_db.execute(

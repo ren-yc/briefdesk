@@ -286,7 +286,12 @@ class RagPlugin(StagePlugin, WebPlugin):
     async def run(self, batch: BatchContext, ctx: PluginContext) -> None:
         # 锁内：纯 SQLite 落库
         if self._engine is not None:
-            await self._engine.run(batch)
+            try:
+                await self._engine.run(batch)
+            except Exception as error:
+                self._engine.recovery_state = "failed"
+                self._engine.recovery_reason = str(error)
+                logger.exception("rag: 批次索引失败，未确认意图留待恢复，核心入库继续")
 
 
 plugin = RagPlugin()

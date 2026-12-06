@@ -509,7 +509,6 @@ class RagEngine:
     async def run(self, batch: BatchContext) -> None:
         """锁内落库：纯 SQLite 操作，禁止任何网络调用。"""
 
-        await self._ensure_db_ready()
         db = await self._db_factory()
         allowed = await self._allowed_sessions(db, self.settings.group_only, None)
         item_map = {(r.msg.source, r.msg.msg_id): r.item_id for r in batch.inserted}
@@ -688,13 +687,15 @@ class RagEngine:
             return []
         placeholders = ", ".join("(?, ?)" for _ in candidates)
         bodies = await fetch_all(
-            core, "SELECT r.source,r.msg_id,r.session_id,r.group_name,r.sender_name,"
+            core, f"WITH candidate_keys(source,msg_id) AS (VALUES {placeholders}) "
+            "SELECT r.source,r.msg_id,r.session_id,r.group_name,r.sender_name,"
             "r.sender_id,r.timestamp AS msg_time,a.content AS archived_content,"
             "r.content AS raw_content,COALESCE(i.id,'') AS item_id "
-            "FROM raw_messages r LEFT JOIN enriched_messages a "
+            "FROM candidate_keys k JOIN raw_messages r "
+            "ON r.source=k.source AND r.msg_id=k.msg_id "
+            "LEFT JOIN enriched_messages a "
             "ON a.source=r.source AND a.msg_id=r.msg_id "
-            "LEFT JOIN items i ON i.source=r.source AND i.source_msg_id=r.msg_id "
-            f"WHERE (r.source,r.msg_id) IN (VALUES {placeholders})",
+            "LEFT JOIN items i ON i.source=r.source AND i.source_msg_id=r.msg_id",
             [value for row in candidates for value in (row["source"], row["msg_id"])],
         )
         by_key = {(row["source"], row["msg_id"]): dict(row) for row in bodies}

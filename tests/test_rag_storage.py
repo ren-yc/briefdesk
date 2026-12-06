@@ -323,7 +323,8 @@ async def test_backfill_pages_keys_before_budget_and_reads_only_candidate_bodies
         if connection is memory_db:
             assert not engine.storage.lock.locked()
             if "r.content AS raw_content" in sql:
-                assert " IN (VALUES " in sql
+                assert sql.startswith("WITH candidate_keys(source,msg_id) AS (VALUES ")
+                assert "FROM candidate_keys k JOIN raw_messages r" in sql
                 assert len(parameters) <= 4
             else:
                 assert "LIMIT ?" in sql and parameters[-1] == 3
