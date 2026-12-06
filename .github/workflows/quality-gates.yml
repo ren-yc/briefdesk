@@ -43,7 +43,7 @@ jobs:
   quality-gates:
     name: Quality gates (ruff / mypy / pytest) — py${{ matrix.python-version }}
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
@@ -93,7 +93,7 @@ jobs:
         run: python -m mypy briefdesk/
 
       - name: Test (pytest)
-        run: python -m pytest tests/
+        run: python -m pytest tests/ -v
 
   # 独立的 Linux 冒烟 job：只覆盖 POSIX 侧的子进程与终止语义（Windows job 跑不到
   # 这些差异），不扩全量矩阵——全量仍只在 windows-latest 跑。选中的文件是纯
@@ -149,7 +149,7 @@ jobs:
   wheel-smoke:
     name: Wheel smoke (windows, py3.12)
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 12
     env:
       # headless runner 没有凭据管理器会话：密钥层走「未配置」分支
       BRIEFDESK_KEYRING: "0"
