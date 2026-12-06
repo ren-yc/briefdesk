@@ -8,6 +8,7 @@ import os
 import stat
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, Thread, local
 from types import SimpleNamespace
@@ -660,6 +661,38 @@ def _assert_lease_guard_held(journal):
         os.close(descriptor)
 
 
+def _lease_handoff(journal, other, monkeypatch):
+    """真实非阻塞锁确认竞争，事件确认解锁，不等待内核重试间隔。"""
+    released, blocked = Event(), Event()
+    first_guard, second_guard = journal._lease_guard, other._lease_guard
+
+    @contextmanager
+    def releasing_guard(*, wait=True):
+        try:
+            with first_guard(wait=wait):
+                yield
+        finally:
+            if wait:
+                released.set()
+
+    @contextmanager
+    def competing_guard(*, wait=True):
+        if wait and not released.is_set():
+            with (
+                pytest.raises(JournalIOError, match="租约互斥被占用"),
+                second_guard(wait=False),
+            ):
+                pass
+            blocked.set()
+            assert released.wait(10)
+        with second_guard(wait=False):
+            yield
+
+    monkeypatch.setattr(journal, "_lease_guard", releasing_guard)
+    monkeypatch.setattr(other, "_lease_guard", competing_guard)
+    return blocked
+
+
 def test_lease_guard_serializes_takeover(journal, tmp_path, monkeypatch):
     journal._ensure_directory()
     lease_path = journal.directory / "lease"
@@ -667,6 +700,7 @@ def test_lease_guard_serializes_takeover(journal, tmp_path, monkeypatch):
     stale = time.time() - journal_module.LEASE_SECONDS - 1
     os.utime(lease_path, (stale, stale))
     other = RagJournal(tmp_path / "database.sqlite")
+    contention = _lease_handoff(journal, other, monkeypatch)
     owner = local()
     expired_checked, resume_first, second_started, second_entered = (Event() for _ in range(4))
     results = {}
@@ -706,14 +740,14 @@ def test_lease_guard_serializes_takeover(journal, tmp_path, monkeypatch):
         second.start()
         assert second_started.wait(10)
         _assert_lease_guard_held(journal)
-        entered_before_release = second_entered.wait(1)
+        assert contention.wait(10)
+        assert not second_entered.is_set()
     finally:
         resume_first.set()
         for worker in (first, second):
             if worker.ident is not None:
                 worker.join(10)
     assert not first.is_alive() and not second.is_alive()
-    assert not entered_before_release
     assert sum(isinstance(result, JournalLease) for result in results.values()) == 1
     assert list(results.values()).count(None) == 1
     winner = results[101]
@@ -728,6 +762,7 @@ def test_lease_guard_released_on_error(journal, tmp_path, monkeypatch):
     journal._ensure_directory()
     lease_path = journal.directory / "lease"
     other = RagJournal(tmp_path / "database.sqlite")
+    contention = _lease_handoff(journal, other, monkeypatch)
     owner = local()
     creation_failed, resume_first, second_started, second_entered = (Event() for _ in range(4))
     results = {}
@@ -769,14 +804,14 @@ def test_lease_guard_released_on_error(journal, tmp_path, monkeypatch):
         second.start()
         assert second_started.wait(10)
         _assert_lease_guard_held(journal)
-        entered_before_release = second_entered.wait(1)
+        assert contention.wait(10)
+        assert not second_entered.is_set()
     finally:
         resume_first.set()
         for worker in (first, second):
             if worker.ident is not None:
                 worker.join(10)
     assert not first.is_alive() and not second.is_alive()
-    assert not entered_before_release
     assert isinstance(results[101], JournalIOError)
     assert "虚构租约创建失败" in str(results[101])
     replacement = results[202]

@@ -437,18 +437,19 @@ class TestJobCleanupConfirmsZero:
 
         进程树形状是本用例的前提：直接子进程 spawn 一个活得更久的孙进程（两条命令串进
         同一个 -c 顺序执行不产生孙进程，用例会空跑、缺陷代码下也通过）。两个 PID 都写进
-        哨兵文件，先按 PID 分别断言它们确实在 Job 内。
+        哨兵文件，先按 PID 分别断言它们确实在 Job 内，再用放行文件允许直接子进程退出。
 
         归零采样必须发生在句柄关闭**之前**：close_all 返回时句柄已在 finally 关闭，事后
         查不到计数。因此截获 _close_handle，在委托真实关闭前查一次 ActiveProcesses。
         """
         sentinel = root / "tree.json"
+        release = root / "release-child"
         child_code = (
             "import json, os, subprocess, sys, time\n"
             "from pathlib import Path\n"
             "grand = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
             + _atomic_sentinel_script(sentinel, "json.dumps([os.getpid(), grand.pid])")
-            + "\ntime.sleep(5.0)\n"
+            + f"\nwhile not Path({str(release)!r}).exists():\n    time.sleep(0.02)\n"
         )
         cmds = SmokeCommands(root)
         owned = cmds.start_app([sys.executable, "-c", child_code], env=dict(os.environ), cwd=root)
@@ -469,6 +470,7 @@ class TestJobCleanupConfirmsZero:
             assert job is not None, "Windows 上必须已指进 Job"
             assert smoke_process._process_in_job(job, child_pid), "直接子进程不在 Job 内"
             assert smoke_process._process_in_job(job, grand_pid), "孙进程不在 Job 内"
+            release.touch()
 
             # 状态文件发布即代表 wrapper 已等到直接子进程结束（生产侧 _publish
             # 已是原子发布，此处只需要等它出现；空内容不算就绪）。

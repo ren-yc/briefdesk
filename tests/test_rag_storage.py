@@ -30,6 +30,8 @@ from briefdesk.plugins.rag.journal import (
 )
 from briefdesk.plugins.rag.storage import RagStorage
 
+pytestmark = pytest.mark.usefixtures("rag_storage_clock")
+
 
 def _connection_worker(connection):
     return getattr(connection, "_thread", connection)
@@ -949,7 +951,7 @@ async def test_cancelled_commit_confirms_whole_unit_without_ack(index_engine, mo
         assert len(await rag_db.fetch_all(connection, "SELECT * FROM rag_skipped")) == 1 - expected
 
 
-async def test_queued_sql_timeout_quarantines_whole_connection(index_engine, monkeypatch):
+async def test_queued_sql_timeout_quarantines_whole_connection(index_engine, monkeypatch, rag_storage_clock):
     engine = index_engine
     store = engine.storage
     raw = store._connection
@@ -967,7 +969,6 @@ async def test_queued_sql_timeout_quarantines_whole_connection(index_engine, mon
         await asyncio.to_thread(entered.wait, 2)
         await rag_db.upsert_embeddings(*args, **kwargs)
 
-    monkeypatch.setattr(rag_storage, "SETTLEMENT_TIMEOUT", 0.05)
     monkeypatch.setattr(rag_engine, "upsert_embeddings", blocked_embeddings)
     row = _chunk()
     key = (row.source, row.msg_id)
@@ -975,9 +976,16 @@ async def test_queued_sql_timeout_quarantines_whole_connection(index_engine, mon
     try:
         assert await asyncio.to_thread(entered.wait, 2)
         writer.cancel()
+        deadline = await asyncio.wait_for(rag_storage_clock.wait_started.get(), 2)
+        assert deadline == pytest.approx(rag_storage.SETTLEMENT_TIMEOUT * 0.8)
+        rag_storage_clock.advance_to(deadline - 0.001)
+        await asyncio.sleep(0)
+        assert not writer.done() and not store.is_quarantined
+        rag_storage_clock.advance_to(deadline)
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(writer, 1)
         assert store.is_quarantined and engine.embed_settlement_failed
+        assert store.reason == "索引事务收尾超过截止时间"
         assert engine._vec_unsettled_writes == 1
         assert engine._journal.read() == [(*key, 1)]
         assert _counts(store.path) == (0, 0, 0)
@@ -1097,7 +1105,9 @@ async def test_successful_transaction_revokes_view_before_publication(index_stor
         assert independent.execute("SELECT COUNT(*) FROM rag_chunks").fetchone()[0] == 1
 
 
-async def test_pending_begin_is_not_mistaken_for_finished_transaction(memory_db, tmp_path, monkeypatch):
+async def test_pending_begin_is_not_mistaken_for_finished_transaction(
+    memory_db, tmp_path, monkeypatch, rag_storage_clock,
+):
     core_path = tmp_path / "fictional-core.sqlite"
     store = RagStorage(core_path, data_root=tmp_path / "data")
     journal = RagJournal(core_path, data_root=tmp_path / "data")
@@ -1119,7 +1129,6 @@ async def test_pending_begin_is_not_mistaken_for_finished_transaction(memory_db,
         return await real_execute(sql, parameters)
 
     monkeypatch.setattr(raw, "execute", observe_begin)
-    monkeypatch.setattr(rag_storage, "SETTLEMENT_TIMEOUT", 0.05)
     blocker = asyncio.create_task(raw._execute(block_worker))
     row = _chunk()
     key = (row.source, row.msg_id)
@@ -1130,9 +1139,13 @@ async def test_pending_begin_is_not_mistaken_for_finished_transaction(memory_db,
         await asyncio.wait_for(begin_queued.wait(), 2)
         assert not raw.in_transaction
         writer.cancel()
+        deadline = await asyncio.wait_for(rag_storage_clock.wait_started.get(), 2)
+        assert deadline == pytest.approx(rag_storage.SETTLEMENT_TIMEOUT * 0.8)
+        rag_storage_clock.advance_to(deadline)
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(writer, 1)
         assert store.is_quarantined
+        assert store.reason == "索引事务收尾超过截止时间"
         assert journal.read() == [(*key, 1)]
     finally:
         release.set()
@@ -1193,25 +1206,36 @@ async def test_cancelled_close_still_reaps_index_worker(index_store, monkeypatch
     join.assert_called_once()
 
 
-async def test_close_timeout_quarantines_without_stalling_core(index_store, memory_db, monkeypatch):
+async def test_close_timeout_quarantines_without_stalling_core(
+    index_store, memory_db, monkeypatch, rag_storage_clock,
+):
     raw = index_store._connection
     real_close = raw.close
+    entered = asyncio.Event()
     release = asyncio.Event()
 
     async def blocked_close():
+        entered.set()
         await release.wait()
         await real_close()
 
     monkeypatch.setattr(raw, "close", blocked_close)
-    monkeypatch.setattr(rag_storage, "CLOSE_TIMEOUT", 0.01)
+    closing = asyncio.create_task(index_store.close())
     try:
+        await asyncio.wait_for(entered.wait(), 2)
+        deadline = await asyncio.wait_for(rag_storage_clock.close_started.get(), 2)
+        assert deadline == rag_storage.CLOSE_TIMEOUT
+        rag_storage_clock.advance_to(deadline - 0.001)
+        await asyncio.sleep(0)
+        assert not closing.done() and not index_store.is_quarantined
+        rag_storage_clock.advance_to(deadline)
         with pytest.raises(RuntimeError, match="关闭超时"):
-            await asyncio.wait_for(index_store.close(), 1)
+            await asyncio.wait_for(closing, 1)
         assert index_store.is_closed and index_store.is_quarantined
         assert await rag_db.fetch_one(memory_db, "SELECT 1") is not None
     finally:
         release.set()
-        monkeypatch.setattr(rag_storage, "CLOSE_TIMEOUT", 5.0)
+        await asyncio.gather(closing, return_exceptions=True)
         await index_store.close()
     assert not _connection_worker(raw).is_alive()
 

@@ -25,7 +25,7 @@ from briefdesk.types import BatchContext
 
 
 @pytest.fixture(autouse=True)
-async def _index_worker_lifecycle(tmp_path, monkeypatch):
+async def _index_worker_lifecycle(tmp_path, monkeypatch, rag_storage_clock, fast_pseudonymizer):
     from briefdesk.config import config
     from briefdesk.plugins.rag.engine import RagEngine
 
@@ -3219,7 +3219,7 @@ class TestPromptFlatten:
 
         async def _prompt(*, remote: bool) -> str:
             context = NameContext(
-                Pseudonymizer(tmp_path / ("remote" if remote else "local")),
+                Pseudonymizer(tmp_path / ("remote" if remote else "local"), flush_window=0.0),
                 enabled=pseudonymize_enabled("auto", remote_endpoint=remote),
             )
             names = [
@@ -4342,7 +4342,7 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         "drain", "rollback", "readback", "unfinished", "parent-cancel", "settlement-cancel",
     ])
     async def test_bad_vector_cleanup_retires_connection_when_settlement_fails(
-        self, monkeypatch, _bad_embedding_version, caplog, failure_at
+        self, monkeypatch, _bad_embedding_version, caplog, failure_at, rag_storage_clock
     ):
         get_embed_lock = lambda: self.engine.storage.lock
         from briefdesk.plugins.rag import engine as rag_engine
@@ -4396,13 +4396,14 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
                 if failure_at.endswith("-cancel"):
                     await asyncio.wait_for(drain_entered.wait(), timeout=5)
                     settlement = await asyncio.wait_for(created.get(), 2)
+                    await asyncio.wait_for(rag_storage_clock.wait_started.get(), 2)
                     for cancellation_index in range(4):
                         target = refresh if failure_at == "parent-cancel" else settlement
                         target.cancel(f"settlement cancellation {cancellation_index}")
                         if failure_at == "settlement-cancel" and cancellation_index < 3:
                             settlement = await asyncio.wait_for(created.get(), 2)
-                        else:
-                            await asyncio.sleep(0)
+                        if cancellation_index < 3:
+                            await asyncio.wait_for(rag_storage_clock.wait_started.get(), 2)
                 with pytest.raises(RuntimeError) as failure:
                     await asyncio.wait_for(refresh, timeout=5)
                 assert failure.value is original
@@ -4514,7 +4515,6 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         blocked_tasks = []
         entries_before = dict(self.engine._vec_entries)
         matrix_before = self.engine._matrix
-        monkeypatch.setattr(rag_storage, "SETTLEMENT_TIMEOUT", 0.05)
 
         def settlement_time():
             return clock_offset
@@ -4567,10 +4567,9 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             return await real_execute(statement, *args, **kwargs)
 
         with monkeypatch.context() as patcher:
-            patcher.setattr(rag_storage, "asyncio", SimpleNamespace(
-                **{**vars(asyncio), "create_task": captured_task, "wait": controlled_wait,
-                   "get_running_loop": lambda: SimpleNamespace(time=settlement_time)},
-            ))
+            patcher.setattr(rag_storage.asyncio, "create_task", captured_task)
+            patcher.setattr(rag_storage.asyncio, "wait", controlled_wait)
+            patcher.setattr(rag_storage.asyncio, "get_running_loop", lambda: SimpleNamespace(time=settlement_time))
             patcher.setattr(edb, "execute", stalled_execute)
             patcher.setattr(edb, "commit", failed_commit)
             cleanup = real_create_task(self.engine._delete_bad_embeddings([version]))
@@ -4685,7 +4684,7 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         raw, _, version = _bad_embedding_version
         original = RuntimeError("虚构提交后异常")
         real_commit, real_execute = raw.commit, raw.execute
-        real_wait = asyncio.wait
+        real_wait = rag_storage.asyncio.wait
         waits = asyncio.Queue()
         drain_entered, release_drain = asyncio.Event(), asyncio.Event()
         readback_entered, release_readback = asyncio.Event(), asyncio.Event()
@@ -4717,7 +4716,7 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         entries_before = dict(self.engine._vec_entries)
         matrix_before = self.engine._matrix
         rebuild = Mock(wraps=self.engine._rebuild_matrix)
-        monkeypatch.setattr(asyncio, "wait", observed_wait)
+        monkeypatch.setattr(rag_storage.asyncio, "wait", observed_wait)
         monkeypatch.setattr(raw, "commit", failed_commit)
         monkeypatch.setattr(raw, "execute", paused_execute)
         monkeypatch.setattr(self.engine, "_rebuild_matrix", rebuild)
@@ -4766,7 +4765,7 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
 
         raw, independent, version = connections
         original = RuntimeError("虚构提交失败")
-        real_create_task, real_wait = asyncio.create_task, asyncio.wait
+        real_create_task, real_wait = asyncio.create_task, rag_storage.asyncio.wait
         real_execute = raw.execute
         parents = asyncio.Queue()
         drains = []
@@ -4796,7 +4795,7 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
 
         with monkeypatch.context() as patcher:
             patcher.setattr(asyncio, "create_task", captured_task)
-            patcher.setattr(asyncio, "wait", observed_wait)
+            patcher.setattr(rag_storage.asyncio, "wait", observed_wait)
             patcher.setattr(raw, "execute", stalled_execute)
             patcher.setattr(raw, "commit", failed_commit)
             cleanup = real_create_task(self.engine._delete_bad_embeddings([version]))
@@ -6688,8 +6687,11 @@ class TestActivatePrepareUnderLock:
 
         engine.prepare = spy_prepare  # type: ignore[method-assign]
 
+        backfill_entered = asyncio.Event()
+
         async def spy_backfill(now_ts):
             events.append("backfill")
+            backfill_entered.set()
             return 0
 
         engine.backfill_step = spy_backfill  # type: ignore[method-assign]
@@ -6702,7 +6704,7 @@ class TestActivatePrepareUnderLock:
                 "briefdesk.plugins.rag.plugin.storage_lock", _RecordingLock()
             ):
                 await plugin.activate(ctx)
-            await asyncio.sleep(0.05)  # 让维护循环跑到首个 backfill_step
+            await asyncio.wait_for(backfill_entered.wait(), timeout=5)
             assert engine._schema_ready, "预热应完成建表"
             assert events[:3] == ["enter", "prepare", "exit"], "预热必须发生在锁内"
             assert "backfill" in events

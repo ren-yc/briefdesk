@@ -12,11 +12,14 @@ config 早已冻结成真实路径。会话级临时目录在解释器退出时�
 包未安装时收集阶段即 ImportError，不依赖 ini 解析顺序。
 """
 
+import asyncio
 import atexit
 import os
 import shutil
 import tempfile
+from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 _SESSION_TMP = Path(tempfile.mkdtemp(prefix="briefdesk-tests-"))
@@ -35,6 +38,93 @@ import pytest_asyncio  # noqa: F401
 from briefdesk import paths, settings_env
 from briefdesk.config import Settings
 from briefdesk.db import init_schema
+
+
+class _RagStorageClock:
+    """只推进索引截止时间；真实事件循环与 SQLite worker 仍正常运行。
+
+    正常收尾不因机器负载耗尽预算；超时用例先确认等待已注册，再推进到截止时间。
+    外层 wait_for 仅防止握手协议失效，不作为被测超时的触发器。
+    """
+
+    def __init__(self):
+        self.now = 0.0
+        self.wait_started = asyncio.Queue()
+        self.close_started = asyncio.Queue()
+        self._wait_timers = {}
+        self._close_timers = {}
+        self._wait = asyncio.wait
+        self._timeout = asyncio.timeout
+        self._loop = asyncio.get_running_loop()
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    def get_running_loop(self):
+        return SimpleNamespace(time=lambda: self.now)
+
+    def advance_to(self, deadline):
+        assert deadline >= self.now
+        self.now = deadline
+        for timer, expires_at in tuple(self._wait_timers.items()):
+            if expires_at <= self.now and not timer.done():
+                timer.set_result(None)
+        for timer, expires_at in tuple(self._close_timers.items()):
+            if expires_at <= self.now and not timer.expired():
+                timer.reschedule(self._loop.time())
+
+    async def wait(self, tasks, *, timeout):
+        tasks = set(tasks)
+        remaining = set(tasks)
+        expiration = self._loop.create_future()
+        deadline = self.now + timeout
+        self._wait_timers[expiration] = deadline
+        self.wait_started.put_nowait(deadline)
+        if timeout <= 0:
+            expiration.set_result(None)
+        try:
+            while remaining and not expiration.done():
+                finished, _ = await self._wait(
+                    remaining | {expiration}, return_when=asyncio.FIRST_COMPLETED,
+                )
+                remaining.difference_update(finished)
+            finished = {task for task in tasks if task.done()}
+            return finished, tasks - finished
+        finally:
+            self._wait_timers.pop(expiration)
+            expiration.cancel()
+
+    @asynccontextmanager
+    async def timeout(self, seconds):
+        async with self._timeout(None) as timer:
+            deadline = self.now + seconds
+            self._close_timers[timer] = deadline
+            self.close_started.put_nowait(deadline)
+            try:
+                yield timer
+            finally:
+                self._close_timers.pop(timer)
+
+
+@pytest.fixture
+async def rag_storage_clock(monkeypatch):
+    from briefdesk.plugins.rag import storage
+
+    clock = _RagStorageClock()
+    monkeypatch.setattr(storage, "asyncio", clock)
+    yield clock
+    assert not clock._wait_timers
+    assert not clock._close_timers
+
+
+@pytest.fixture
+def fast_pseudonymizer(tmp_path, monkeypatch):
+    """非窗口语义用例使用独立注册表，避免每个新身份等待默认合并窗口。"""
+    from briefdesk import pseudonym
+
+    instance = pseudonym.Pseudonymizer(tmp_path / "pseudonym", flush_window=0.0)
+    monkeypatch.setattr(pseudonym, "get_pseudonymizer", lambda: instance)
+    return instance
 
 
 @pytest.fixture(autouse=True)
