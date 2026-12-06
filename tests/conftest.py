@@ -20,6 +20,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import traceback
 from contextlib import asynccontextmanager
 from functools import wraps
@@ -214,6 +215,7 @@ _TEST_LOOPS: WeakSet[asyncio.AbstractEventLoop] = WeakSet()
 
 
 _TEST_TIMEOUT_SECONDS = float(os.environ.get("BRIEFDESK_TEST_TIMEOUT_SECONDS", "0") or "0")
+_WATCHDOG_DEADLINE_KEY = pytest.StashKey[float]()
 
 
 def _hang_dump_stream():
@@ -350,6 +352,7 @@ def pytest_runtest_protocol(item, nextitem):
     """
     timer = None
     if _TEST_TIMEOUT_SECONDS > 0:
+        item.stash[_WATCHDOG_DEADLINE_KEY] = time.monotonic() + _TEST_TIMEOUT_SECONDS
         timer = Timer(
             max(0, _TEST_TIMEOUT_SECONDS - 0.05), _dump_pending_tasks,
             args=(f"看门狗：{getattr(item, 'nodeid', '<unknown>')}",),
@@ -364,6 +367,19 @@ def pytest_runtest_protocol(item, nextitem):
     finally:
         if _TEST_TIMEOUT_SECONDS > 0:
             faulthandler.cancel_dump_traceback_later()
+            del item.stash[_WATCHDOG_DEADLINE_KEY]
         if timer is not None:
             timer.cancel()
             timer.join(timeout=_CANCEL_TIMEOUT_SECONDS)
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_exception_interact(node, call, report):
+    try:
+        return (yield)
+    finally:
+        deadline = node.stash.get(_WATCHDOG_DEADLINE_KEY, None)
+        if deadline is not None:
+            faulthandler.dump_traceback_later(
+                max(0.001, deadline - time.monotonic()), exit=True, file=_hang_dump_stream(),
+            )

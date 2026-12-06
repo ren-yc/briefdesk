@@ -2,11 +2,12 @@
 
 import asyncio
 import os
-import re
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -22,13 +23,12 @@ def _run_pytest_probe(test_path, env, setup=""):
         import pytest
         from tests import conftest
     """) + setup + textwrap.dedent("""
-        started = time.monotonic()
         result = pytest.main([
             sys.argv[1], "-q", "-s", "--tb=short",
             "-o", "asyncio_mode=auto", "-o", "asyncio_default_fixture_loop_scope=function",
             "--confcutdir=" + str(Path(sys.argv[1]).parent),
         ], plugins=[conftest])
-        print(f"自然退出；清理耗时={time.monotonic() - started:.3f}", flush=True)
+        print("自然退出", flush=True)
         raise SystemExit(result)
     """)
     return subprocess.run(
@@ -80,6 +80,104 @@ def test_watchdog_without_dump_path_falls_back_to_stderr(tmp_path):
     assert "test_stderr_watchdog.py" in completed.stderr
 
 
+def _failed_teardown_probe(tmp_path, *, remove_rearm=False):
+    dump_path = tmp_path / "failed-teardown-hang.txt"
+    started_path = tmp_path / "call-started.txt"
+    test_path = tmp_path / "test_failed_teardown.py"
+    test_path.write_text(textwrap.dedent(f"""
+        import time
+        from pathlib import Path
+        import pytest
+
+        @pytest.fixture
+        def resource():
+            yield
+            print("虚构失败后 teardown 已进入", flush=True)
+            time.sleep(2)
+
+        def test_failure_before_teardown(resource):
+            Path({str(started_path)!r}).write_text(str(time.monotonic()), encoding="utf-8")
+            time.sleep(0.2)
+            assert False, "虚构用例失败"
+    """), encoding="utf-8")
+    completed = _run_pytest_probe(
+        test_path, {**os.environ, "BRIEFDESK_TEST_TIMEOUT_SECONDS": "0.6",
+                    "BRIEFDESK_HANG_DUMP": str(dump_path)},
+        "conftest.pytest_exception_interact = lambda: None\n" if remove_rearm else "",
+    )
+    elapsed = time.monotonic() - float(started_path.read_text(encoding="utf-8"))
+    diagnostic = dump_path.read_text(encoding="utf-8") if dump_path.exists() else ""
+    return completed, diagnostic, elapsed
+
+
+def _assert_failed_teardown_watchdog(completed, diagnostic, elapsed):
+    output = completed.stdout + completed.stderr
+    assert "虚构失败后 teardown 已进入" in output, output
+    assert "Timeout" in diagnostic, "失败后的 teardown 未受到看门狗保护"
+    assert "test_failed_teardown.py" in diagnostic and "in resource" in diagnostic
+    assert "自然退出" not in output
+    assert completed.returncode != 0
+    assert elapsed < 1.5, f"用例预算为 0.6 秒，含退出余量实际耗时 {elapsed:.3f} 秒"
+
+
+def test_watchdog_survives_failure_before_hanging_teardown(tmp_path):
+    _assert_failed_teardown_watchdog(*_failed_teardown_probe(tmp_path))
+
+
+def test_watchdog_without_exception_rearm_mutation_is_rejected(tmp_path):
+    with pytest.raises(AssertionError, match="teardown 未受到看门狗保护"):
+        _assert_failed_teardown_watchdog(*_failed_teardown_probe(tmp_path, remove_rearm=True))
+
+
+def _normal_protocols_probe(tmp_path, *, remove_disarm=False):
+    dump_path = tmp_path / "normal-protocols-hang.txt"
+    test_path = tmp_path / "test_normal_protocols.py"
+    test_path.write_text(textwrap.dedent("""
+        import time
+        import pytest
+
+        @pytest.mark.parametrize("iteration", range(4))
+        def test_normal_protocol(iteration):
+            time.sleep(0.2)
+    """), encoding="utf-8")
+    setup = textwrap.dedent("""
+        import threading
+        original_main = pytest.main
+
+        def guarded_main(*args, **kwargs):
+            result = original_main(*args, **kwargs)
+            time.sleep(0.8)
+            assert not any(isinstance(worker, threading.Timer) for worker in threading.enumerate())
+            return result
+
+        pytest.main = guarded_main
+    """)
+    if remove_disarm:
+        setup += "conftest.faulthandler.cancel_dump_traceback_later = lambda: None\n"
+    completed = _run_pytest_probe(
+        test_path, {**os.environ, "BRIEFDESK_TEST_TIMEOUT_SECONDS": "0.6",
+                    "BRIEFDESK_HANG_DUMP": str(dump_path)}, setup,
+    )
+    diagnostic = dump_path.read_text(encoding="utf-8") if dump_path.exists() else ""
+    return completed, diagnostic
+
+
+def _assert_normal_protocols_exit(completed, diagnostic):
+    output = completed.stdout + completed.stderr
+    assert completed.returncode == 0, "正常用例后残留看门狗导致误退出：" + output
+    assert "4 passed" in output and "自然退出" in output
+    assert "Timeout" not in diagnostic
+
+
+def test_watchdog_normal_protocols_do_not_accumulate_or_leak(tmp_path):
+    _assert_normal_protocols_exit(*_normal_protocols_probe(tmp_path))
+
+
+def test_watchdog_without_disarm_mutation_is_rejected(tmp_path):
+    with pytest.raises(AssertionError, match="残留看门狗导致误退出"):
+        _assert_normal_protocols_exit(*_normal_protocols_probe(tmp_path, remove_disarm=True))
+
+
 def test_dump_path_change_preserves_armed_stream(tmp_path, monkeypatch):
     first_path = tmp_path / "first-hang.txt"
     second_path = tmp_path / "second-hang.txt"
@@ -99,7 +197,7 @@ def test_dump_path_change_preserves_armed_stream(tmp_path, monkeypatch):
         first.close()
 
 
-def _event_fixture_probe(tmp_path, *, remove_limit=False, fixture_kind="function"):
+def _event_fixture_probe(tmp_path, *, remove_limit=False, fixture_kind="function", startup_delay=0):
     dump_path = tmp_path / "event-hang-dump.txt"
     test_path = tmp_path / "test_event_cleanup.py"
     source = textwrap.dedent("""
@@ -132,7 +230,7 @@ def _event_fixture_probe(tmp_path, *, remove_limit=False, fixture_kind="function
         test_path, {**os.environ, "BRIEFDESK_TEST_TIMEOUT_SECONDS": "2",
                     "BRIEFDESK_HANG_DUMP": str(dump_path)},
         setup=f"conftest._CLEANUP_TIMEOUT_SECONDS = {None if remove_limit else 0.15!r}\n"
-              "conftest._CANCEL_TIMEOUT_SECONDS = 0.1\n",
+              f"conftest._CANCEL_TIMEOUT_SECONDS = 0.1\ntime.sleep({startup_delay!r})\n",
     )
     return completed, dump_path.read_text(encoding="utf-8")
 
@@ -143,9 +241,6 @@ def _assert_event_fixture_cleanup(completed, diagnostic):
     assert completed.returncode == 1, output
     assert "1 passed" in output and "1 error" in output
     assert "清理超时" in output and "fictional-event-waiter" in output
-    duration = re.search(r"清理耗时=([0-9.]+)", output)
-    assert duration is not None
-    assert float(duration[1]) < 2
     assert "fictional-event-waiter" in diagnostic
     assert "in fictional_event_waiter" in diagnostic
     assert "await event.wait()" in diagnostic
@@ -154,6 +249,10 @@ def _assert_event_fixture_cleanup(completed, diagnostic):
 @pytest.mark.parametrize("fixture_kind", ["function", "method"])
 def test_fixture_cleanup_bounds_unreleased_event_and_dumps_coroutine(tmp_path, fixture_kind):
     _assert_event_fixture_cleanup(*_event_fixture_probe(tmp_path, fixture_kind=fixture_kind))
+
+
+def test_fixture_cleanup_does_not_count_pytest_startup(tmp_path):
+    _assert_event_fixture_cleanup(*_event_fixture_probe(tmp_path, startup_delay=2.2))
 
 
 def test_fixture_cleanup_without_limit_mutation_is_rejected(tmp_path):
@@ -294,7 +393,7 @@ def test_rag_unreleased_gate_dumps_actual_teardown_and_waiter_stack(tmp_path):
 
 
 @pytest.mark.parametrize("outcome", ["normal", "exception", "external-cancel", "disabled"])
-def test_watchdog_always_disarms_without_rearming(monkeypatch, outcome):
+def test_watchdog_always_disarms_and_clears_deadline(monkeypatch, outcome):
     monkeypatch.setattr(test_config, "_TEST_TIMEOUT_SECONDS", 0 if outcome == "disabled" else 90)
     arm = Mock()
     cancel = Mock()
@@ -303,7 +402,9 @@ def test_watchdog_always_disarms_without_rearming(monkeypatch, outcome):
     monkeypatch.setattr(test_config, "_hang_dump_stream", lambda: None)
     timer = Mock()
     monkeypatch.setattr(test_config, "Timer", Mock(return_value=timer))
-    protocol = test_config.pytest_runtest_protocol(None, None)
+    monkeypatch.setattr(test_config.time, "monotonic", lambda: 100)
+    item = SimpleNamespace(stash=pytest.Stash())
+    protocol = test_config.pytest_runtest_protocol(item, None)
     next(protocol)
     if outcome == "exception":
         with pytest.raises(RuntimeError, match="模拟协议异常"):
@@ -322,6 +423,35 @@ def test_watchdog_always_disarms_without_rearming(monkeypatch, outcome):
         assert cancel.call_count == (2 if outcome == "external-cancel" else 1)
         timer.cancel.assert_called_once()
         timer.join.assert_called_once_with(timeout=test_config._CANCEL_TIMEOUT_SECONDS)
+    assert test_config._WATCHDOG_DEADLINE_KEY not in item.stash
+
+
+@pytest.mark.parametrize("remaining", [20, -1])
+def test_watchdog_rearms_after_exception_interaction_with_remaining_budget(monkeypatch, remaining):
+    item = SimpleNamespace(stash=pytest.Stash())
+    item.stash[test_config._WATCHDOG_DEADLINE_KEY] = 90
+    monkeypatch.setattr(test_config.time, "monotonic", lambda: 90 - remaining)
+    arm = Mock()
+    monkeypatch.setattr(test_config.faulthandler, "dump_traceback_later", arm)
+    monkeypatch.setattr(test_config, "_hang_dump_stream", lambda: None)
+    interaction = test_config.pytest_exception_interact(item, None, None)
+    next(interaction)
+    arm.assert_not_called()
+    with pytest.raises(StopIteration):
+        interaction.send(None)
+    arm.assert_called_once_with(max(0.001, remaining), exit=True, file=None)
+
+
+def test_watchdog_does_not_arm_outside_active_protocol(monkeypatch):
+    arm = Mock()
+    monkeypatch.setattr(test_config.faulthandler, "dump_traceback_later", arm)
+    interaction = test_config.pytest_exception_interact(
+        SimpleNamespace(stash=pytest.Stash()), None, None,
+    )
+    next(interaction)
+    with pytest.raises(StopIteration):
+        interaction.send(None)
+    arm.assert_not_called()
 
 
 @pytest.mark.parametrize("operation", ["wait", "timeout"])

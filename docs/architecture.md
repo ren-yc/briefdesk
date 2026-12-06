@@ -439,7 +439,7 @@ SSE 实时监听，指数退避 + 抖动自动重连（退避参数由 `WeFlowLe
 
 索引存储（index storage，`RagStorage`）独占 `paths.rag_index_dir(core_db_path)/index.sqlite`，与 `RagJournal` 共用数据库键和隔离数据根。只允许 `rag_chunks`、`rag_chunk_embeddings`、`rag_fts`、`rag_meta`、`rag_skipped` 及 FTS 影子表；首次开库发现非索引表就隔离连接；事务体返回后立即撤销写视图，再以同连接查询排空已接受的操作并复查 `sqlite_schema`，非索引表与同批写入一起回滚，不接管核心数据文件。`_ensure_db_ready()` 不返回原始连接，读写只能使用存储单元的受限视图。库层不查询核心表，启用会话、发送者身份、回填正文与 GC 宿主键均由引擎先在核心侧读取再传入。FTS 优先 trigram，短词走 LIKE；作用域过滤在 LIMIT 之前执行，隐私边界由 `scope_sql` 单源定义。纯占位符复用 `masking.PLACEHOLDER_ONLY_RE`，混合正文仍可索引。回归：`test_foreign_index_tables_are_quarantined_without_core_writes`、`test_transaction_rechecks_table_whitelist_before_commit`、`test_successful_transaction_revokes_view_before_publication`、`test_cancelled_unit_revokes_view_before_queue_settlement`、`test_index_db_sql_never_mentions_core_tables`、`test_scope_filters_before_limit_without_core_tables`、`test_core_facts_are_never_read_under_index_lock`。
 
-批次索引异常由 `RagPlugin.run` 记录并隔离，不中断核心批次循环或取消其余并发分类；取消异常仍向上传播。实时候选先读取核心事实并记录意图，再检查索引连接，因此隔离期间的新消息仍保留未确认键；失败同步写入恢复状态与原因，连接隔离后须重启恢复，核心 raw、处理标记、富化档案与卡片继续落库。回归：`test_quarantined_index_keeps_pipeline_and_classify_running`、`test_index_plugin_does_not_swallow_cancellation`。
+批次索引异常由 `RagPlugin.run` 记录并隔离，不中断核心批次循环或取消其余并发分类；取消异常仍向上传播。实时候选先读取核心事实并记录意图，再检查索引连接；清单仍有容量且写入成功时，隔离期间的新消息保留未确认键。清单满时新键不进清单，整批索引写入被拒绝；未记录的新键只能靠重启后的回填或差异发现兜底，不保证超出回填窗口的旧消息自动补齐。失败同步写入恢复状态与原因，连接隔离后须重启恢复，核心 raw、处理标记、富化档案与卡片继续落库。回归：`test_quarantined_index_keeps_pipeline_and_classify_running`、`test_index_plugin_does_not_swallow_cancellation`、`test_journal_limit_skips_entire_index_write`。
 
 回填正文查询用 VALUES 支撑的公共表表达式（common table expression，`candidate_keys`）将候选键组织为键表，与 `raw_messages` 按 `(source, msg_id)` 连接并驱动主键查找；档案与卡片的两个 LEFT JOIN 不变。`by_key` 按传入候选重建结果，保留重复候选及各自的 chunk 正文，跳过不存在的宿主。回归：`test_backfill_bodies_only_candidates_in_candidate_order`、`test_backfill_bodies_candidate_cte_drives_primary_key_lookup`。
 
@@ -509,9 +509,11 @@ GC 的跳过登记复核先按稳定键取得无 chunk 的键页，再读取这�
 
 租约回归显式推进到过期边界与新世代，避免平台时钟粒度让旧持有者误删测试中的接管租约。回归：`test_lease_competition_and_stale_takeover`。
 
-环境变量 `BRIEFDESK_TEST_TIMEOUT_SECONDS` 启用的看门狗覆盖整个用例协议，包括夹具清理，正常或异常结束均撤销定时器；异常交互已有的取消路径不重新武装。回归：`test_watchdog_covers_entire_test_protocol`、`test_watchdog_always_disarms_without_rearming`。
+环境变量 `BRIEFDESK_TEST_TIMEOUT_SECONDS` 启用的看门狗覆盖整个用例协议，包括失败后的夹具清理，正常或异常结束均撤销定时器并清除用例截止时间。pytest 的异常交互会取消全进程唯一的 faulthandler 定时器，外层 hook 在交互结束后按原截止时间的剩余预算重新武装，不给失败用例续期；收集期异常或未启用看门狗时不武装。异常交互本身若挂起，定时器仍可能处于已取消状态。用例协议之外的启动、收集、会话清理与解释器退出不受这条看门狗保护，其他插件在重武装后覆盖或取消同一定时器也可能造成保护空隙。回归：`test_watchdog_covers_entire_test_protocol`、`test_watchdog_survives_failure_before_hanging_teardown`、`test_watchdog_rearms_after_exception_interaction_with_remaining_budget`、`test_watchdog_normal_protocols_do_not_accumulate_or_leak`、`test_watchdog_always_disarms_and_clears_deadline`、`test_watchdog_does_not_arm_outside_active_protocol`。
 
 异步生成器夹具的清理统一由 `tests/conftest.py` 的 `pytest_fixture_setup` 包装，使用真实 `asyncio.wait`，默认等待上限为 10 秒；超时先记录未完成任务的名称与协程等待链，再取消本夹具启动的任务，取消确认另限 1 秒，不使用会继续等待取消完成的 `wait_for`。RAG 用例的异常收尾与基准监管的 `asyncTearDown` 也使用同一清理入口；协程拒绝取消时不继续等待，由整个用例协议的看门狗兜底。回归：`test_fixture_cleanup_bounds_unreleased_event_and_dumps_coroutine`、`test_cleanup_cancel_confirmation_is_also_bounded`、`test_fixture_cleanup_without_limit_mutation_is_rejected`。
+
+基准监管的测试清理即使超时，仍在 `finally` 中撤销 patch、复位运行与报告缓存、删除临时目录，原清理超时继续向上传播。清理守卫保留子进程超时与自然退出检查，不把 pytest 插件加载或收集时间计入清理期限；启动前故意延迟也不误报清理超时。回归：`test_supervisor_cleanup_timeout_still_restores_state`、`test_fixture_cleanup_bounds_unreleased_event_and_dumps_coroutine`、`test_fixture_cleanup_does_not_count_pytest_startup`。
 
 任务对象栈与线程栈共用 `BRIEFDESK_HANG_DUMP` 指定的文件，未设置时退回 stderr；看门狗在终止进程前额外记录任务对象栈，避免去掉夹具清理上限后只剩事件循环的线程栈。不同诊断路径的句柄保留到会话结束，避免切换路径时关闭已武装看门狗的文件描述符。任务诊断仅写任务标识与源码帧，不输出帧的局部变量值。回归：`test_watchdog_without_dump_path_falls_back_to_stderr`、`test_fixture_cleanup_without_limit_mutation_is_rejected`、`test_dump_path_change_preserves_armed_stream`。
 

@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 from fastapi import HTTPException
 
 from briefdesk.plugins.benchmark import router as bench_router
@@ -104,6 +105,59 @@ def _make_completed(run_dir: Path, started_at: str, run_id: str) -> None:
     (run_dir / "report.html").write_text("<html></html>", encoding="utf-8")
 
 
+async def test_supervisor_cleanup_timeout_still_restores_state(tmp_path, monkeypatch):
+    from tests import conftest as test_config
+
+    class RefusesExitProc(_FakeProc):
+        def __init__(self):
+            super().__init__()
+            self.killed = False
+            self.release = asyncio.Event()
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            self.killed = True
+
+        async def wait(self):
+            if not self.killed:
+                raise TimeoutError("虚构子进程未响应 terminate")
+            await self.release.wait()
+            return self.returncode
+
+    monkeypatch.setenv("BRIEFDESK_HANG_DUMP", str(tmp_path / "supervisor-cleanup-hang.txt"))
+    monkeypatch.setattr(test_config, "_CLEANUP_TIMEOUT_SECONDS", 0.05)
+    names = ("_runs_root", "_cases_sources", "_settings")
+    originals = {name: getattr(supervisor, name) for name in names}
+    case = SupervisorTest()
+    case.setUp()
+    proc = RefusesExitProc()
+    supervisor._current = supervisor._Run(
+        run_id="fictional-stubborn-run", run_dir=case.run_root, features=[],
+        started_at="2026-01-01 00:00:00", t0=0, proc=proc, pause=False,
+    )
+    supervisor._last = {"run_id": "fictional-last-run"}
+    supervisor._last_cache = {"run_id": "fictional-cached-run"}
+    try:
+        with pytest.raises(RuntimeError, match="基准监管异步清理 清理超时"):
+            await case.asyncTearDown()
+        assert proc.terminated and proc.killed
+        assert all(getattr(supervisor, name) is original for name, original in originals.items())
+        assert supervisor._current is None
+        assert supervisor._last is None
+        assert supervisor._last_cache is None
+        assert not case.base.exists()
+    finally:
+        proc.release.set()
+        for patcher in case._patches:
+            patcher.stop()
+        supervisor._current = None
+        supervisor._last = None
+        supervisor._last_cache = None
+        case._tmp.cleanup()
+
+
 class SupervisorTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -130,13 +184,15 @@ class SupervisorTest(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         # 任何还在跑的运行都要收掉，否则子进程会活过测试进程
-        await _bounded_cleanup(supervisor.stop_all(), label="基准监管异步清理")
-        for p in self._patches:
-            p.stop()
-        supervisor._current = None
-        supervisor._last = None
-        supervisor._last_cache = None
-        self._tmp.cleanup()
+        try:
+            await _bounded_cleanup(supervisor.stop_all(), label="基准监管异步清理")
+        finally:
+            for patcher in self._patches:
+                patcher.stop()
+            supervisor._current = None
+            supervisor._last = None
+            supervisor._last_cache = None
+            self._tmp.cleanup()
 
     def _pin_spawn(self):
         """把运行钉在「子进程已起、尚未退出」上：只替换 spawn 一步。
