@@ -229,8 +229,21 @@ def _event_fixture_probe(tmp_path, *, remove_limit=False, fixture_kind="function
     completed = _run_pytest_probe(
         test_path, {**os.environ, "BRIEFDESK_TEST_TIMEOUT_SECONDS": "2",
                     "BRIEFDESK_HANG_DUMP": str(dump_path)},
-        setup=f"conftest._CLEANUP_TIMEOUT_SECONDS = {None if remove_limit else 0.15!r}\n"
-              f"conftest._CANCEL_TIMEOUT_SECONDS = 0.1\ntime.sleep({startup_delay!r})\n",
+        # 延迟必须发生在 pytest 启动之后：放在 pytest.main 之前只能测到「调用前先睡了
+        # 一觉」，测不到「pytest 自身启动或收集变慢会不会被误判成清理超时」。
+        setup=(
+            f"conftest._CLEANUP_TIMEOUT_SECONDS = {None if remove_limit else 0.15!r}\n"
+            "conftest._CANCEL_TIMEOUT_SECONDS = 0.1\n"
+        ) + ((
+            "class _StartupDelay:\n"
+            "    def pytest_sessionstart(self, session):\n"
+            f"        time.sleep({startup_delay!r})\n"
+            "_original_main = pytest.main\n"
+            "def _main_with_delay(*args, **kwargs):\n"
+            "    kwargs['plugins'] = [*(kwargs.get('plugins') or []), _StartupDelay()]\n"
+            "    return _original_main(*args, **kwargs)\n"
+            "pytest.main = _main_with_delay\n"
+        ) if startup_delay else ""),
     )
     return completed, dump_path.read_text(encoding="utf-8")
 
