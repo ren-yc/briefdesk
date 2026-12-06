@@ -94,6 +94,10 @@ jobs:
 
       - name: Test (pytest)
         run: python -m pytest tests/
+        env:
+          # 单条用例超时即打印全线程栈并退出：CI 上停滞原本只表现为
+          # 「整个 job 被取消」，拿不到任何现场。
+          BRIEFDESK_TEST_TIMEOUT_SECONDS: "90"
 
   # 独立的 Linux 冒烟 job：只覆盖 POSIX 侧的子进程与终止语义（Windows job 跑不到
   # 这些差异），不扩全量矩阵——全量仍只在 windows-latest 跑。选中的文件是纯

@@ -14,6 +14,7 @@ config 早已冻结成真实路径。会话级临时目录在解释器退出时�
 
 import asyncio
 import atexit
+import faulthandler
 import os
 import shutil
 import tempfile
@@ -185,3 +186,22 @@ def fake_embed_provider():
         return provider
 
     return _make
+
+
+_TEST_TIMEOUT_SECONDS = float(os.environ.get("BRIEFDESK_TEST_TIMEOUT_SECONDS", "0") or "0")
+
+
+def pytest_runtest_setup(item):
+    """按用例武装看门狗：超时就打印全线程栈并退出。
+
+    为什么用环境变量控制而不默认开启：本地偶发长用例不必被打断，而 CI 上
+    停滞会吃掉整个 job 的预算、只留下「被取消」这一条信息。看门狗把那种
+    结局换成「指名到用例 + 全线程栈」的失败，才有东西可查。
+    """
+    if _TEST_TIMEOUT_SECONDS > 0:
+        faulthandler.dump_traceback_later(_TEST_TIMEOUT_SECONDS, exit=True)
+
+
+def pytest_runtest_teardown(item, nextitem):
+    if _TEST_TIMEOUT_SECONDS > 0:
+        faulthandler.cancel_dump_traceback_later()
