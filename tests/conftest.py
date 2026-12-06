@@ -48,6 +48,8 @@ class _RagStorageClock:
     外层 wait_for 仅防止握手协议失效，不作为被测超时的触发器。
     """
 
+    REAL_TIMEOUT_SECONDS = 30.0
+
     def __init__(self):
         self.now = 0.0
         self.wait_started = asyncio.Queue()
@@ -83,11 +85,15 @@ class _RagStorageClock:
         self.wait_started.put_nowait(deadline)
         if timeout <= 0:
             expiration.set_result(None)
+        real_deadline = self._loop.time() + self.REAL_TIMEOUT_SECONDS
         try:
             while remaining and not expiration.done():
                 finished, _ = await self._wait(
                     remaining | {expiration}, return_when=asyncio.FIRST_COMPLETED,
+                    timeout=max(0.0, real_deadline - self._loop.time()),
                 )
+                if not finished:
+                    raise RuntimeError("虚拟时钟未推进，真实兜底超时：asyncio.wait")
                 remaining.difference_update(finished)
             finished = {task for task in tasks if task.done()}
             return finished, tasks - finished
@@ -97,14 +103,19 @@ class _RagStorageClock:
 
     @asynccontextmanager
     async def timeout(self, seconds):
-        async with self._timeout(None) as timer:
-            deadline = self.now + seconds
-            self._close_timers[timer] = deadline
-            self.close_started.put_nowait(deadline)
-            try:
-                yield timer
-            finally:
-                self._close_timers.pop(timer)
+        deadline = self.now + seconds
+        try:
+            async with self._timeout(self.REAL_TIMEOUT_SECONDS) as timer:
+                self._close_timers[timer] = deadline
+                self.close_started.put_nowait(deadline)
+                try:
+                    yield timer
+                finally:
+                    self._close_timers.pop(timer)
+        except TimeoutError as failure:
+            if timer.expired() and self.now < deadline:
+                raise RuntimeError("虚拟时钟未推进，真实兜底超时：asyncio.timeout") from failure
+            raise
 
 
 @pytest.fixture
@@ -191,7 +202,8 @@ def fake_embed_provider():
 _TEST_TIMEOUT_SECONDS = float(os.environ.get("BRIEFDESK_TEST_TIMEOUT_SECONDS", "0") or "0")
 
 
-def pytest_runtest_setup(item):
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_protocol(item, nextitem):
     """按用例武装看门狗：超时就打印全线程栈并退出。
 
     为什么用环境变量控制而不默认开启：本地偶发长用例不必被打断，而 CI 上
@@ -200,8 +212,8 @@ def pytest_runtest_setup(item):
     """
     if _TEST_TIMEOUT_SECONDS > 0:
         faulthandler.dump_traceback_later(_TEST_TIMEOUT_SECONDS, exit=True)
-
-
-def pytest_runtest_teardown(item, nextitem):
-    if _TEST_TIMEOUT_SECONDS > 0:
-        faulthandler.cancel_dump_traceback_later()
+    try:
+        return (yield)
+    finally:
+        if _TEST_TIMEOUT_SECONDS > 0:
+            faulthandler.cancel_dump_traceback_later()

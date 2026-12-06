@@ -505,13 +505,19 @@ GC 的跳过登记复核先按稳定键取得无 chunk 的键页，再读取这�
 
 结算整体受 `storage.SETTLEMENT_TIMEOUT` 的统一截止时间约束，默认总预算为 5 秒，最后 1 秒预留给取消确认。超时不依赖外部取消，工作线程卡住时也会进入隔离；重新开始排空不领取新的截止时间。回归：`test_bad_vector_cleanup_settlement_timeout_retires_engine`、`test_queued_sql_timeout_quarantines_whole_connection`。
 
-结算回归使用存储模块专属的受控时钟，并握手确认排空、取消与回收状态，不修改事件循环的真实时钟；租约回归显式推进到过期边界与新世代，避免平台时钟粒度让旧持有者误删测试中的接管租约。回归：`test_bad_vector_cleanup_settlement_timeout_retires_engine`、`test_lease_competition_and_stale_takeover`。
+结算回归使用存储模块专属的受控时钟，并握手确认排空、取消与回收状态，不修改事件循环的真实时钟；虚拟等待另有真实兜底期限，时钟未推进时明确报错，不替代虚拟预算。回归：`test_bad_vector_cleanup_settlement_timeout_retires_engine`、`test_clock_without_advance_fails_on_real_fallback`、`test_clock_virtual_deadline_keeps_original_timeout_semantics`。
+
+租约回归显式推进到过期边界与新世代，避免平台时钟粒度让旧持有者误删测试中的接管租约。回归：`test_lease_competition_and_stale_takeover`。
+
+环境变量 `BRIEFDESK_TEST_TIMEOUT_SECONDS` 启用的看门狗覆盖整个用例协议，包括夹具清理，正常或异常结束均撤销定时器；异常交互已有的取消路径不重新武装。回归：`test_watchdog_covers_entire_test_protocol`、`test_watchdog_always_disarms_without_rearming`。
 
 真实文件库路径夹具不拥有连接，使用方必须关闭主库与嵌入库；子进程守卫同时覆盖用例成功与失败后的工作线程回收。回归：`test_core_connection_fixture_reaps_workers`。
 
 自消息回查用例在断言后停止监听器并等待冲刷，不能把批缓冲定时任务留给测试运行器取消。回归：`test_lookback_miss_fails_open`、`test_same_rawid_looks_up_once`。
 
 放弃结算时先隔离整个索引并撤销视图，再取消所有排空任务，在同一总截止内等待取消完成。未决任务超过总截止时可以释放索引锁，但连接永久不可复用，后台关闭仍继续回收工作线程；清缓存不能解除隔离。回归：`test_bad_vector_cleanup_exhausted_retries_does_not_release_unsettled`、`test_cancelled_unit_revokes_view_before_queue_settlement`、`test_quarantine_rejects_retained_views_and_close_never_revives`。
+
+索引工作线程的 `join` 使用独立真实期限，超过期限仍存活时隔离索引并记录“索引 worker 未能回收”，关闭以明确异常返回，不把无限等待留给默认线程池。回归：`test_close_unresponsive_worker_is_bounded_and_quarantined`、`test_cancelled_close_still_reaps_index_worker`、`test_close_error_still_joins_the_index_worker`。
 
 队列是否排空只能由同连接查询返回确认，不能从 `in_transaction` 的旧值推断。取消时已排队的 BEGIN、DELETE 或 COMMIT 可能尚未执行；查询或事务终态未确认就隔离整个索引，避免下一位写入者发布遗留 SQL。回归：`test_pending_begin_is_not_mistaken_for_finished_transaction`、`test_queued_sql_timeout_quarantines_whole_connection`。
 

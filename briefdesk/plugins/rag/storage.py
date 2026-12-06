@@ -20,6 +20,7 @@ from briefdesk.plugins.rag.journal import DirectoryDurability
 
 SETTLEMENT_TIMEOUT = 5.0
 CLOSE_TIMEOUT = 5.0
+WORKER_JOIN_TIMEOUT = 1.0
 logger = logging.getLogger(__name__)
 INDEX_TABLES = frozenset({
     "rag_chunks", "rag_chunk_embeddings", "rag_meta", "rag_skipped", "rag_fts",
@@ -341,7 +342,12 @@ class RagStorage:
         finally:
             worker = getattr(self._connection, "_thread", self._connection)
             if isinstance(worker, Thread) and worker.ident is not None:
-                await asyncio.to_thread(worker.join)
+                await asyncio.to_thread(worker.join, WORKER_JOIN_TIMEOUT)
+                if worker.is_alive():
+                    reason = "索引 worker 未能回收：真实 join 等待超时"
+                    self.quarantine(reason)
+                    logger.error("rag: %s，连接已隔离", reason)
+                    raise RuntimeError(f"{reason}，连接已隔离")
 
     def quarantine(self, reason: str) -> None:
         if not self._quarantined:

@@ -33,6 +33,7 @@
 
 ### 修复
 
+- 用例看门狗覆盖夹具清理并可靠撤销定时器；索引受控时钟的等待增加真实兜底，索引 worker 的限时回收失败明确报错并隔离连接。回归：`test_watchdog_covers_entire_test_protocol`、`test_watchdog_always_disarms_without_rearming`、`test_clock_without_advance_fails_on_real_fallback`、`test_clock_virtual_deadline_keeps_original_timeout_semantics`、`test_close_unresponsive_worker_is_bounded_and_quarantined`。
 - RAG 批次索引异常不再中断核心入库或取消其余并发分类；隔离连接仍先记录候选键，错误保留日志与恢复状态，重启后补齐未确认索引。回归：`test_quarantined_index_keeps_pipeline_and_classify_running`、`test_index_plugin_does_not_swallow_cancellation`。
 - RAG 回填正文改用 VALUES 候选键表驱动核心消息主键查询，保留档案与卡片的 LEFT JOIN、候选顺序及逐候选 chunk 正文。回归：`test_backfill_bodies_only_candidates_in_candidate_order`、`test_backfill_bodies_candidate_cte_drives_primary_key_lookup`。
 - RAG 启动先恢复待办再预热；恢复失败跳过预热并由维护循环重试，避免旧维度多数误删已确认向量。回归：`test_activate_recovers_dimensions_before_warming`。

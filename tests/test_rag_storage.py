@@ -1207,6 +1207,30 @@ async def test_cancelled_close_still_reaps_index_worker(index_store, monkeypatch
     join.assert_called_once()
 
 
+async def test_close_unresponsive_worker_is_bounded_and_quarantined(tmp_path, monkeypatch, caplog):
+    store = RagStorage(tmp_path / "fictional-core.sqlite", data_root=tmp_path)
+    release = Event()
+    worker = Thread(target=release.wait, name="fictional-stuck-index-worker")
+    worker.start()
+    store._connection = SimpleNamespace(_thread=worker, close=AsyncMock())
+    monkeypatch.setattr(rag_storage, "WORKER_JOIN_TIMEOUT", 0.05)
+    try:
+        with pytest.raises(RuntimeError, match="索引 worker 未能回收"):
+            await asyncio.wait_for(store.close(), 0.8)
+        assert store.is_closed and store.is_quarantined
+        assert "索引 worker 未能回收" in store.reason
+        assert "索引 worker 未能回收" in caplog.text
+        assert worker.is_alive()
+        assert store._close_task.done()
+        with pytest.raises(RuntimeError, match="隔离"):
+            await store.open()
+    finally:
+        release.set()
+        await asyncio.to_thread(worker.join, 2)
+        await asyncio.gather(store._close_task, return_exceptions=True)
+        assert not worker.is_alive()
+
+
 async def test_close_timeout_quarantines_without_stalling_core(
     index_store, memory_db, monkeypatch, rag_storage_clock,
 ):
