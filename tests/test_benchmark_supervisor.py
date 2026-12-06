@@ -24,6 +24,7 @@ from fastapi import HTTPException
 
 from briefdesk.plugins.benchmark import router as bench_router
 from briefdesk.plugins.benchmark import supervisor
+from tests.conftest import _bounded_cleanup
 
 _OFFLINE_CASE = {
     "id": "sup-1",
@@ -129,7 +130,7 @@ class SupervisorTest(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         # 任何还在跑的运行都要收掉，否则子进程会活过测试进程
-        await supervisor.stop_all()
+        await _bounded_cleanup(supervisor.stop_all(), label="基准监管异步清理")
         for p in self._patches:
             p.stop()
         supervisor._current = None

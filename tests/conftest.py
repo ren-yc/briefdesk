@@ -15,13 +15,20 @@ config 早已冻结成真实路径。会话级临时目录在解释器退出时�
 import asyncio
 import atexit
 import faulthandler
+import inspect
 import os
 import shutil
+import sys
 import tempfile
+import traceback
 from contextlib import asynccontextmanager
+from functools import wraps
 from pathlib import Path
+from threading import Timer
 from types import SimpleNamespace
+from typing import TextIO
 from unittest.mock import Mock
+from weakref import WeakSet
 
 _SESSION_TMP = Path(tempfile.mkdtemp(prefix="briefdesk-tests-"))
 atexit.register(shutil.rmtree, _SESSION_TMP, True)
@@ -199,7 +206,11 @@ def fake_embed_provider():
     return _make
 
 
-_HANG_DUMP_HANDLE = None
+_HANG_DUMP_HANDLES: dict[str, TextIO] = {}
+_CLEANUP_TIMEOUT_SECONDS = 10.0
+_CANCEL_TIMEOUT_SECONDS = 1.0
+_REAL_ASYNCIO_WAIT = asyncio.wait
+_TEST_LOOPS: WeakSet[asyncio.AbstractEventLoop] = WeakSet()
 
 
 _TEST_TIMEOUT_SECONDS = float(os.environ.get("BRIEFDESK_TEST_TIMEOUT_SECONDS", "0") or "0")
@@ -211,16 +222,122 @@ def _hang_dump_stream():
     CI 用 BRIEFDESK_HANG_DUMP 指定路径，并由一个 always() 步骤回显；未指定时
     退回默认 stderr，本地行为不变。
     """
-    global _HANG_DUMP_HANDLE
     path = os.environ.get("BRIEFDESK_HANG_DUMP", "")
     if not path:
         return None
-    if _HANG_DUMP_HANDLE is None or _HANG_DUMP_HANDLE.closed:
+    stream = _HANG_DUMP_HANDLES.get(path)
+    if stream is None or stream.closed:
         # 句柄必须活到 faulthandler 真正写栈那一刻，不能用 with 关掉。
-        _HANG_DUMP_HANDLE = open(  # noqa: SIM115
+        stream = open(  # noqa: SIM115
             path, "a", encoding="utf-8", buffering=1
         )
-    return _HANG_DUMP_HANDLE
+        _HANG_DUMP_HANDLES[path] = stream
+    return stream
+
+
+def pytest_sessionfinish():
+    for stream in _HANG_DUMP_HANDLES.values():
+        stream.close()
+    _HANG_DUMP_HANDLES.clear()
+
+
+def _dump_pending_tasks(reason):
+    stream = _hang_dump_stream() or sys.stderr
+    print(f"\nasyncio 未完成任务：{reason}", file=stream)
+    tasks = {task for loop in tuple(_TEST_LOOPS) if not loop.is_closed()
+             for task in asyncio.all_tasks(loop) if not task.done()}
+    for task in sorted(tasks, key=lambda pending: pending.get_name()):
+        print(repr(task), file=stream)
+        frames = task.get_stack()
+        coroutines = [task.get_coro()]
+        seen = set()
+        while coroutines:
+            coroutine = coroutines.pop()
+            if coroutine is None or id(coroutine) in seen:
+                continue
+            seen.add(id(coroutine))
+            frame = getattr(coroutine, "cr_frame", None) or getattr(coroutine, "ag_frame", None)
+            if frame is not None:
+                if frame not in frames:
+                    frames.append(frame)
+                generator = frame.f_locals.get("generator")
+                if inspect.isasyncgen(generator):
+                    coroutines.append(generator)
+            coroutines.append(
+                getattr(coroutine, "cr_await", None)
+                or getattr(coroutine, "ag_await", None)
+                or getattr(coroutine, "gi_yieldfrom", None)
+            )
+        for frame in frames:
+            traceback.print_stack(frame, limit=1, file=stream)
+    stream.flush()
+    return tasks
+
+
+async def _bounded_cleanup(awaitable, *, label, baseline=None, timeout=None):
+    task = asyncio.ensure_future(awaitable)
+    loop = task.get_loop()
+    _TEST_LOOPS.add(loop)
+    if isinstance(task, asyncio.Task) and task is not awaitable:
+        task.set_name(label)
+    limit = _CLEANUP_TIMEOUT_SECONDS if timeout is None else timeout
+    _, pending = await _REAL_ASYNCIO_WAIT({task}, timeout=limit)
+    if not pending:
+        return task.result()
+    unfinished = _dump_pending_tasks(f"{label} 清理超时（{limit} 秒）")
+    owned = pending | (
+        {unfinished_task for unfinished_task in unfinished
+         if unfinished_task.get_loop() is loop and unfinished_task not in baseline}
+        if baseline is not None else set()
+    )
+    owned.discard(asyncio.current_task())
+    names = ", ".join(repr(unfinished_task) for unfinished_task in unfinished)
+    for unfinished_task in owned:
+        unfinished_task.cancel(f"{label} 清理超时")
+    _, stubborn = await _REAL_ASYNCIO_WAIT(owned, timeout=_CANCEL_TIMEOUT_SECONDS)
+    if stubborn:
+        _dump_pending_tasks(f"{label} 取消确认超时")
+    for finished_task in owned - stubborn:
+        if not finished_task.cancelled():
+            finished_task.exception()
+    raise RuntimeError(f"{label} 清理超时；未完成任务：{names}")
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_fixture_setup(fixturedef, request):
+    original = fixturedef.func
+    if not inspect.isasyncgenfunction(original):
+        result = yield
+        if isinstance(result, asyncio.Runner):
+            _TEST_LOOPS.add(result.get_loop())
+        return result
+    fixture_function = original.__func__ if inspect.ismethod(original) else original
+
+    @wraps(original)
+    async def bounded_fixture(*args, **kwargs):
+        generator = fixture_function(*args, **kwargs)
+        _TEST_LOOPS.add(asyncio.get_running_loop())
+        baseline = set(asyncio.all_tasks())
+        yield await anext(generator)
+
+        async def finish():
+            try:
+                await anext(generator)
+            except StopAsyncIteration:
+                return
+            raise RuntimeError("异步夹具只能 yield 一次")
+
+        await _bounded_cleanup(
+            finish(), label=f"夹具 {original.__qualname__} finalizer", baseline=baseline,
+        )
+
+    fixturedef.func = (
+        bounded_fixture.__get__(original.__self__) if inspect.ismethod(original) else bounded_fixture
+    )
+    try:
+        return (yield)
+    finally:
+        fixturedef.func = original
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
@@ -231,7 +348,14 @@ def pytest_runtest_protocol(item, nextitem):
     停滞会吃掉整个 job 的预算、只留下「被取消」这一条信息。看门狗把那种
     结局换成「指名到用例 + 全线程栈」的失败，才有东西可查。
     """
+    timer = None
     if _TEST_TIMEOUT_SECONDS > 0:
+        timer = Timer(
+            max(0, _TEST_TIMEOUT_SECONDS - 0.05), _dump_pending_tasks,
+            args=(f"看门狗：{getattr(item, 'nodeid', '<unknown>')}",),
+        )
+        timer.daemon = True
+        timer.start()
         faulthandler.dump_traceback_later(
             _TEST_TIMEOUT_SECONDS, exit=True, file=_hang_dump_stream()
         )
@@ -240,3 +364,6 @@ def pytest_runtest_protocol(item, nextitem):
     finally:
         if _TEST_TIMEOUT_SECONDS > 0:
             faulthandler.cancel_dump_traceback_later()
+        if timer is not None:
+            timer.cancel()
+            timer.join(timeout=_CANCEL_TIMEOUT_SECONDS)

@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -13,8 +14,34 @@ import pytest
 from tests import conftest as test_config
 
 
+def _run_pytest_probe(test_path, env, setup=""):
+    script = textwrap.dedent("""
+        import sys
+        import time
+        from pathlib import Path
+        import pytest
+        from tests import conftest
+    """) + setup + textwrap.dedent("""
+        started = time.monotonic()
+        result = pytest.main([
+            sys.argv[1], "-q", "-s", "--tb=short",
+            "-o", "asyncio_mode=auto", "-o", "asyncio_default_fixture_loop_scope=function",
+            "--confcutdir=" + str(Path(sys.argv[1]).parent),
+        ], plugins=[conftest])
+        print(f"自然退出；清理耗时={time.monotonic() - started:.3f}", flush=True)
+        raise SystemExit(result)
+    """)
+    return subprocess.run(
+        [sys.executable, "-c", script, str(test_path)],
+        cwd=Path(__file__).resolve().parents[1], check=False,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+        env={**env, "PYTHONIOENCODING": "utf-8"},
+    )
+
+
 @pytest.mark.parametrize("phase", ["setup", "call", "finalizer"])
 def test_watchdog_covers_entire_test_protocol(tmp_path, phase):
+    dump_path = tmp_path / "hang-dump.txt"
     test_path = tmp_path / "test_watchdog_target.py"
     test_path.write_text(textwrap.dedent(f"""
         import time
@@ -32,24 +59,238 @@ def test_watchdog_covers_entire_test_protocol(tmp_path, phase):
             if {phase!r} == "call":
                 time.sleep(2)
     """), encoding="utf-8")
-    script = textwrap.dedent("""
-        import sys
-        from pathlib import Path
-        import pytest
-        from tests import conftest
-        raise SystemExit(pytest.main([
-            sys.argv[1], "-q", "-s", "--confcutdir=" + str(Path(sys.argv[1]).parent),
-        ], plugins=[conftest]))
-    """)
-    completed = subprocess.run(
-        [sys.executable, "-c", script, str(test_path)],
-        cwd=Path(__file__).resolve().parents[1], check=False,
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
-        env={**os.environ, "BRIEFDESK_TEST_TIMEOUT_SECONDS": "0.3", "PYTHONIOENCODING": "utf-8"},
+    completed = _run_pytest_probe(
+        test_path, {**os.environ, "BRIEFDESK_TEST_TIMEOUT_SECONDS": "0.3",
+                    "BRIEFDESK_HANG_DUMP": str(dump_path)},
     )
     assert completed.returncode != 0, completed.stdout + completed.stderr
+    diagnostic = dump_path.read_text(encoding="utf-8")
+    assert "Timeout" in diagnostic
+    assert "test_watchdog_target.py" in diagnostic
+
+
+def test_watchdog_without_dump_path_falls_back_to_stderr(tmp_path):
+    test_path = tmp_path / "test_stderr_watchdog.py"
+    test_path.write_text("import time\ndef test_blocked():\n    time.sleep(2)\n", encoding="utf-8")
+    env = {**os.environ, "BRIEFDESK_TEST_TIMEOUT_SECONDS": "0.3"}
+    env.pop("BRIEFDESK_HANG_DUMP", None)
+    completed = _run_pytest_probe(test_path, env)
+    assert completed.returncode != 0
     assert "Timeout" in completed.stderr
-    assert "test_watchdog_target.py" in completed.stderr
+    assert "test_stderr_watchdog.py" in completed.stderr
+
+
+def test_dump_path_change_preserves_armed_stream(tmp_path, monkeypatch):
+    first_path = tmp_path / "first-hang.txt"
+    second_path = tmp_path / "second-hang.txt"
+    monkeypatch.setenv("BRIEFDESK_HANG_DUMP", str(first_path))
+    first = test_config._hang_dump_stream()
+    try:
+        monkeypatch.setenv("BRIEFDESK_HANG_DUMP", str(second_path))
+        second = test_config._hang_dump_stream()
+        try:
+            assert not first.closed
+            assert second is not first
+            first.write("线程栈句柄保持有效\n")
+            assert first_path.read_text(encoding="utf-8") == "线程栈句柄保持有效\n"
+        finally:
+            second.close()
+    finally:
+        first.close()
+
+
+def _event_fixture_probe(tmp_path, *, remove_limit=False, fixture_kind="function"):
+    dump_path = tmp_path / "event-hang-dump.txt"
+    test_path = tmp_path / "test_event_cleanup.py"
+    source = textwrap.dedent("""
+        import asyncio
+        import pytest
+
+        async def fictional_event_waiter(event):
+            await event.wait()
+
+        @pytest.fixture
+        async def forgotten_event():
+            event = asyncio.Event()
+            task = asyncio.create_task(fictional_event_waiter(event), name="fictional-event-waiter")
+            await asyncio.sleep(0)
+            yield task
+            await asyncio.gather(task)
+
+        async def test_event_is_never_released(forgotten_event):
+            assert not forgotten_event.done()
+    """)
+    if fixture_kind == "method":
+        source = source[:source.index("@pytest.fixture")] + "class TestEventCleanup:\n" + textwrap.indent(
+            source[source.index("@pytest.fixture"):].replace(
+                "forgotten_event():", "forgotten_event(self):"
+            ).replace("test_event_is_never_released(forgotten_event)",
+                      "test_event_is_never_released(self, forgotten_event)"), "    "
+        )
+    test_path.write_text(source, encoding="utf-8")
+    completed = _run_pytest_probe(
+        test_path, {**os.environ, "BRIEFDESK_TEST_TIMEOUT_SECONDS": "2",
+                    "BRIEFDESK_HANG_DUMP": str(dump_path)},
+        setup=f"conftest._CLEANUP_TIMEOUT_SECONDS = {None if remove_limit else 0.15!r}\n"
+              "conftest._CANCEL_TIMEOUT_SECONDS = 0.1\n",
+    )
+    return completed, dump_path.read_text(encoding="utf-8")
+
+
+def _assert_event_fixture_cleanup(completed, diagnostic):
+    output = completed.stdout + completed.stderr
+    assert "自然退出" in output, "未在清理期限内自然退出"
+    assert completed.returncode == 1, output
+    assert "1 passed" in output and "1 error" in output
+    assert "清理超时" in output and "fictional-event-waiter" in output
+    duration = re.search(r"清理耗时=([0-9.]+)", output)
+    assert duration is not None
+    assert float(duration[1]) < 2
+    assert "fictional-event-waiter" in diagnostic
+    assert "in fictional_event_waiter" in diagnostic
+    assert "await event.wait()" in diagnostic
+
+
+@pytest.mark.parametrize("fixture_kind", ["function", "method"])
+def test_fixture_cleanup_bounds_unreleased_event_and_dumps_coroutine(tmp_path, fixture_kind):
+    _assert_event_fixture_cleanup(*_event_fixture_probe(tmp_path, fixture_kind=fixture_kind))
+
+
+def test_fixture_cleanup_without_limit_mutation_is_rejected(tmp_path):
+    completed, diagnostic = _event_fixture_probe(tmp_path, remove_limit=True)
+    with pytest.raises(AssertionError, match="未在清理期限内自然退出"):
+        _assert_event_fixture_cleanup(completed, diagnostic)
+    assert completed.returncode != 0
+    assert "Timeout" in diagnostic
+    assert "fictional-event-waiter" in diagnostic
+    assert "in fictional_event_waiter" in diagnostic
+    assert "await event.wait()" in diagnostic
+
+
+async def test_cleanup_cancel_confirmation_is_also_bounded(tmp_path, monkeypatch):
+    dump_path = tmp_path / "cancel-hang-dump.txt"
+    monkeypatch.setenv("BRIEFDESK_HANG_DUMP", str(dump_path))
+    monkeypatch.setattr(test_config, "_CLEANUP_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(test_config, "_CANCEL_TIMEOUT_SECONDS", 0.05)
+    release = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def fictional_slow_cancellation():
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()
+
+    task = asyncio.create_task(fictional_slow_cancellation(), name="fictional-slow-cancellation")
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        started = asyncio.get_running_loop().time()
+        with pytest.raises(RuntimeError, match="fictional-slow-cancellation"):
+            await test_config._bounded_cleanup(task, label="取消确认守卫")
+        assert asyncio.get_running_loop().time() - started < 1
+        assert not task.done()
+        assert "取消确认超时" in dump_path.read_text(encoding="utf-8")
+    finally:
+        release.set()
+        await asyncio.wait_for(task, 1)
+
+
+def test_rag_gate_handshake_failure_releases_waiter_and_closes_workers(tmp_path):
+    test_path = tmp_path / "test_rag_gate_failure.py"
+    test_path.write_text(textwrap.dedent("""
+        import pytest
+        from tests.test_rag_plugin import TestRagIdentityCacheInvalidation, _GateLock
+
+        original_init = _GateLock.__init__
+        gates = []
+
+        def failed_handshake_init(gate):
+            original_init(gate)
+            gates.append(gate)
+            original_wait = gate.entered.wait
+
+            async def failed_wait():
+                await original_wait()
+                raise RuntimeError("虚构门闩握手失败")
+
+            gate.entered.wait = failed_wait
+
+        _GateLock.__init__ = failed_handshake_init
+
+        class TestRagGateFailure(TestRagIdentityCacheInvalidation):
+            @pytest.fixture(autouse=True)
+            def verify_release(self):
+                yield
+                assert gates and all(gate.release.is_set() for gate in gates)
+    """), encoding="utf-8")
+    setup = textwrap.dedent("""
+        import aiosqlite
+        import threading
+        connections = []
+        original_init = aiosqlite.core.Connection.__init__
+
+        def tracked_init(connection, *args, **kwargs):
+            original_init(connection, *args, **kwargs)
+            connections.append(connection)
+
+        aiosqlite.core.Connection.__init__ = tracked_init
+        original_main = pytest.main
+
+        def guarded_main(arguments, **kwargs):
+            arguments[0] += "::TestRagGateFailure::test_maintenance_gc_refuses_retirement_while_waiting_for_lock"
+            result = original_main(arguments, **kwargs)
+            workers = [getattr(connection, "_thread", connection) for connection in connections]
+            for worker in workers:
+                if worker.ident is not None:
+                    worker.join(timeout=1)
+            assert not any(worker.is_alive() for worker in workers)
+            assert not [worker for worker in threading.enumerate()
+                        if worker is not threading.main_thread() and not worker.daemon]
+            return result
+
+        pytest.main = guarded_main
+    """)
+    completed = _run_pytest_probe(
+        test_path, {**os.environ, "BRIEFDESK_TEST_TIMEOUT_SECONDS": "5",
+                    "BRIEFDESK_HANG_DUMP": str(tmp_path / "rag-gate-hang.txt")}, setup,
+    )
+    output = completed.stdout + completed.stderr
+    assert completed.returncode == 1, output
+    assert "1 failed" in output and "ERROR at" not in completed.stdout
+    assert "虚构门闩握手失败" in output
+    assert "自然退出" in output
+
+
+def test_rag_unreleased_gate_dumps_actual_teardown_and_waiter_stack(tmp_path):
+    test_path = tmp_path / "test_rag_unreleased_gate.py"
+    dump_path = tmp_path / "rag-unreleased-hang.txt"
+    test_path.write_text(textwrap.dedent("""
+        import asyncio
+        from tests.test_rag_plugin import _MemoryEngineBase, _GateLock
+
+        class TestRagUnreleasedGate(_MemoryEngineBase):
+            async def test_leaves_gate_unreleased(self, monkeypatch):
+                gate = _GateLock()
+                monkeypatch.setattr(self.engine.storage, "lock", gate)
+                asyncio.create_task(self.engine.maintenance_gc(), name="fictional-rag-gc-waiter")
+                await asyncio.wait_for(gate.entered.wait(), 1)
+    """), encoding="utf-8")
+    completed = _run_pytest_probe(
+        test_path, {**os.environ, "BRIEFDESK_TEST_TIMEOUT_SECONDS": "5",
+                    "BRIEFDESK_HANG_DUMP": str(dump_path)},
+        "conftest._CLEANUP_TIMEOUT_SECONDS = 0.15\nconftest._CANCEL_TIMEOUT_SECONDS = 1\n",
+    )
+    output = completed.stdout + completed.stderr
+    assert completed.returncode == 1, output
+    assert "自然退出" in output
+    assert "_MemoryEngineBase._autouse_setup finalizer 清理超时" in output
+    diagnostic = dump_path.read_text(encoding="utf-8")
+    assert "fictional-rag-gc-waiter" in diagnostic
+    assert "rag-index-close" in diagnostic
+    assert "in _autouse_setup" in diagnostic and "await self.engine.teardown()" in diagnostic
+    assert "in teardown" in diagnostic and "await self.storage.close()" in diagnostic
+    assert "in __aenter__" in diagnostic and "await self.release.wait()" in diagnostic
 
 
 @pytest.mark.parametrize("outcome", ["normal", "exception", "external-cancel", "disabled"])
@@ -59,6 +300,9 @@ def test_watchdog_always_disarms_without_rearming(monkeypatch, outcome):
     cancel = Mock()
     monkeypatch.setattr(test_config.faulthandler, "dump_traceback_later", arm)
     monkeypatch.setattr(test_config.faulthandler, "cancel_dump_traceback_later", cancel)
+    monkeypatch.setattr(test_config, "_hang_dump_stream", lambda: None)
+    timer = Mock()
+    monkeypatch.setattr(test_config, "Timer", Mock(return_value=timer))
     protocol = test_config.pytest_runtest_protocol(None, None)
     next(protocol)
     if outcome == "exception":
@@ -72,9 +316,12 @@ def test_watchdog_always_disarms_without_rearming(monkeypatch, outcome):
     if outcome == "disabled":
         arm.assert_not_called()
         cancel.assert_not_called()
+        timer.start.assert_not_called()
     else:
-        arm.assert_called_once_with(90, exit=True)
+        arm.assert_called_once_with(90, exit=True, file=None)
         assert cancel.call_count == (2 if outcome == "external-cancel" else 1)
+        timer.cancel.assert_called_once()
+        timer.join.assert_called_once_with(timeout=test_config._CANCEL_TIMEOUT_SECONDS)
 
 
 @pytest.mark.parametrize("operation", ["wait", "timeout"])

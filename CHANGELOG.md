@@ -33,6 +33,9 @@
 
 ### 修复
 
+- 测试夹具的异步清理与取消确认使用真实期限，超时先向看门狗诊断路径写入未完成任务的协程栈，再取消并报错；文件与 stderr 两种诊断出口均有守卫，去掉清理上限的变异仍能留下协程证据。回归：`test_fixture_cleanup_bounds_unreleased_event_and_dumps_coroutine`、`test_cleanup_cancel_confirmation_is_also_bounded`、`test_fixture_cleanup_without_limit_mutation_is_rejected`、`test_watchdog_without_dump_path_falls_back_to_stderr`。
+- RAG 锁竞争用例在握手失败时仍释放门闩、取消 GC 任务并关闭内存连接，避免夹具收尾再次等待未释放的 Event。回归：`test_rag_gate_handshake_failure_releases_waiter_and_closes_workers`、`test_rag_unreleased_gate_dumps_actual_teardown_and_waiter_stack`。
+
 - 用例看门狗覆盖夹具清理并可靠撤销定时器；索引受控时钟的等待增加真实兜底，索引 worker 的限时回收失败明确报错并隔离连接。回归：`test_watchdog_covers_entire_test_protocol`、`test_watchdog_always_disarms_without_rearming`、`test_clock_without_advance_fails_on_real_fallback`、`test_clock_virtual_deadline_keeps_original_timeout_semantics`、`test_close_unresponsive_worker_is_bounded_and_quarantined`。
 - RAG 批次索引异常不再中断核心入库或取消其余并发分类；隔离连接仍先记录候选键，错误保留日志与恢复状态，重启后补齐未确认索引。回归：`test_quarantined_index_keeps_pipeline_and_classify_running`、`test_index_plugin_does_not_swallow_cancellation`。
 - RAG 回填正文改用 VALUES 候选键表驱动核心消息主键查询，保留档案与卡片的 LEFT JOIN、候选顺序及逐候选 chunk 正文。回归：`test_backfill_bodies_only_candidates_in_candidate_order`、`test_backfill_bodies_candidate_cte_drives_primary_key_lookup`。

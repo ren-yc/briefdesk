@@ -511,6 +511,12 @@ GC 的跳过登记复核先按稳定键取得无 chunk 的键页，再读取这�
 
 环境变量 `BRIEFDESK_TEST_TIMEOUT_SECONDS` 启用的看门狗覆盖整个用例协议，包括夹具清理，正常或异常结束均撤销定时器；异常交互已有的取消路径不重新武装。回归：`test_watchdog_covers_entire_test_protocol`、`test_watchdog_always_disarms_without_rearming`。
 
+异步生成器夹具的清理统一由 `tests/conftest.py` 的 `pytest_fixture_setup` 包装，使用真实 `asyncio.wait`，默认等待上限为 10 秒；超时先记录未完成任务的名称与协程等待链，再取消本夹具启动的任务，取消确认另限 1 秒，不使用会继续等待取消完成的 `wait_for`。RAG 用例的异常收尾与基准监管的 `asyncTearDown` 也使用同一清理入口；协程拒绝取消时不继续等待，由整个用例协议的看门狗兜底。回归：`test_fixture_cleanup_bounds_unreleased_event_and_dumps_coroutine`、`test_cleanup_cancel_confirmation_is_also_bounded`、`test_fixture_cleanup_without_limit_mutation_is_rejected`。
+
+任务对象栈与线程栈共用 `BRIEFDESK_HANG_DUMP` 指定的文件，未设置时退回 stderr；看门狗在终止进程前额外记录任务对象栈，避免去掉夹具清理上限后只剩事件循环的线程栈。不同诊断路径的句柄保留到会话结束，避免切换路径时关闭已武装看门狗的文件描述符。任务诊断仅写任务标识与源码帧，不输出帧的局部变量值。回归：`test_watchdog_without_dump_path_falls_back_to_stderr`、`test_fixture_cleanup_without_limit_mutation_is_rejected`、`test_dump_path_change_preserves_armed_stream`。
+
+RAG 退役锁竞争用例必须在 `finally` 中放行 `_GateLock.release` 并回收 GC 任务；进入门闩的握手因调度延迟失败时，不能跳过放行，否则 `_MemoryEngineBase._autouse_setup` 的 `engine.teardown()` 与 `rag-index-close` 会再次等待同一门闩。连接回收放在独立的 `finally` 中，避免引擎关闭异常后遗留 SQLite worker。回归：`test_rag_gate_handshake_failure_releases_waiter_and_closes_workers`、`test_rag_unreleased_gate_dumps_actual_teardown_and_waiter_stack`。
+
 真实文件库路径夹具不拥有连接，使用方必须关闭主库与嵌入库；子进程守卫同时覆盖用例成功与失败后的工作线程回收。回归：`test_core_connection_fixture_reaps_workers`。
 
 自消息回查用例在断言后停止监听器并等待冲刷，不能把批缓冲定时任务留给测试运行器取消。回归：`test_lookback_miss_fails_open`、`test_same_rawid_looks_up_once`。

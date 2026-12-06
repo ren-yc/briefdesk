@@ -22,6 +22,7 @@ from briefdesk.plugins.rag import storage as rag_storage
 from briefdesk.plugins.rag.plugin import RagPlugin
 from briefdesk.plugins.rag.storage import RagStorage
 from briefdesk.types import BatchContext
+from tests.conftest import _bounded_cleanup
 
 
 @pytest.fixture(autouse=True)
@@ -135,7 +136,9 @@ class TestRagSetup:
             assert plugin._engine.recovery_state == "pending"
             assert not plugin._engine._journal.path.exists()
         finally:
-            await plugin.teardown()
+            await _bounded_cleanup(
+                plugin.teardown(), label="RAG 插件关闭",
+            )
 
     async def test_setup_without_ai_self_disables(self):
         ctx, *_ = _ctx(None)
@@ -159,7 +162,9 @@ class TestRagSetup:
             assert len(assets) == 1
             assert assets[0][0] == "rag"
         finally:
-            await plugin.teardown()
+            await _bounded_cleanup(
+                plugin.teardown(), label="RAG 插件关闭",
+            )
 
     async def test_teardown_clears_engine_singleton_and_state(
         self, fake_embed_provider
@@ -174,7 +179,9 @@ class TestRagSetup:
         try:
             assert get_engine() is not None
         finally:
-            await plugin.teardown()
+            await _bounded_cleanup(
+                plugin.teardown(), label="RAG 插件关闭",
+            )
         assert get_engine() is None
         assert engine._vec_count_seen == 0  # teardown 链式清理引擎状态
 
@@ -500,7 +507,9 @@ class TestRagJournalRecovery:
                 )
         finally:
             release_others.set()
-            await asyncio.gather(*classify_tasks, return_exceptions=True)
+            await _bounded_cleanup(
+                asyncio.gather(*classify_tasks, return_exceptions=True), label="RAG 遗留任务回收",
+            )
 
         expected = {(msg.source, msg.msg_id) for msg in [*messages, followup]}
         assert set(completed_keys) == expected
@@ -1764,9 +1773,13 @@ class _MemoryEngineBase:
         from briefdesk import ai_ports
 
         ai_ports.set_ai(None)
-        await self.engine.teardown()
-        await self.db.close()
-        await self.core_db.close()
+        try:
+            await self.engine.teardown()
+        finally:
+            await _bounded_cleanup(
+                asyncio.gather(self.db.close(), self.core_db.close()),
+                label="内存 RAG 连接回收",
+            )
     async def _index(self, messages, inserted_pairs=()):
         from briefdesk.types import ClassifyResult, InsertedRow
 
@@ -1832,7 +1845,9 @@ class TestRagSchemaReady(_MemoryEngineBase):
             for task in tasks:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            await _bounded_cleanup(
+                asyncio.gather(*tasks, return_exceptions=True), label="RAG 遗留任务回收",
+            )
 
 
 class TestRagIndex(_MemoryEngineBase):
@@ -2076,7 +2091,9 @@ class TestRagBackfill(_MemoryEngineBase):
             release_embedding.set()
             if not task.done():
                 task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            await _bounded_cleanup(
+                asyncio.gather(task, return_exceptions=True), label="RAG 遗留任务回收",
+            )
 
         row = await fetch_one(
             self.db, "SELECT sender_id FROM rag_chunks WHERE msg_id='m1'"
@@ -2522,7 +2539,9 @@ class TestRagBackfill(_MemoryEngineBase):
             release_embedding.set()
             if not task.done():
                 task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            await _bounded_cleanup(
+                asyncio.gather(task, return_exceptions=True), label="RAG 遗留任务回收",
+            )
 
         row = await fetch_one(
             self.db, "SELECT content FROM rag_chunks WHERE source = ? AND msg_id = ?",
@@ -3998,7 +4017,9 @@ class TestRagWarmVectorsForceFull(_MemoryEngineBase):
                 for task in tasks:
                     if not task.done():
                         task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                await _bounded_cleanup(
+                    asyncio.gather(*tasks, return_exceptions=True), label="RAG 遗留任务回收",
+                )
         else:
             assert not await self.engine._persist_chunks(
                 [updated], [], [], "test-model"
@@ -4176,8 +4197,8 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             finally:
                 release_parse.set()
                 refresh.cancel()
-                await asyncio.wait_for(
-                    asyncio.gather(refresh, return_exceptions=True), timeout=5
+                await _bounded_cleanup(
+                    asyncio.gather(refresh, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
                 )
         assert len(deleted_sets) == 1
         return deleted_sets[0]
@@ -4382,8 +4403,8 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
                 release_worker.set()
                 if not refresh.done():
                     refresh.cancel()
-                await asyncio.wait_for(
-                    asyncio.gather(refresh, return_exceptions=True), timeout=5
+                await _bounded_cleanup(
+                    asyncio.gather(refresh, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
                 )
 
         try:
@@ -4518,8 +4539,8 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
                 pending = [refresh]
                 if observer is not None:
                     pending.append(observer)
-                await asyncio.wait_for(
-                    asyncio.gather(*pending, return_exceptions=True), timeout=5
+                await _bounded_cleanup(
+                    asyncio.gather(*pending, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
                 )
 
         assert not edb.in_transaction
@@ -4618,8 +4639,8 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
                 release_drain.set()
                 if not refresh.done():
                     refresh.cancel()
-                await asyncio.wait_for(
-                    asyncio.gather(refresh, *settlements, return_exceptions=True), timeout=5
+                await _bounded_cleanup(
+                    asyncio.gather(refresh, *settlements, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
                 )
 
         assert self.engine.embed_settlement_failed
@@ -4693,12 +4714,19 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
 
         gate = _GateLock()
         monkeypatch.setattr(self.engine.storage, "lock", gate)
-        gc_task = asyncio.create_task(self.engine.maintenance_gc())
-        await asyncio.wait_for(gate.entered.wait(), timeout=5)
-        self.engine._embed_settle_failed = True
-        gate.release.set()
-        with pytest.raises(RuntimeError, match="已隔离"):
-            await asyncio.wait_for(gc_task, timeout=5)
+        gc_task = asyncio.create_task(self.engine.maintenance_gc(), name="rag-gc-waiting-for-gate")
+        try:
+            await asyncio.wait_for(gate.entered.wait(), timeout=5)
+            self.engine._embed_settle_failed = True
+            gate.release.set()
+            with pytest.raises(RuntimeError, match="已隔离"):
+                await asyncio.wait_for(gc_task, timeout=5)
+        finally:
+            gate.release.set()
+            gc_task.cancel()
+            await _bounded_cleanup(
+                asyncio.gather(gc_task, return_exceptions=True), label="RAG GC 门闩任务回收",
+            )
 
     @pytest.mark.parametrize("finish_after_cancel", [True, False], ids=["joined", "unresolved"])
     @pytest.mark.parametrize("blocked_phase", ["drain", "versions"])
@@ -4828,9 +4856,11 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
                 release_drain.set()
                 release_cancellation.set()
                 release_join.set()
-                await asyncio.wait_for(asyncio.gather(
-                    cleanup, *settlements, return_exceptions=True,
-                ), timeout=5)
+                await _bounded_cleanup(
+                    asyncio.gather(
+                        cleanup, *settlements, return_exceptions=True,
+                    ), label="RAG 遗留任务回收", timeout=5,
+                )
 
         assert edb._connection is None or not edb.in_transaction
         assert all(task.done() for task in settlements)
@@ -4882,7 +4912,9 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             assert not self.engine.embed_settlement_failed
         finally:
             release.set()
-            await asyncio.wait_for(asyncio.gather(cleanup, *contenders, return_exceptions=True), 2)
+            await _bounded_cleanup(
+                asyncio.gather(cleanup, *contenders, return_exceptions=True), label="RAG 遗留任务回收", timeout=2,
+            )
 
     @pytest.mark.parametrize("prior_cancellations", [0, 3], ids=["confirmed", "budget-exhausted"])
     async def test_bad_vector_readback_parent_cancel_shares_settlement_budget(
@@ -4965,7 +4997,9 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         finally:
             release_drain.set()
             release_readback.set()
-            await asyncio.wait_for(asyncio.gather(cleanup, return_exceptions=True), 2)
+            await _bounded_cleanup(
+                asyncio.gather(cleanup, return_exceptions=True), label="RAG 遗留任务回收", timeout=2,
+            )
 
     async def _exercise_settlement_budget(self, monkeypatch, connections, targets):
         from briefdesk.plugins.rag.db import fetch_one
@@ -5030,7 +5064,9 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
                     await self.engine.warm_vectors()
             finally:
                 release.set()
-                await asyncio.gather(cleanup, *drains, return_exceptions=True)
+                await _bounded_cleanup(
+                    asyncio.gather(cleanup, *drains, return_exceptions=True), label="RAG 遗留任务回收",
+                )
 
     @pytest.mark.parametrize("cancel_task", ["parent", "settlement"])
     async def test_bad_vector_cleanup_exhausted_retries_does_not_release_unsettled(
@@ -5364,8 +5400,8 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             finally:
                 release_deletion.set()
                 refresh.cancel()
-                await asyncio.wait_for(
-                    asyncio.gather(refresh, return_exceptions=True), timeout=5
+                await _bounded_cleanup(
+                    asyncio.gather(refresh, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
                 )
         assert self.engine._vec_entries == entries_before
         assert self.engine._matrix is matrix_before
@@ -5556,8 +5592,8 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             finally:
                 release_deletion.set()
                 refresh.cancel()
-                await asyncio.wait_for(
-                    asyncio.gather(refresh, return_exceptions=True), timeout=5
+                await _bounded_cleanup(
+                    asyncio.gather(refresh, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
                 )
         assert self.engine._vec_entries == entries_before
         assert self.engine._matrix is matrix_before
@@ -5750,8 +5786,8 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             release_worker.set()
             if not writer.done():
                 writer.cancel()
-            await asyncio.wait_for(
-                asyncio.gather(writer, *blockers, return_exceptions=True), timeout=5
+            await _bounded_cleanup(
+                asyncio.gather(writer, *blockers, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
             )
 
     async def test_cancelled_commit_that_published_settles_registration(
@@ -5832,8 +5868,8 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             release_commit.set()
             if not writer.done():
                 writer.cancel()
-            await asyncio.wait_for(
-                asyncio.gather(writer, return_exceptions=True), timeout=5
+            await _bounded_cleanup(
+                asyncio.gather(writer, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
             )
 
     async def _exercise_unknown_chunk_unit(self, monkeypatch, connections, failure):
@@ -5953,8 +5989,8 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         finally:
             release_commit.set()
             writer.cancel()
-            await asyncio.wait_for(
-                asyncio.gather(writer, return_exceptions=True), timeout=5
+            await _bounded_cleanup(
+                asyncio.gather(writer, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
             )
 
     async def test_identity_existing_uncached_row_receives_invalidation(
@@ -6042,8 +6078,8 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         finally:
             release_commit.set()
             writer.cancel()
-            await asyncio.wait_for(
-                asyncio.gather(writer, return_exceptions=True), timeout=5
+            await _bounded_cleanup(
+                asyncio.gather(writer, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
             )
 
     async def test_identity_settlement_after_snapshot_before_exit_keeps_invalidation(
@@ -6129,8 +6165,8 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             if refresh is not None:
                 refresh.cancel()
                 tasks.append(refresh)
-            await asyncio.wait_for(
-                asyncio.gather(*tasks, return_exceptions=True), timeout=5
+            await _bounded_cleanup(
+                asyncio.gather(*tasks, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
             )
 
     async def test_identity_cold_cache_registers_invalidation(self, monkeypatch, tmp_path):
@@ -6178,10 +6214,12 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         finally:
             release_upsert.set()
             writer.cancel()
-            await asyncio.wait_for(
-                asyncio.gather(writer, return_exceptions=True), timeout=5
+            await _bounded_cleanup(
+                asyncio.gather(writer, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
             )
-            await engine.teardown()
+            await _bounded_cleanup(
+                engine.teardown(), label="RAG 插件关闭",
+            )
 
     async def test_identity_new_rows_register_invalidation(self):
         from briefdesk.plugins.rag.db import upsert_embeddings
@@ -6236,8 +6274,8 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             finally:
                 release_upsert.set()
                 writer.cancel()
-                await asyncio.wait_for(
-                    asyncio.gather(writer, return_exceptions=True), timeout=5
+                await _bounded_cleanup(
+                    asyncio.gather(writer, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
                 )
         await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
         hits = await asyncio.wait_for(self.engine.retrieve(self.first.content), timeout=5)
@@ -6421,8 +6459,8 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         finally:
             release_factory.set()
             refresh.cancel()
-            await asyncio.wait_for(
-                asyncio.gather(refresh, return_exceptions=True), timeout=5
+            await _bounded_cleanup(
+                asyncio.gather(refresh, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
             )
         await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
         hits = await asyncio.wait_for(self.engine.retrieve(self.first.content), timeout=5)
@@ -6467,8 +6505,8 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             finally:
                 release_fts.set()
                 writer.cancel()
-                await asyncio.wait_for(
-                    asyncio.gather(writer, return_exceptions=True), timeout=5
+                await _bounded_cleanup(
+                    asyncio.gather(writer, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
                 )
         await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
         expected = self.updated if cancel_at == "commit-after-fts" else self.first
@@ -6514,8 +6552,8 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         finally:
             release_refresh.set()
             refresh.cancel()
-            await asyncio.wait_for(
-                asyncio.gather(refresh, return_exceptions=True), timeout=5
+            await _bounded_cleanup(
+                asyncio.gather(refresh, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
             )
         await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
         assert self.engine._vec_entries[self.key][0] == self.updated
@@ -6555,8 +6593,8 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         finally:
             release_refresh.set()
             refresh.cancel()
-            await asyncio.wait_for(
-                asyncio.gather(refresh, return_exceptions=True), timeout=5
+            await _bounded_cleanup(
+                asyncio.gather(refresh, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
             )
         assert fetch.await_count == 2
         assert not self.engine._vec_cache_dirty
@@ -6604,8 +6642,8 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             finally:
                 release_refresh.set()
                 refresh.cancel()
-                await asyncio.wait_for(
-                    asyncio.gather(refresh, return_exceptions=True), timeout=5
+                await _bounded_cleanup(
+                    asyncio.gather(refresh, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
                 )
         await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
         assert self.engine._vec_entries[self.key][0] == self.updated
@@ -6648,7 +6686,9 @@ class TestRagFreshDbDays0:
                 await cursor.close()
             assert row is not None  # days=0 也完成了建表
         finally:
-            await engine.teardown()
+            await _bounded_cleanup(
+                engine.teardown(), label="RAG 插件关闭",
+            )
             ai_ports.set_ai(None)
             await db.close()
 
@@ -6785,7 +6825,9 @@ class TestDeleteEventGc:
             await plugin._gc_task
             plugin._engine.maintenance_gc.assert_awaited_once()
         finally:
-            await plugin.teardown()
+            await _bounded_cleanup(
+                plugin.teardown(), label="RAG 插件关闭",
+            )
 
     async def test_concurrent_delete_events_spawn_single_gc(self, fake_embed_provider):
         ctx, *_ = _ctx(fake_embed_provider(True))
@@ -6799,7 +6841,9 @@ class TestDeleteEventGc:
             assert plugin._gc_task is task, "待跑/在跑 GC 期间不重复 spawn"
             await plugin._gc_task
         finally:
-            await plugin.teardown()
+            await _bounded_cleanup(
+                plugin.teardown(), label="RAG 插件关闭",
+            )
 
     async def test_deletes_during_running_gc_get_extra_round(self, fake_embed_provider):
         """GC 在跑期间到达删除事件 → 置脏，收尾时再调度一轮，
@@ -6830,7 +6874,9 @@ class TestDeleteEventGc:
             assert rounds == 2
             assert not plugin._gc_dirty, "补账轮应清脏标志"
         finally:
-            await plugin.teardown()
+            await _bounded_cleanup(
+                plugin.teardown(), label="RAG 插件关闭",
+            )
 
     async def test_single_delete_runs_single_round(self, fake_embed_provider):
         """无并发删除 → 只跑 1 轮，脏标志保持 False。"""
@@ -6844,7 +6890,9 @@ class TestDeleteEventGc:
             plugin._engine.maintenance_gc.assert_awaited_once()
             assert not plugin._gc_dirty
         finally:
-            await plugin.teardown()
+            await _bounded_cleanup(
+                plugin.teardown(), label="RAG 插件关闭",
+            )
 
     async def test_teardown_clears_dirty_flag_and_task(self, fake_embed_provider):
         """teardown 清脏标志与任务引用，之后不再调度补账轮。"""
@@ -6921,7 +6969,9 @@ class TestActivatePrepareUnderLock:
             assert (await cur.fetchone())["ok"] == 1
         finally:
             await memory_db.close()
-            await plugin.teardown()
+            await _bounded_cleanup(
+                plugin.teardown(), label="RAG 插件关闭",
+            )
 
     async def test_activate_failure_leaves_no_task(self, fake_embed_provider):
         """prepare 抛错 → activate 失败上抛且不拉起维护循环任务。"""
@@ -6941,7 +6991,9 @@ class TestActivatePrepareUnderLock:
             assert plugin._backfill_task is None, "失败路径不得残留任务"
         finally:
             await memory_db.close()
-            await plugin.teardown()
+            await _bounded_cleanup(
+                plugin.teardown(), label="RAG 插件关闭",
+            )
 
 
 class TestRagEvidenceNamePreparation(_MemoryEngineBase):
