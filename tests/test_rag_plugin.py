@@ -3784,6 +3784,77 @@ class TestRagReadSideIdentity(_MemoryEngineBase):
         hits = await self.engine.retrieve("虚构活动", session_id="s2")
         assert hits and hits[0].chunk.session_id == "s2"
 
+    async def test_scoped_refresh_does_not_hide_other_query_scope(self, monkeypatch):
+        """共享缓存被别的查询按更窄作用域重装后，本次查询仍要答得出来。
+
+        失败模式：路由世代相同、缓存也「新鲜」，但它是另一个只查 s2 的请求按自己
+        作用域整表重读后装的，s1 的条目根本不在里面；直接融合会误拒答。
+        """
+        from briefdesk.plugins.rag.db import upsert_chunks  # noqa: F401
+
+        self.engine._fts_enabled = False
+        await _seed_session(self.core_db, "weflow-legacy", "s2", enabled=1, is_group=1)
+        await self._seed(self._row(), [1.0, 0.0])
+        real_fts = self.engine._fts_rows
+
+        async def narrow_after_initial_refresh(cleaned, allowed):
+            # 本次查询的初始刷新已经完成；此时另一个只查 s2 的请求把共享快照
+            # 重装成只覆盖 s2 的一份。
+            await self.engine._refresh_vector_cache(
+                force_full=True, scope={("weflow-legacy", "s2")}
+            )
+            return await real_fts(cleaned, allowed)
+
+        monkeypatch.setattr(
+            self.engine, "_fts_rows", narrow_after_initial_refresh
+        )
+        hits = await self.engine.retrieve("虚构活动", session_id="s1")
+        assert hits and hits[0].chunk.msg_id == "m1"
+
+    async def test_stale_keyword_boost_is_revoked_before_gate(self, monkeypatch):
+        """关键词依据失效后，它带来的融合加分也要撤销。
+
+        失败模式：候选乙只是关键词第一名、余弦很低，回读时正文已被改写，关键词
+        标记清掉了但加分还在，于是它排在向量第一名甲前面；拒答门按排序后的第一条
+        判定，用乙的低余弦把整轮判成拒答，正确的甲被丢掉。
+        """
+        from dataclasses import replace
+
+        from briefdesk.plugins.rag.db import sync_fts, upsert_chunks, upsert_embeddings
+
+        await self.engine.prepare()
+        self.engine._fts_enabled = True
+        leader = self._row("leader", content="虚构活动安排", msg_time=1700000002)
+        boosted = self._row("boosted", content="明天开会讨论", msg_time=1700000001)
+        await upsert_chunks(self.db, [leader, boosted])
+        await sync_fts(self.db, [leader, boosted])
+        await upsert_embeddings(
+            self.db, [(leader.source, leader.msg_id)], [[1.0, 0.0]], "test-model", "t0",
+        )
+        await upsert_embeddings(
+            self.db, [(boosted.source, boosted.msg_id)], [[0.2, 0.98]], "test-model", "t0",
+        )
+        await self.db.commit()
+        await self.engine.warm_vectors()
+        monkeypatch.setattr(
+            self.provider, "embed_texts", AsyncMock(return_value=[[1.0, 0.0]])
+        )
+
+        async def rewritten(fused):
+            rows = {key: self._row(key[1]) for key in fused}
+            rows[(leader.source, leader.msg_id)] = leader
+            rows[(boosted.source, boosted.msg_id)] = replace(
+                boosted, content="场地取消"
+            )
+            return rows
+
+        monkeypatch.setattr(self.engine, "_read_current_chunks", rewritten)
+        hits = await self.engine.retrieve("开会")
+        assert hits, "低相似度的失效关键词命中不能把整轮拖成拒答"
+        assert (hits[0].chunk.source, hits[0].chunk.msg_id) == (
+            leader.source, leader.msg_id
+        )
+
     async def test_route_retry_keeps_query_scope(self, monkeypatch):
         """路由重试期间的停用不得把已冻结作用域里的候选剔掉。
 

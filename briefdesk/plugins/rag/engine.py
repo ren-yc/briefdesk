@@ -132,6 +132,9 @@ class _FusionEntry:
 
     cos: float = 0.0
     rrf: float = 0.0
+    # 关键词腿单独的融合贡献：正文被改写后这一腿失去依据，加分必须一并撤销，
+    # 否则它还会把一条低相似度的命中排到前面，拒答门按它判定就会误拒。
+    rrf_fts: float = 0.0
     has_fts: bool = False
     has_vec: bool = False
     cached_session: tuple[str, str] | None = None
@@ -1374,6 +1377,18 @@ class RagEngine:
         for attempt in range(_READBACK_ATTEMPTS):
             self._recheck_snapshot_health()
             snapshot = self._vec
+            # 共享缓存可能刚被别的查询按它自己的作用域重装成一份更窄的快照：路由
+            # 世代相同，但本次查询的会话根本不在里面，直接融合会误拒答。按本次
+            # 冻结的作用域补一次整表重读，次数仍受同一上限约束。
+            if snapshot.allowed and not set(allowed) <= snapshot.allowed:
+                if attempt + 1 >= _READBACK_ATTEMPTS:
+                    logger.warning(
+                        "rag: 向量缓存的作用域覆盖持续不含本次查询的会话，本轮拒答"
+                    )
+                    return None
+                async with self._refresh_lock:
+                    await self._refresh_vector_cache(force_full=True, scope=allowed)
+                continue
             if self._route_epoch_stale(snapshot):
                 if attempt + 1 >= _READBACK_ATTEMPTS:
                     logger.warning(
@@ -1462,6 +1477,7 @@ class RagEngine:
             entry.has_fts = True
             entry.fts_text = chunk.content
             entry.rrf += 1.0 / (_RRF_K + rank)
+            entry.rrf_fts += 1.0 / (_RRF_K + rank)
         return fused
 
     def _route_epoch_stale(self, snapshot: _VecSnapshot) -> bool:
@@ -1524,6 +1540,9 @@ class RagEngine:
                     fused.pop(key)
                     continue
                 entry.has_fts = False
+                # 撤销这一腿的融合加分，排序与拒答门都按撤销后的结果算。
+                entry.rrf -= entry.rrf_fts
+                entry.rrf_fts = 0.0
             if (row.source, row.session_id) not in allowed:
                 # 关键词腿不受缓存路由约束，召回之后行也可能已迁出作用域：
                 # 白名单一律按当前行复核，跨会话证据不得作答。缓存声称在域内、
