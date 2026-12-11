@@ -123,12 +123,19 @@ class Hit:
 
 @dataclass
 class _FusionEntry:
-    """RRF 融合的中间累积态；身份与正文在命中后回读，不在这里持有。"""
+    """RRF 融合的中间累积态；身份与正文在命中后回读，不在这里持有。
+
+    `cached_session` 与 `fts_text` 是两路召回各自的「当时依据」：向量腿带上它
+    打分时用的会话，关键词腿带上它匹配到的那份正文。回读时只按命中条数比对，
+    不必为每一轮复制整份缓存索引。
+    """
 
     cos: float = 0.0
     rrf: float = 0.0
     has_fts: bool = False
     has_vec: bool = False
+    cached_session: tuple[str, str] | None = None
+    fts_text: str | None = None
 
 
 def _citation_index(n: object) -> int | None:
@@ -180,6 +187,9 @@ class _VecSnapshot:
     count: int = 0
     dimension: int | None = None
     route_epoch: int = 0
+    # 这份缓存覆盖的会话白名单。会话重新启用后它自己的向量早于当前水位，增量
+    # 读取永远取不到，只能靠白名单变化触发整表重读。
+    allowed: frozenset[tuple[str, str]] = frozenset()
 
 
 class RagEngine:
@@ -457,18 +467,23 @@ class RagEngine:
                 if self._fts_enabled:
                     await sync_fts(index, rows)
                 if emb_items:
+                    # 覆盖之前先取邻行最大版本：被覆盖的那一行可能就是库里唯一的
+                    # 最新版本，覆盖后库里的最大值退回本批写入的时间戳，事后再读
+                    # 最大值就看不见「已经有过更高版本」这件事了。
+                    prior_row = await fetch_one(
+                        index,
+                        "SELECT MAX(created_at) AS newest FROM rag_chunk_embeddings",
+                    )
+                    prior_newest = (
+                        (prior_row["newest"] or "") if prior_row is not None else ""
+                    )
                     await upsert_embeddings(
                         index, emb_items, emb_vecs, model, stamp,
                     )
                     # 判断这一批是否落在增量区间之外：增量读取按 `created_at`
-                    # 取行，只要库里已有更晚的版本（并发发布更高水位），或者
-                    # 已安装水位本身更高（校时回退），这批写入就永远读不到。
-                    newest_row = await fetch_one(
-                        index,
-                        "SELECT MAX(created_at) AS newest FROM rag_chunk_embeddings",
-                    )
-                    newest = (newest_row["newest"] or "") if newest_row is not None else ""
-                    stale_stamp = stamp < max(newest, self._vec.watermark)
+                    # 取行，只要库里已有更晚的版本（含正在发布、尚未安装的水位），
+                    # 或者已安装水位本身更高（校时回退），这批写入就永远读不到。
+                    stale_stamp = stamp < max(prior_newest, self._vec.watermark)
                     stale_model = model != ai_ports.embed_model_name()
         except BaseException:
             # 提交可能已落地而等待被取消（结算确认整批已提交后仍重抛取消），
@@ -1044,9 +1059,12 @@ class RagEngine:
         self._install(replace(self._build_snapshot(
             entries, model=self._vec.model,
             watermark=self._vec.watermark, count=self._vec.count,
-        ), route_epoch=self._vec.route_epoch))
+        ), route_epoch=self._vec.route_epoch, allowed=self._vec.allowed))
 
-    async def _refresh_vector_cache(self, *, force_full: bool = False) -> None:
+    async def _refresh_vector_cache(
+        self, *, force_full: bool = False,
+        scope: set[tuple[str, str]] | None = None,
+    ) -> None:
         self._raise_if_retired()
         # 写入不作废缓存：缓存只用来打分与作用域裁剪，命中证据、身份与路由
         # 一律按命中键回读当前行（见 retrieve）。新增或替换的向量由 created_at
@@ -1076,7 +1094,17 @@ class RagEngine:
         await self._ensure_db_ready()
         route_epoch = self._route_epoch
         core = await self._db_factory()
-        allowed = await self._allowed_sessions(core, self.settings.group_only, None)
+        allowed = (
+            scope if scope is not None
+            else await self._allowed_sessions(core, self.settings.group_only, None)
+        )
+        if previous.allowed and previous.allowed != frozenset(allowed):
+            # 会话启用集合变了。重新启用的会话，它的向量早于当前水位，增量读取
+            # 永远取不到，只能整表重读；退出的会话多出来的候选由读侧白名单裁掉，
+            # 但整表重读一次同样更省心。此时还没读到任何行，重记义务序号是安全的。
+            force_full = True
+            self._require_full_refresh()
+            obligation = self._vec_full_obligation
         watermark = "" if force_full else previous.watermark
         while True:
             raw_rows, max_created, total = await self._read_embedding_snapshot(
@@ -1098,7 +1126,7 @@ class RagEngine:
                 if force_full:
                     self._install(replace(self._build_snapshot(
                         {}, model=model, watermark=max_created, count=total,
-                    ), route_epoch=route_epoch))
+                    ), route_epoch=route_epoch, allowed=frozenset(allowed)))
                     self._confirm_full_refresh(obligation)
                     # 全表已空：旧目标维度没有意义，留着会让冷缓存重新
                     # 按它删除多数维度的行。
@@ -1224,7 +1252,9 @@ class RagEngine:
                     ))
                     self._vec_full_retry = True
                 raise
-            self._install(replace(snapshot, route_epoch=route_epoch))
+            self._install(replace(
+                snapshot, route_epoch=route_epoch, allowed=frozenset(allowed),
+            ))
             self._confirm_full_refresh(obligation)
             self._vec_target_dim = None
             break
@@ -1351,20 +1381,20 @@ class RagEngine:
                     )
                     return None
                 async with self._refresh_lock:
-                    await self._refresh_vector_cache(force_full=True)
+                    await self._refresh_vector_cache(force_full=True, scope=allowed)
                 continue
             fused = self._fuse(snapshot, q_vec, allowed, fts_rows)
             if not fused:
                 return None
             current = await self._read_current_chunks(fused)
-            if self._drop_stale_entries(snapshot, fused, current, allowed):
+            if self._drop_stale_entries(fused, current, allowed):
                 if attempt + 1 >= _READBACK_ATTEMPTS:
                     logger.warning(
                         "rag: 向量缓存路由与已提交行持续不一致，本轮拒答"
                     )
                     return None
                 async with self._refresh_lock:
-                    await self._refresh_vector_cache(force_full=True)
+                    await self._refresh_vector_cache(force_full=True, scope=allowed)
                 continue
             hits = self._hits(fused, current)
             if not hits:
@@ -1421,13 +1451,16 @@ class RagEngine:
                     ),
                     start=1,
                 ):
-                    entry = fused.setdefault(snapshot.keys[idxs[idx]], _FusionEntry())
+                    key = snapshot.keys[idxs[idx]]
+                    entry = fused.setdefault(key, _FusionEntry())
                     entry.cos = max(entry.cos, float(sim))
                     entry.rrf += 1.0 / (_RRF_K + rank)
                     entry.has_vec = True
+                    entry.cached_session = snapshot.sessions[idxs[idx]]
         for rank, chunk in enumerate(fts_rows, start=1):
             entry = fused.setdefault((chunk.source, chunk.msg_id), _FusionEntry())
             entry.has_fts = True
+            entry.fts_text = chunk.content
             entry.rrf += 1.0 / (_RRF_K + rank)
         return fused
 
@@ -1458,7 +1491,6 @@ class RagEngine:
 
     def _drop_stale_entries(
         self,
-        snapshot: _VecSnapshot,
         fused: dict[tuple[str, str], _FusionEntry],
         current: dict[tuple[str, str], ChunkRow],
         allowed: set[tuple[str, str]],
@@ -1469,19 +1501,29 @@ class RagEngine:
         新的向量行，水位增量看不到它们。缺行或载荷被清空的行不能再当证据；
         缓存路由与已提交行不一致时，这条向量腿基于旧归属，必须丢弃并触发整表
         重读，绝不能用旧会话的缓存把消息答出来。
+
+        关键词腿另有一条：召回之后正文可能已被改写，这条命中证明的是旧正文含
+        查询词。正文变了就不能再拿它当依据——只有关键词腿的命中直接丢弃（向量
+        打分的依据是向量本身，与正文无关），两路都有的只摘掉关键词标记，免得
+        拒答门按旧命中放行一份完全不相关的正文。
         """
 
-        cached_sessions = dict(zip(snapshot.keys, snapshot.sessions))
         stale_route = False
         for key, entry in list(fused.items()):
             row = current.get(key)
             if row is None or not row.content.strip():
                 fused.pop(key)
                 continue
-            cached = cached_sessions.get(key)
             moved = (
-                entry.has_vec and cached is not None and cached[1] != row.session_id
+                entry.has_vec
+                and entry.cached_session is not None
+                and entry.cached_session[1] != row.session_id
             )
+            if entry.has_fts and entry.fts_text != row.content:
+                if not entry.has_vec:
+                    fused.pop(key)
+                    continue
+                entry.has_fts = False
             if (row.source, row.session_id) not in allowed:
                 # 关键词腿不受缓存路由约束，召回之后行也可能已迁出作用域：
                 # 白名单一律按当前行复核，跨会话证据不得作答。缓存声称在域内、

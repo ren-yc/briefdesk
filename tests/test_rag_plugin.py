@@ -3702,6 +3702,73 @@ class TestRagReadSideIdentity(_MemoryEngineBase):
 
         assert await self.engine.retrieve("虚构活动") is None
 
+    async def test_reenabled_session_vectors_reenter_cache(self):
+        """会话重新启用后，它自己的向量要能回到缓存。
+
+        失败模式：停用期间的一次整表刷新把该会话排除，水位推到别的会话的最新
+        向量；重新启用后增量读取只取水位之后的行，这个会话较早的向量再也进不了
+        缓存，同一段内容只能靠关键词命中回答。白名单变化不是水位变化，缓存自己
+        发现不了。
+        """
+        from briefdesk.plugins.rag.db import upsert_chunks, upsert_embeddings
+
+        self.engine._fts_enabled = False
+        await self.engine.prepare()
+        await _seed_session(self.core_db, "weflow-legacy", "s2", enabled=1, is_group=1)
+        kept = self._row("m1")
+        other = self._row("m2", session_id="s2", content="虚构活动安排二")
+        await upsert_chunks(self.db, [kept, other])
+        await upsert_embeddings(
+            self.db, [(kept.source, kept.msg_id)], [[1.0, 0.0]], "test-model", "t0",
+        )
+        await upsert_embeddings(
+            self.db, [(other.source, other.msg_id)], [[0.0, 1.0]], "test-model", "t0",
+        )
+        await self.db.commit()
+        await self.engine.warm_vectors()
+        other_key = (other.source, other.msg_id)
+        assert other_key in self.engine._vec_entries
+
+        await self.core_db.execute(
+            "UPDATE sessions SET enabled = 0 WHERE session_id = 's2'"
+        )
+        await self.core_db.commit()
+        await self.engine.warm_vectors(force_full=True)
+        assert other_key not in self.engine._vec_entries
+
+        await self.core_db.execute(
+            "UPDATE sessions SET enabled = 1 WHERE session_id = 's2'"
+        )
+        await self.core_db.commit()
+        await self.engine.warm_vectors()
+        assert other_key in self.engine._vec_entries, "重新启用的会话必须整表重读回来"
+
+    async def test_keyword_hit_on_rewritten_body_does_not_pass_gate(self, monkeypatch):
+        """关键词召回之后正文被改写，旧命中不能给新正文放行。
+
+        失败模式：关键词“开会”命中的是改写前的正文；回读到的新正文已经与查询
+        无关，但 `has_fts` 仍然成立，拒答门据此放行——embedding 故障降级时这
+        是唯一还能命中条目的路径，尤其明显。
+        """
+        from dataclasses import replace
+
+        from briefdesk.plugins.rag.db import sync_fts, upsert_chunks
+
+        row = self._row("m1", content="明天开会讨论")
+        await self.engine.prepare()
+        await upsert_chunks(self.db, [row])
+        await sync_fts(self.db, [row])
+        await self.db.commit()
+
+        async def rewritten(fused):
+            return {(row.source, row.msg_id): replace(row, content="场地取消")}
+
+        monkeypatch.setattr(self.engine, "_read_current_chunks", rewritten)
+        monkeypatch.setattr(
+            self.provider, "embed_texts", AsyncMock(side_effect=RuntimeError("虚构离线"))
+        )
+        assert await self.engine.retrieve("开会") is None
+
     async def test_route_move_stops_answering_from_old_scope(self):
         from briefdesk.plugins.rag.db import upsert_chunks
 
@@ -3716,6 +3783,38 @@ class TestRagReadSideIdentity(_MemoryEngineBase):
         )
         hits = await self.engine.retrieve("虚构活动", session_id="s2")
         assert hits and hits[0].chunk.session_id == "s2"
+
+    async def test_route_retry_keeps_query_scope(self, monkeypatch):
+        """路由重试期间的停用不得把已冻结作用域里的候选剔掉。
+
+        失败模式：查询开始时 s1、s2 都在作用域内；解析期间 K 从 s1 迁到 s2，重试
+        的整表刷新按「此刻启用」的集合裁剪缓存。若 s2 恰在重试期间被停用，K 就被
+        剔出缓存，本次查询返回 None——而冻结的作用域里 K 明明还在。
+        """
+        from briefdesk.plugins.rag.db import upsert_chunks
+
+        self.engine._fts_enabled = False
+        await _seed_session(self.core_db, "weflow-legacy", "s2", enabled=1, is_group=1)
+        await self._seed(self._row(), [1.0, 0.0])
+        key = ("weflow-legacy", "m1")
+        await upsert_chunks(self.db, [self._row(session_id="s2")])
+        await self.db.commit()
+
+        real_refresh = self.engine._refresh_vector_cache
+
+        async def disable_then_refresh(*, force_full=False, scope=None):
+            if force_full:
+                await self.core_db.execute(
+                    "UPDATE sessions SET enabled = 0 WHERE session_id = 's2'"
+                )
+                await self.core_db.commit()
+            await real_refresh(force_full=force_full, scope=scope)
+
+        monkeypatch.setattr(self.engine, "_refresh_vector_cache", disable_then_refresh)
+        hits = await self.engine.retrieve("虚构活动")
+        assert hits, "冻结作用域里的候选不得因重试期间的停用被剔除"
+        assert (hits[0].chunk.source, hits[0].chunk.msg_id) == key
+        assert hits[0].chunk.session_id == "s2"
 
     async def test_route_move_heals_new_scope_without_old_scope_query(self):
         """迁入的新会话必须自己问得出，不能等旧会话查询或维护预热搭顺风车。
@@ -3838,17 +3937,19 @@ class TestRagReadSideIdentity(_MemoryEngineBase):
         await upsert_chunks(self.db, [self._row(session_id="s2")])
         await self.db.commit()
 
-        refresh_calls: list[int] = []
+        refresh_calls: list[bool] = []
 
         async def frozen_refresh(**kwargs):
-            refresh_calls.append(1)
+            refresh_calls.append(bool(kwargs.get("force_full")))
 
         monkeypatch.setattr(self.engine, "_refresh_vector_cache", frozen_refresh)
         assert await asyncio.wait_for(
             self.engine.retrieve("虚构活动", session_id="s1"), timeout=5,
         ) is None
         assert self.engine._vec_entries, "缓存仍是旧路由，但不得作为证据"
-        assert len(refresh_calls) > 1, "路由不一致必须触发整表重读后重试"
+        assert refresh_calls == [False, True, True], (
+            "一次初始刷新 + 两次整表重读后拒答，不能靠无限重试或增量重试蒙混"
+        )
 
 
 class TestRagRetrieve(_MemoryEngineBase):
@@ -5085,6 +5186,48 @@ class TestRagWarmVectorsForceFull(_MemoryEngineBase):
         await self.engine.warm_vectors()
         assert self.engine._vec_entries[key][1].tolist() == [0.0, 1.0]
         assert not self.engine._vec_full_retry
+
+    async def test_overwriting_latest_version_with_earlier_stamp_requires_full_refresh(
+        self, monkeypatch
+    ):
+        """被覆盖的正是库里唯一的最新版本时，也必须登记整表重读。
+
+        失败模式：这一笔写入的时间戳落在「已安装水位」与「库中最新版本」之间，
+        而它覆盖掉的恰是那个最新版本那一行。事后再读最大值只剩本批的时间戳，
+        「已经有过更高版本」的证据就消失了；某次暂停中的整表读取随后会发布那个
+        更高水位，这一笔写入从此落在增量区间之外。
+        """
+        from datetime import UTC
+        from datetime import datetime as real_datetime
+
+        from briefdesk.plugins.rag import engine as rag_engine
+        from briefdesk.plugins.rag.db import ChunkRow, upsert_chunks, upsert_embeddings
+
+        class FrozenDatetime(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return real_datetime(2025, 1, 1, tzinfo=UTC)
+
+        await self.engine._ensure_db_ready()
+        self.engine._fts_enabled = False
+        row = ChunkRow(
+            source="weflow-legacy", msg_id="older", session_id="s1",
+            group_name="旧群", sender_name="旧成员", sender_id="old-identity",
+            msg_time=1700000000, content="虚构活动安排", item_id="",
+        )
+        key = (row.source, row.msg_id)
+        await upsert_chunks(self.db, [row])
+        await upsert_embeddings(
+            self.db, [key], [[1.0, 0.0]], "test-model", "2030-01-01T00:00:00+00:00",
+        )
+        await self.engine.warm_vectors()
+        self.engine._vec_watermark = "2020-01-01T00:00:00+00:00"
+
+        monkeypatch.setattr(rag_engine, "datetime", FrozenDatetime)
+        assert await self.engine._persist_chunks(
+            [row], [key], [[0.0, 1.0]], "test-model"
+        )
+        assert self.engine._vec_full_retry, "覆盖唯一最新版本时必须登记整表重读"
 
 
     async def test_dimension_decision_ignores_previous_watermark_after_model_switch(self):
@@ -7251,26 +7394,69 @@ class TestRagIndexWriteSettlement(_MemoryEngineBase):
         assert ("weflow-legacy", "newcomer") in self.engine._vec_entries
 
     @pytest.mark.parametrize("path", ["payload-clear", "gc"])
-    async def test_cancelled_cleanup_still_requires_full_refresh(self, monkeypatch, path):
-        """删除事务的异常出口也要登记整表重读：提交可能已经落地。
+    async def test_cancelled_cleanup_still_requires_full_refresh(
+        self, monkeypatch, _wal_connections, path
+    ):
+        """COMMIT 已排队时取消等待：删除照常落地，义务不得随异常丢掉。
 
-        失败场景：GC 或清载荷的 COMMIT 已入队，等待被取消而结算确认删除已提交；
+        失败场景：GC 或清载荷的 COMMIT 已入队，调用方被取消而结算确认删除已提交；
         义务若只挂在正常返回上，这次删除就再也没有信号，旧候选会一直占窗口。
+        用例真的让清理执行到 COMMIT，再在提交挂起期间取消，最后放行提交。
         """
-        from briefdesk.plugins.rag import engine as rag_engine
+        from briefdesk.plugins.rag.db import fetch_one
 
-        async def cancelled(*args, **kwargs):
-            raise asyncio.CancelledError("虚构提交等待被取消")
+        reader, write_db = _wal_connections
+        self.engine.storage._connection = write_db
+        loop = asyncio.get_running_loop()
+        commit_in_flight = asyncio.Event()
+        release_commit = asyncio.Event()
+        real_execute = write_db._execute
+        commit_function = write_db._conn.commit
 
+        def blocked_commit():
+            loop.call_soon_threadsafe(commit_in_flight.set)
+            asyncio.run_coroutine_threadsafe(release_commit.wait(), loop).result(timeout=5)
+            commit_function()
+
+        async def controlled_execute(function, *args, **kwargs):
+            if function == commit_function:
+                return await real_execute(blocked_commit)
+            return await real_execute(function, *args, **kwargs)
+
+        monkeypatch.setattr(write_db, "_execute", controlled_execute)
         if path == "payload-clear":
-            monkeypatch.setattr(rag_engine, "clear_index_payloads", cancelled)
-            with pytest.raises(asyncio.CancelledError):
-                await self.engine._delete_pending_indexes([self.key])
+            work = asyncio.create_task(self.engine._delete_pending_indexes([self.key]))
         else:
-            monkeypatch.setattr(rag_engine, "gc_orphans", cancelled)
+            work = asyncio.create_task(self.engine.maintenance_gc())
+        try:
+            await asyncio.wait_for(commit_in_flight.wait(), timeout=5)
+            work.cancel()
+            release_commit.set()
             with pytest.raises(asyncio.CancelledError):
-                await self.engine.maintenance_gc()
+                await asyncio.wait_for(work, timeout=5)
+        finally:
+            release_commit.set()
+            if not work.done():
+                work.cancel()
+            await _bounded_cleanup(
+                asyncio.gather(work, return_exceptions=True),
+                label="RAG 遗留任务回收", timeout=5,
+            )
+        assert not write_db.in_transaction
         assert self.engine._vec_full_retry, "删除可能已提交，义务不得随异常丢掉"
+        if path == "payload-clear":
+            row = await fetch_one(
+                reader,
+                "SELECT content FROM rag_chunks WHERE source = ? AND msg_id = ?",
+                self.key,
+            )
+            assert row is not None and row["content"] == ""
+        else:
+            assert await fetch_one(
+                reader,
+                "SELECT 1 FROM rag_chunks WHERE source = ? AND msg_id = ?",
+                self.key,
+            ) is None, "孤儿行确实被 GC 删掉了"
 
     async def test_stale_model_write_requires_full_refresh(self):
         """换模型后才落地的旧模型批次必须登记整表重读。
