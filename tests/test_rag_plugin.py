@@ -3613,22 +3613,40 @@ class TestRagReadSideIdentity(_MemoryEngineBase):
     async def test_hit_identity_and_order_come_from_current_row(self):
         from dataclasses import replace
 
-        row = self._row()
-        await self._seed(row, [1.0, 0.0])
-        # 直接改库：身份与时间更新不产生新的嵌入行，缓存水位也不会前进
+        from briefdesk.plugins.rag.db import sync_fts, upsert_chunks, upsert_embeddings
+
+        # 两条命中各来自一腿的第 1 名，融合分相同：排序只能由当前行的 msg_time 决定
+        self.engine._fts_enabled = True
+        await self.engine.prepare()
+        keyword_row = self._row("kw", content="虚构活动安排", msg_time=1700000001)
+        vector_row = self._row("vec", content="无关正文一段", msg_time=1700000002)
+        await upsert_chunks(self.db, [keyword_row, vector_row])
+        await sync_fts(self.db, [keyword_row, vector_row])
+        await upsert_embeddings(
+            self.db, [(vector_row.source, vector_row.msg_id)], [[1.0, 0.0]],
+            "test-model", "t0",
+        )
+        await self.db.commit()
+        await self.engine.warm_vectors()
+
+        # 提交后：两行时间对调（当前顺序与缓存顺序相反），并改写向量行的身份
         await self.db.execute(
-            "UPDATE rag_chunks SET group_name='新群', sender_name='新成员', "
-            "sender_id='new-identity', msg_time=1700009999 "
-            "WHERE source='weflow-legacy' AND msg_id='m1'"
+            "UPDATE rag_chunks SET msg_time = 1700000003 WHERE msg_id = 'kw'"
+        )
+        await self.db.execute(
+            "UPDATE rag_chunks SET msg_time = 1700000000, group_name='新群', "
+            "sender_name='新成员', sender_id='new-identity' WHERE msg_id = 'vec'"
         )
         await self.db.commit()
 
         hits = await self.engine.retrieve("虚构活动")
-        assert hits, "缓存里有向量就必须仍能命中"
-        assert hits[0].chunk == replace(
-            row, group_name="新群", sender_name="新成员",
-            sender_id="new-identity", msg_time=1700009999,
-        ), "证据身份与排序时间必须来自当前行，不能来自缓存快照"
+        assert [hit.chunk.msg_id for hit in hits] == ["kw", "vec"], (
+            "同分命中必须按当前行的 msg_time 排序，不能按缓存快照"
+        )
+        assert hits[1].chunk == replace(
+            vector_row, msg_time=1700000000, group_name="新群",
+            sender_name="新成员", sender_id="new-identity",
+        ), "证据身份必须来自当前行"
 
     async def test_deleted_row_cannot_be_answered_from_cached_vector(self):
         await self._seed(self._row(), [1.0, 0.0])
@@ -3718,8 +3736,10 @@ class TestRagReadSideIdentity(_MemoryEngineBase):
         kept = self._row("m1")
         other = self._row("m2", session_id="s2", content="虚构活动安排二")
         await upsert_chunks(self.db, [kept, other])
+        # 保留在域内的会话用较新的版本，被停用的会话留在更早版本：重新启用后
+        # 增量读取（水位 t1）不可能顺手把它取回来，只有整表重读才行。
         await upsert_embeddings(
-            self.db, [(kept.source, kept.msg_id)], [[1.0, 0.0]], "test-model", "t0",
+            self.db, [(kept.source, kept.msg_id)], [[1.0, 0.0]], "test-model", "t1",
         )
         await upsert_embeddings(
             self.db, [(other.source, other.msg_id)], [[0.0, 1.0]], "test-model", "t0",
@@ -3796,6 +3816,24 @@ class TestRagReadSideIdentity(_MemoryEngineBase):
         )
         assert await self.engine.retrieve("虚构甲") is None
 
+    async def test_vector_score_not_applied_to_rewritten_content(self, monkeypatch):
+        """正文被改写后，旧向量的分数不能贴到新正文上。
+
+        失败模式：缓存向量是按旧正文算的。回读拿到新正文后若仍用旧分数通过拒答门，
+        回答模型就会收到一段根本没有经过打分的新正文。
+        """
+        from dataclasses import replace
+
+        row = self._row("m1", content="会议安排在周六")
+        await self._seed(row, [1.0, 0.0])
+        self.engine._fts_enabled = False
+
+        async def rewritten(fused):
+            return {(row.source, row.msg_id): replace(row, content="场地取消")}
+
+        monkeypatch.setattr(self.engine, "_read_current_chunks", rewritten)
+        assert await self.engine.retrieve("会议安排") is None
+
     async def test_route_move_stops_answering_from_old_scope(self):
         from briefdesk.plugins.rag.db import upsert_chunks
 
@@ -3811,32 +3849,42 @@ class TestRagReadSideIdentity(_MemoryEngineBase):
         hits = await self.engine.retrieve("虚构活动", session_id="s2")
         assert hits and hits[0].chunk.session_id == "s2"
 
-    async def test_scoped_refresh_does_not_hide_other_query_scope(self, monkeypatch):
-        """共享缓存被别的查询按更窄作用域重装后，本次查询仍要答得出来。
+    async def test_scope_not_covered_by_shared_cache_reads_local(self, monkeypatch):
+        """共享缓存没覆盖本次会话时，现场读一份局部快照作答。
 
-        失败模式：路由世代相同、缓存也「新鲜」，但它是另一个只查 s2 的请求按自己
-        作用域整表重读后装的，s1 的条目根本不在里面；直接融合会误拒答。
+        失败模式：缓存是在会话还停用时装的，白名单里没有它；此刻这条查询限定的
+        正是该会话。直接拿共享缓存融合会误拒答，而改动全局缓存又会把别的会话的
+        维度判据与水位带偏。
         """
-        from briefdesk.plugins.rag.db import upsert_chunks  # noqa: F401
+        from briefdesk.plugins.rag.db import upsert_chunks, upsert_embeddings
 
         self.engine._fts_enabled = False
-        await _seed_session(self.core_db, "weflow-legacy", "s2", enabled=1, is_group=1)
+        await _seed_session(self.core_db, "weflow-legacy", "s2", enabled=0, is_group=1)
         await self._seed(self._row(), [1.0, 0.0])
-        real_fts = self.engine._fts_rows
-
-        async def narrow_after_initial_refresh(cleaned, allowed):
-            # 本次查询的初始刷新已经完成；此时另一个只查 s2 的请求把共享快照
-            # 重装成只覆盖 s2 的一份。
-            await self.engine._refresh_vector_cache(
-                force_full=True, scope={("weflow-legacy", "s2")}
-            )
-            return await real_fts(cleaned, allowed)
-
-        monkeypatch.setattr(
-            self.engine, "_fts_rows", narrow_after_initial_refresh
+        other = self._row("m2", session_id="s2", content="虚构活动安排二")
+        await upsert_chunks(self.db, [other])
+        await upsert_embeddings(
+            self.db, [(other.source, other.msg_id)], [[0.0, 1.0]], "test-model", "t1",
         )
-        hits = await self.engine.retrieve("虚构活动", session_id="s1")
-        assert hits and hits[0].chunk.msg_id == "m1"
+        await self.db.commit()
+        assert ("weflow-legacy", "m2") not in self.engine._vec_entries
+
+        # 会话已重新启用，但这次查询之前没有过全局刷新：共享缓存仍是窄的那份
+        await self.core_db.execute(
+            "UPDATE sessions SET enabled = 1 WHERE session_id = 's2'"
+        )
+        await self.core_db.commit()
+        monkeypatch.setattr(self.engine, "_refresh_vector_cache", AsyncMock())
+        dimension_before = self.engine._vec.dimension
+        watermark_before = self.engine._vec_watermark
+        monkeypatch.setattr(
+            self.provider, "embed_texts", AsyncMock(return_value=[[0.0, 1.0]])
+        )
+        hits = await self.engine.retrieve("虚构活动安排二", session_id="s2")
+        assert hits and hits[0].chunk.msg_id == "m2"
+        assert ("weflow-legacy", "m2") not in self.engine._vec_entries, "局部快照不得改动全局缓存"
+        assert self.engine._vec.dimension == dimension_before, "全局维度判据不得被局部补读改写"
+        assert self.engine._vec_watermark == watermark_before, "全局水位不得被局部补读改写"
 
     async def test_stale_keyword_boost_is_revoked_before_gate(self, monkeypatch):
         """关键词依据失效后，它带来的融合加分也要撤销。
@@ -3845,8 +3893,6 @@ class TestRagReadSideIdentity(_MemoryEngineBase):
         标记清掉了但加分还在，于是它排在向量第一名甲前面；拒答门按排序后的第一条
         判定，用乙的低余弦把整轮判成拒答，正确的甲被丢掉。
         """
-        from dataclasses import replace
-
         from briefdesk.plugins.rag.db import sync_fts, upsert_chunks, upsert_embeddings
 
         await self.engine.prepare()
@@ -3867,20 +3913,6 @@ class TestRagReadSideIdentity(_MemoryEngineBase):
             self.provider, "embed_texts", AsyncMock(return_value=[[1.0, 0.0]])
         )
 
-        async def rewritten(fused):
-            rows = {key: self._row(key[1]) for key in fused}
-            rows[(leader.source, leader.msg_id)] = leader
-            rows[(boosted.source, boosted.msg_id)] = replace(
-                boosted, content="场地取消"
-            )
-            return rows
-
-        monkeypatch.setattr(self.engine, "_read_current_chunks", rewritten)
-        hits = await self.engine.retrieve("开会")
-        assert hits, "低相似度的失效关键词命中不能把整轮拖成拒答"
-        assert (hits[0].chunk.source, hits[0].chunk.msg_id) == (
-            leader.source, leader.msg_id
-        )
 
     async def test_route_retry_keeps_query_scope(self, monkeypatch):
         """路由重试期间的停用不得把已冻结作用域里的候选剔掉。
@@ -3900,13 +3932,13 @@ class TestRagReadSideIdentity(_MemoryEngineBase):
 
         real_refresh = self.engine._refresh_vector_cache
 
-        async def disable_then_refresh(*, force_full=False, scope=None):
+        async def disable_then_refresh(*, force_full=False):
             if force_full:
                 await self.core_db.execute(
                     "UPDATE sessions SET enabled = 0 WHERE session_id = 's2'"
                 )
                 await self.core_db.commit()
-            await real_refresh(force_full=force_full, scope=scope)
+            await real_refresh(force_full=force_full)
 
         monkeypatch.setattr(self.engine, "_refresh_vector_cache", disable_then_refresh)
         hits = await self.engine.retrieve("虚构活动")

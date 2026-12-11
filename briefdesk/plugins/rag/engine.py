@@ -135,9 +135,12 @@ class _FusionEntry:
     # 关键词腿单独的融合贡献：依据失效后这一腿的加分必须一并撤销，否则它还会把
     # 一条低相似度的命中排到前面，拒答门按它判定就会误拒。
     rrf_fts: float = 0.0
+    rrf_vec: float = 0.0
     has_fts: bool = False
     has_vec: bool = False
     cached_session: tuple[str, str] | None = None
+    # 缓存向量打分时对应的正文：正文被改写后分数不能贴到新正文上。
+    vec_text: str | None = None
     # 关键词腿召回时的可搜索字段快照（正文、发送者名、群名）：FTS 的 MATCH 同时
     # 覆盖这三列，只比正文会漏掉「按旧姓名命中」这一整类。
     fts_evidence: tuple[str, str, str] | None = None
@@ -1051,6 +1054,48 @@ class RagEngine:
 
         self._vec = snapshot
 
+    async def _scope_local_snapshot(
+        self, scope: set[tuple[str, str]],
+    ) -> _VecSnapshot | None:
+        """按查询作用域现场读一份局部快照，绝不改动共享缓存的判据。
+
+        失败模式：让「按子集重读」走安装路径时，它会用一个会话的向量决定全局
+        维度、把全局水位退回去，还会把别的会话里维度不同的有效向量当坏行删掉。
+        局部快照只解出本次可用的条目：维度沿用已安装快照（冷缓存时取批内多数），
+        不匹配的行跳过而不删除，水位与计数只用于本次融合。
+        """
+
+        await self._ensure_db_ready()
+        assert self.storage is not None
+        model = ai_ports.embed_model_name()
+        rows, max_created, total = await self._read_embedding_snapshot(model, "", scope)
+        if not rows:
+            return None
+        parsed, _bad_rows = await asyncio.to_thread(parse_embedding_rows, rows)
+        entries = {
+            (chunk.source, chunk.msg_id): (chunk, vec) for chunk, vec in parsed
+        }
+        ref_dim = self._vec.dimension
+        if ref_dim is None and entries:
+            dims = {vec.shape[0] for _, vec in entries.values()}
+            ref_dim = next(iter(dims)) if len(dims) == 1 else None
+        if ref_dim is not None:
+            entries = {
+                key: pair for key, pair in entries.items()
+                if pair[1].shape[0] == ref_dim
+            }
+        if not entries:
+            return None
+        try:
+            snapshot = self._build_snapshot(
+                entries, model=model, watermark=max_created, count=total,
+            )
+        except ValueError:
+            return None
+        return replace(
+            snapshot, route_epoch=self._route_epoch, allowed=frozenset(scope),
+        )
+
     def _rebuild_matrix(self) -> None:
         """按当前条目（或结算待装条目）重装整包，矩阵构造失败时保持原快照。
 
@@ -1066,10 +1111,7 @@ class RagEngine:
             watermark=self._vec.watermark, count=self._vec.count,
         ), route_epoch=self._vec.route_epoch, allowed=self._vec.allowed))
 
-    async def _refresh_vector_cache(
-        self, *, force_full: bool = False,
-        scope: set[tuple[str, str]] | None = None,
-    ) -> None:
+    async def _refresh_vector_cache(self, *, force_full: bool = False) -> None:
         self._raise_if_retired()
         # 写入不作废缓存：缓存只用来打分与作用域裁剪，命中证据、身份与路由
         # 一律按命中键回读当前行（见 retrieve）。新增或替换的向量由 created_at
@@ -1099,10 +1141,7 @@ class RagEngine:
         await self._ensure_db_ready()
         route_epoch = self._route_epoch
         core = await self._db_factory()
-        allowed = (
-            scope if scope is not None
-            else await self._allowed_sessions(core, self.settings.group_only, None)
-        )
+        allowed = await self._allowed_sessions(core, self.settings.group_only, None)
         if previous.allowed and previous.allowed != frozenset(allowed):
             # 会话启用集合变了。重新启用的会话，它的向量早于当前水位，增量读取
             # 永远取不到，只能整表重读；退出的会话多出来的候选由读侧白名单裁掉，
@@ -1379,18 +1418,13 @@ class RagEngine:
         for attempt in range(_READBACK_ATTEMPTS):
             self._recheck_snapshot_health()
             snapshot = self._vec
-            # 共享缓存可能刚被别的查询按它自己的作用域重装成一份更窄的快照：路由
-            # 世代相同，但本次查询的会话根本不在里面，直接融合会误拒答。按本次
-            # 冻结的作用域补一次整表重读，次数仍受同一上限约束。
-            if snapshot.allowed and not set(allowed) <= snapshot.allowed:
-                if attempt + 1 >= _READBACK_ATTEMPTS:
-                    logger.warning(
-                        "rag: 向量缓存的作用域覆盖持续不含本次查询的会话，本轮拒答"
-                    )
-                    return None
-                async with self._refresh_lock:
-                    await self._refresh_vector_cache(force_full=True, scope=allowed)
-                continue
+            # 共享缓存可能没覆盖本次查询的会话（别的查询按自己的作用域重读过，
+            # 或会话刚重新启用）。这时不拿全局缓存凑合、也不改动它：按本次冻结
+            # 的作用域现场读一份局部快照，维度和删除判据仍沿用全局的那份。
+            if not set(allowed) <= snapshot.allowed:
+                local = await self._scope_local_snapshot(allowed)
+                if local is not None:
+                    snapshot = local
             if self._route_epoch_stale(snapshot):
                 if attempt + 1 >= _READBACK_ATTEMPTS:
                     logger.warning(
@@ -1398,7 +1432,7 @@ class RagEngine:
                     )
                     return None
                 async with self._refresh_lock:
-                    await self._refresh_vector_cache(force_full=True, scope=allowed)
+                    await self._refresh_vector_cache(force_full=True)
                 continue
             fused = self._fuse(snapshot, q_vec, allowed, fts_rows)
             if not fused:
@@ -1411,7 +1445,7 @@ class RagEngine:
                     )
                     return None
                 async with self._refresh_lock:
-                    await self._refresh_vector_cache(force_full=True, scope=allowed)
+                    await self._refresh_vector_cache(force_full=True)
                 continue
             hits = self._hits(fused, current)
             if not hits:
@@ -1473,7 +1507,9 @@ class RagEngine:
                     entry.cos = max(entry.cos, float(sim))
                     entry.rrf += 1.0 / (_RRF_K + rank)
                     entry.has_vec = True
+                    entry.rrf_vec += 1.0 / (_RRF_K + rank)
                     entry.cached_session = snapshot.sessions[idxs[idx]]
+                    entry.vec_text = snapshot.chunks[idxs[idx]].content
         for rank, chunk in enumerate(fts_rows, start=1):
             entry = fused.setdefault((chunk.source, chunk.msg_id), _FusionEntry())
             entry.has_fts = True
@@ -1520,10 +1556,10 @@ class RagEngine:
         缓存路由与已提交行不一致时，这条向量腿基于旧归属，必须丢弃并触发整表
         重读，绝不能用旧会话的缓存把消息答出来。
 
-        关键词腿另有一条：召回之后正文可能已被改写，这条命中证明的是旧正文含
-        查询词。正文变了就不能再拿它当依据——只有关键词腿的命中直接丢弃（向量
-        打分的依据是向量本身，与正文无关），两路都有的只摘掉关键词标记，免得
-        拒答门按旧命中放行一份完全不相关的正文。
+        两条腿各自带着「当时依据」：关键词腿记可搜索字段，向量腿记打分时的正文。
+        依据变了这一腿就不能再算数——只有这一腿的命中直接丢弃，两路都有的只摘掉
+        那一腿的标记并撤销它的融合加分，免得拒答门按失效依据放行、或按它排序把
+        正确候选挤掉。身份字段（姓名、群名）变化不影响向量打分，向量腿照常保留。
         """
 
         stale_route = False
@@ -1547,6 +1583,14 @@ class RagEngine:
                 # 撤销这一腿的融合加分，排序与拒答门都按撤销后的结果算。
                 entry.rrf -= entry.rrf_fts
                 entry.rrf_fts = 0.0
+            if entry.has_vec and entry.vec_text != row.content:
+                # 正文换了：旧分数是在旧正文上算的，不能贴给新正文。
+                if not entry.has_fts:
+                    fused.pop(key)
+                    continue
+                entry.has_vec = False
+                entry.rrf -= entry.rrf_vec
+                entry.rrf_vec = 0.0
             if (row.source, row.session_id) not in allowed:
                 # 关键词腿不受缓存路由约束，召回之后行也可能已迁出作用域：
                 # 白名单一律按当前行复核，跨会话证据不得作答。缓存声称在域内、

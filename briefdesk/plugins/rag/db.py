@@ -126,6 +126,10 @@ _SCHEMA = [
         msg_id     TEXT NOT NULL,
         PRIMARY KEY (source, msg_id)
     )""",
+    # 向量读取按 created_at 取水位区间、写入前还要取邻行最大版本：没有索引时
+    # 这两类查询都要扫全表，且发生在索引写锁内。
+    """CREATE INDEX IF NOT EXISTS idx_rag_chunk_embeddings_created_at
+        ON rag_chunk_embeddings(created_at)""",
 ]
 
 
