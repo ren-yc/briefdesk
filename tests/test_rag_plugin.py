@@ -3981,6 +3981,31 @@ class TestRagReadSideIdentity(_MemoryEngineBase):
         assert snapshot.route_epoch == epoch_before, "读取期间的迁移必须让快照显得过期"
         assert self.engine._route_epoch_stale(snapshot)
 
+    async def test_content_invalidated_vector_still_reports_route_move(self):
+        """正文失效的提前退出也要把路由变化带出去。
+
+        失败模式：命中同时改了正文和会话，正文失效分支先删除并退出，`moved` 被
+        丢掉；`retrieve` 以为没有路由变化，直接拒答而不是整表重读后重试。
+        """
+        from briefdesk.plugins.rag.engine import _FusionEntry
+
+        key = ("weflow-legacy", "m1")
+        entry = _FusionEntry()
+        entry.has_vec = True
+        entry.cos = 0.8
+        entry.rrf = 0.016
+        entry.rrf_vec = 0.016
+        entry.cached_session = ("weflow-legacy", "s1")
+        entry.vec_text = "旧正文"
+        fused = {key: entry}
+        current = {
+            key: self._row("m1", session_id="s2", content="新正文"),
+        }
+        assert self.engine._drop_stale_entries(
+            fused, current, {("weflow-legacy", "s1"), ("weflow-legacy", "s2")},
+        ), "正文失效的命中若同时迁走，必须报告路由变化"
+        assert fused == {}
+
     async def test_route_retry_keeps_query_scope(self, monkeypatch):
         """路由重试期间的停用不得把已冻结作用域里的候选剔掉。
 
@@ -7589,6 +7614,63 @@ class TestRagIndexWriteSettlement(_MemoryEngineBase):
         await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
         assert self.key not in self.engine._vec_entries
         assert ("weflow-legacy", "newcomer") in self.engine._vec_entries
+
+    async def test_cancelled_content_rewrite_still_requires_full_refresh(
+        self, monkeypatch, _wal_connections
+    ):
+        """正文改写删向量的动作在 COMMIT 已排队时取消，也要登记整表重读。
+
+        失败场景：结算确认删除已提交而调用方收到取消；义务若漏掉这条新删除路径，
+        旧候选会一直留在缓存里占窗口，回读剔除它之后本轮直接拒答。
+        """
+        from dataclasses import replace
+
+        from briefdesk.plugins.rag.db import fetch_one
+
+        reader, write_db = _wal_connections
+        self.engine.storage._connection = write_db
+        loop = asyncio.get_running_loop()
+        commit_in_flight = asyncio.Event()
+        release_commit = asyncio.Event()
+        real_execute = write_db._execute
+        commit_function = write_db._conn.commit
+
+        def blocked_commit():
+            loop.call_soon_threadsafe(commit_in_flight.set)
+            asyncio.run_coroutine_threadsafe(release_commit.wait(), loop).result(timeout=5)
+            commit_function()
+
+        async def controlled_execute(function, *args, **kwargs):
+            if function == commit_function:
+                return await real_execute(blocked_commit)
+            return await real_execute(function, *args, **kwargs)
+
+        monkeypatch.setattr(write_db, "_execute", controlled_execute)
+        rewritten = replace(self.first, content="场地取消")
+        writer = asyncio.create_task(
+            self.engine._persist_chunks([rewritten], [], [], "test-model")
+        )
+        try:
+            await asyncio.wait_for(commit_in_flight.wait(), timeout=5)
+            writer.cancel()
+            release_commit.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(writer, timeout=5)
+        finally:
+            release_commit.set()
+            if not writer.done():
+                writer.cancel()
+            await _bounded_cleanup(
+                asyncio.gather(writer, return_exceptions=True),
+                label="RAG 遗留任务回收", timeout=5,
+            )
+        assert not write_db.in_transaction
+        assert await fetch_one(
+            reader,
+            "SELECT content FROM rag_chunks WHERE source = ? AND msg_id = ?",
+            self.key,
+        ) is not None
+        assert self.engine._vec_full_retry, "删除可能已提交，义务不得随异常丢掉"
 
     @pytest.mark.parametrize("path", ["payload-clear", "gc"])
     async def test_cancelled_cleanup_still_requires_full_refresh(

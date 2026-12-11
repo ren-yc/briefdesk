@@ -521,7 +521,7 @@ class RagEngine:
             # 整批回滚不该触发整表重读。
             if not route_checked or moved:
                 self._route_epoch += 1
-            if dropped or unindexable_chunk_keys or emb_items:
+            if dropped or unindexable_chunk_keys or emb_items or stale_vectors:
                 # 删除与向量写入可能都已落地：这两类改动不产生可见的新行，
                 # 靠后续增量读取补不回来，取消也要按「可能已提交」登记。
                 self._require_full_refresh()
@@ -1612,6 +1612,9 @@ class RagEngine:
                 # 正文换了：旧分数是在旧正文上算的，不能贴给新正文。
                 if not entry.has_fts:
                     fused.pop(key)
+                    # 这条命中同时可能已经迁走：提前退出也要把路由变化带出去，
+                    # 否则本应触发的整表重读与重试会被吞掉。
+                    stale_route = stale_route or moved
                     continue
                 entry.has_vec = False
                 entry.cos = 0.0
