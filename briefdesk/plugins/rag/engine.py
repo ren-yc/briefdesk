@@ -21,7 +21,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -39,16 +39,16 @@ from briefdesk.plugins.rag.config import RagSettings
 from briefdesk.plugins.rag.db import (
     ChunkRow,
     backfill_candidates,
+    clear_index_payloads,
     clear_skipped,
-    delete_chunks,
     ensure_fts,
     ensure_rag_schema,
     fetch_all,
     fetch_new_embeddings,
     fetch_one,
+    fetch_routes,
     fts_search,
     gc_orphans,
-    get_meta,
     mark_skipped,
     parse_embedding_rows,
     skipped_recheck_candidates,
@@ -298,8 +298,16 @@ class RagEngine:
         sender_id_fill_only: bool = False, clear_skipped: bool = True,
         skipped_keys: list[tuple[str, str]] | None = None,
         unindexable_chunk_keys: list[tuple[str, str]] | None = None,
+        preserve_current_route: bool = False,
     ) -> bool:
-        """先持久化意图，再把 chunk、FTS 与向量作为一个索引单元发布。"""
+        """先持久化意图，再把 chunk、FTS 与向量作为一个索引单元发布。
+
+        preserve_current_route 供后台写入使用：嵌入在锁外等待期间，实时批次
+        可能已把路由迁到别的会话，输入快照里的会话与群名已过期。必须在索引
+        单元内重读已提交路由，否则回填会把归属写回 raw 的首次路由——已迁出
+        旧会话的消息会被旧会话重新问出来（回归见 test_rag_plugin.py 的
+        TestRagRoutingAuthority）。
+        """
         keys = [(row.source, row.msg_id) for row in rows]
         if keys and self._journal is not None:
             try:
@@ -311,13 +319,39 @@ class RagEngine:
         self._raise_if_retired()
         await self._ensure_db_ready()
         assert self.storage is not None
+        allowed = None
+        if preserve_current_route:
+            core = await self._db_factory()
+            allowed = await self._allowed_sessions(core, self.settings.group_only, None)
         registered = bool(rows)
         if registered:
             self._vec_invalidations += 1
             self._vec_unsettled_writes += 1
+        dropped: list[tuple[str, str]] = []
         try:
             async with self.storage.transaction() as index:
-                await self._drop_unindexable_chunks(index, unindexable_chunk_keys or [])
+                if allowed is not None and keys:
+                    routes = await fetch_routes(index, keys)
+                    preserved: list[ChunkRow] = []
+                    for row in rows:
+                        route = routes.get((row.source, row.msg_id))
+                        preserved.append(
+                            replace(row, session_id=route[0], group_name=route[1])
+                            if route is not None else row
+                        )
+                    rows = preserved
+                    # 快照里的路由可能已出域：清空载荷但保留路由事实，并确认
+                    # 意图清单，避免恢复循环反复重试同一批出域键。
+                    dropped = [(row.source, row.msg_id) for row in rows
+                               if (row.source, row.session_id) not in allowed]
+                    await clear_index_payloads(index, dropped)
+                    kept = {(row.source, row.msg_id) for row in rows} - set(dropped)
+                    rows = [row for row in rows if (row.source, row.msg_id) in kept]
+                    pairs = [(key, vec) for key, vec in zip(emb_items, emb_vecs, strict=True)
+                             if key in kept]
+                    emb_items = [key for key, _ in pairs]
+                    emb_vecs = [vec for _, vec in pairs]
+                await self._clear_unindexable_chunks(index, unindexable_chunk_keys or [])
                 await mark_skipped(index, skipped_keys or [])
                 await upsert_chunks(index, rows, sender_id_fill_only=sender_id_fill_only,
                                     clear_skipped=clear_skipped)
@@ -331,12 +365,15 @@ class RagEngine:
         finally:
             if registered and not self.storage.is_quarantined:
                 self._vec_unsettled_writes -= 1
-        if emb_items and self._journal is not None:
+        acknowledged = [*emb_items, *dropped]
+        if acknowledged and self._journal is not None:
             try:
-                self._journal.ack(emb_items)
+                self._journal.ack(acknowledged)
             except JournalIOError:
                 logger.warning("rag: 意图清单确认失败，保留本批键等待恢复", exc_info=True)
-        return bool(emb_items)
+        # 整批被裁掉的写也算索引单元完成：清载荷已提交、清单已确认，恢复调用方
+        # 不能因为它「没有写向量」就报未完成并进入失败退避。
+        return bool(emb_items) or bool(dropped)
 
     async def _pending_content(
         self, db: aiosqlite.Connection, key: tuple[str, str],
@@ -354,17 +391,21 @@ class RagEngine:
             raw["content"] if raw is not None else "",
         )
         hosted = any(host is not None for host in (raw, chunk))
+        # 归属以已提交路由为准，raw 只是首次建索引时的回退来源；用 raw 判
+        # 作用域会把已迁移的消息当成出域（漏索引），或让出域消息借旧会话复活。
+        # 空会话同样是已提交值，按无检索权限处理，不借用 raw 的权限。
+        route = chunk if chunk is not None else raw
         metadata = raw if raw is not None else chunk
-        if metadata is not None and (source, metadata["session_id"]) not in allowed:
+        if route is not None and (source, route["session_id"]) not in allowed:
             # 恢复不授予重新出境权限；已退出索引范围的正文不得发给嵌入供应商。
-            # 返回不可索引让调用方删除派生索引后 ack，写回前同样复查当前范围。
+            # 返回不可索引让调用方清空载荷并保留路由后 ack，写回前同样复查范围。
             return None, hosted
         if not hosted or not _indexable(content):
             return None, hosted
         return ChunkRow(
             source=source, msg_id=msg_id, content=content,
-            session_id=metadata["session_id"] if metadata is not None else "",
-            group_name=metadata["group_name"] if metadata is not None else "",
+            session_id=route["session_id"] if route is not None else "",
+            group_name=route["group_name"] if route is not None else "",
             sender_name=metadata["sender_name"] if metadata is not None else "",
             sender_id=metadata["sender_id"] if metadata is not None else "",
             msg_time=raw["timestamp"] if raw is not None else chunk["msg_time"] if chunk is not None else 0,
@@ -377,15 +418,7 @@ class RagEngine:
         assert self.storage is not None
         self._vec_invalidations += 1
         async with self.storage.transaction() as index:
-            await delete_chunks(index, keys)
-            if self._fts_enabled:
-                cursor = await index.executemany("DELETE FROM rag_fts WHERE source=? AND msg_id=?", keys)
-                await cursor.close()
-            cursor = await index.executemany(
-                "DELETE FROM rag_chunk_embeddings WHERE source=? AND msg_id=?", keys,
-            )
-            await cursor.close()
-            await clear_skipped(index, keys)
+            await clear_index_payloads(index, keys)
 
     async def recover_pending(self) -> None:
         """恢复待办键时一律重嵌入：旧向量无法证明与当前正文同版本。"""
@@ -458,6 +491,7 @@ class RagEngine:
                         if current_rows and not await self._persist_chunks(
                             current_rows, [(row.source, row.msg_id) for row in current_rows],
                             current_vectors, model, sender_id_fill_only=True, clear_skipped=True,
+                            preserve_current_route=True,
                         ):
                             raise RuntimeError("恢复索引写入未完成")
                 if self._journal.read():
@@ -636,7 +670,7 @@ class RagEngine:
         # 登记 commit 与落库同持存储锁，此处仅计算键。
         if not rows:
             async with storage_lock, self.storage.transaction() as db:
-                await self._drop_unindexable_chunks(db, unindexable_chunk_keys)
+                await self._clear_unindexable_chunks(db, unindexable_chunk_keys)
                 await mark_skipped(db, skipped_keys)
             return len(skipped_keys)
         # 分批嵌入 + 逐批数量守卫：供应商短返回时截断到已对齐前缀，
@@ -673,6 +707,7 @@ class RagEngine:
                 vectors[:paired],
                 model,
                 sender_id_fill_only=True,
+                preserve_current_route=True,
                 skipped_keys=skipped_keys,
                 unindexable_chunk_keys=unindexable_chunk_keys,
             )
@@ -702,18 +737,21 @@ class RagEngine:
         return [{**by_key[(row["source"], row["msg_id"])], "chunk_content": row["chunk_content"]}
                 for row in candidates if (row["source"], row["msg_id"]) in by_key]
 
-    async def _drop_unindexable_chunks(
+    async def _clear_unindexable_chunks(
         self, db: aiosqlite.Connection, keys: list[tuple[str, str]]
     ) -> None:
-        """持 storage_lock 清理脏 chunk 与 FTS，向量留给 gc_orphans。"""
+        """持 storage_lock 清空不可索引历史 chunk 的载荷，保留路由事实。
+
+        整行删除会丢掉已经迁到别的会话的归属，之后只能回退 raw 首次路由；
+        正文为空的路由占位行由跳过账本吸收，宿主真的消失后由 gc_orphans 全删。
+        """
 
         # 不可索引的旧 chunk 会阻止账本登记，反复占用预算令维护循环无法排空。
         if not keys:
             return
         # 锁外快照可能与实时写入交错，删除判据必须在持锁后按当前正文复核；
-        # 否则会删掉已经恢复可索引的 chunk，并让该键被跳过账本挡住。
-        deleted = 0
-        fts_enabled = bool(await get_meta(db, "fts_tokenizer"))
+        # 否则会把已经恢复可索引的 chunk 清掉，并让该键被跳过账本挡住。
+        cleared = 0
         for start in range(0, len(keys), _INDEX_KEYS_CHUNK):
             chunk = keys[start:start + _INDEX_KEYS_CHUNK]
             placeholders = ", ".join("(?, ?)" for _ in chunk)
@@ -723,18 +761,14 @@ class RagEngine:
                 f"WHERE (source, msg_id) IN (VALUES {placeholders})",
                 [value for key in chunk for value in key],
             )
-            dirty = [(row["source"], row["msg_id"]) for row in rows if not _indexable(row["content"])]
+            dirty = [(row["source"], row["msg_id"]) for row in rows
+                     if row["content"] != "" and not _indexable(row["content"])]
             if not dirty:
                 continue
-            await delete_chunks(db, dirty)
-            if fts_enabled:
-                cursor = await db.executemany(
-                    "DELETE FROM rag_fts WHERE source = ? AND msg_id = ?", dirty,
-                )
-                await cursor.close()
-            deleted += len(dirty)
-        if deleted:
-            logger.warning("rag: 回填清理不可索引的历史 chunk %d 行", deleted)
+            await clear_index_payloads(db, dirty)
+            cleared += len(dirty)
+        if cleared:
+            logger.warning("rag: 回填清空不可索引的历史 chunk %d 行", cleared)
 
     async def maintenance_gc(self) -> int:
         """先在核心锁内取宿主事实，再获取索引锁完成同事务对账。"""

@@ -360,10 +360,47 @@ class TestRagJournalRecovery:
         await self.engine.recover_pending()
         assert self.engine.recovery_ready
         self.embed.assert_not_awaited()
-        for table in ("rag_chunks", "rag_fts", "rag_chunk_embeddings", "rag_skipped"):
+        for table in ("rag_fts", "rag_chunk_embeddings", "rag_skipped"):
             assert not await self._rows(table)
+        # 出域清理只清载荷：键、会话与群名保留，否则后续只能回退 raw 首次路由
+        # 而让旧会话重新问得出来。
+        route = await self._rows("rag_chunks")
+        assert len(route) == 1
+        assert (route[0]["session_id"], route[0]["group_name"]) == ("s1", "虚构群")
+        assert route[0]["content"] == ""
         assert len(await self._rows("raw_messages")) == (host == "raw")
         assert (await self._rows("enriched_messages"))[0]["content"] == self.row.content
+        assert self.journal.read() == []
+
+    async def test_recovery_scope_follows_route_not_raw(self):
+        """raw 仍在启用会话、chunk 已迁到停用会话：恢复不得按 raw 放行重嵌。"""
+
+        from briefdesk.plugins.rag.db import ChunkRow, upsert_chunks
+
+        await _seed_session(self.core_db, session_id="s2", enabled=0)
+        await self.core_db.execute(
+            "INSERT INTO raw_messages(source,msg_id,session_id,group_name,sender_id,"
+            "sender_name,content,timestamp) VALUES(?,?,?,?,?,?,?,?)",
+            (*self.key, "s1", "旧群", "fictional-sender", "虚构成员", self.row.content, 1700000000),
+        )
+        await self.core_db.execute("INSERT INTO enriched_messages VALUES(?,?,?,?)",
+                                   (*self.key, self.row.content, "fictional-time"))
+        await self.core_db.commit()
+        await upsert_chunks(self.db, [ChunkRow(
+            source=self.row.source, msg_id=self.row.msg_id, session_id="s2",
+            group_name="迁移群", sender_name=self.row.sender_name,
+            msg_time=self.row.msg_time, content=self.row.content,
+            sender_id=self.row.sender_id,
+        )])
+        await self.db.commit()
+        self.journal.record([self.key])
+
+        await self.engine.recover_pending()
+        assert self.engine.recovery_ready
+        self.embed.assert_not_awaited()
+        chunk = (await self._rows("rag_chunks"))[0]
+        assert (chunk["session_id"], chunk["group_name"]) == ("s2", "迁移群")
+        assert chunk["content"] == ""
         assert self.journal.read() == []
 
     @pytest.mark.parametrize("change", ["enabled=0", "is_group=0"])
@@ -387,8 +424,10 @@ class TestRagJournalRecovery:
         await self.engine.recover_pending()
         assert self.engine.recovery_ready
         self.embed.assert_awaited_once_with([self.row.content])
-        for table in ("rag_chunks", "rag_fts", "rag_chunk_embeddings", "rag_skipped"):
+        for table in ("rag_fts", "rag_chunk_embeddings", "rag_skipped"):
             assert not await self._rows(table)
+        route = await self._rows("rag_chunks")
+        assert len(route) == 1 and route[0]["content"] == ""
         assert self.journal.read() == []
 
     async def test_recovery_allows_enabled_direct_session_when_group_only_off(self):
@@ -1346,6 +1385,11 @@ class TestRagDb:
         status = await count_status(self.db)
         assert status["rag_chunks"] == 1
         assert status["fts_tokenizer"] == "trigram"
+        # 出域清理保留的路由占位行没有正文：状态里的行数只算正文行，
+        # 否则会显示「索引 1 行、向量 0 条」这种自相矛盾的读数。
+        await self.db.execute("UPDATE rag_chunks SET content = ''")
+        await self.db.commit()
+        assert (await count_status(self.db))["rag_chunks"] == 0
 
     async def test_sender_id_migration_is_idempotent(self):
         """旧库补列 + 回填只能发生一次：重复 ensure 不得再 ALTER。
@@ -2038,9 +2082,23 @@ class TestRagBackfill(_MemoryEngineBase):
         await self.db.commit()
 
     async def _chunk_ids(self):
-        cursor = await self.db.execute("SELECT msg_id FROM rag_chunks ORDER BY msg_id")
+        """已入索引的正文行；出域留下的路由占位行正文为空，不计入。"""
+        cursor = await self.db.execute(
+            "SELECT msg_id FROM rag_chunks WHERE content <> '' ORDER BY msg_id"
+        )
         try:
             return [r["msg_id"] for r in await cursor.fetchall()]
+        finally:
+            await cursor.close()
+
+    async def _route_keys(self):
+        """索引表里的全部键，含只保留路由的占位行。"""
+        cursor = await self.db.execute(
+            "SELECT source, msg_id, session_id, group_name, content FROM rag_chunks "
+            "ORDER BY source, msg_id"
+        )
+        try:
+            return [dict(r) for r in await cursor.fetchall()]
         finally:
             await cursor.close()
 
@@ -2426,7 +2484,7 @@ class TestRagBackfill(_MemoryEngineBase):
         self.provider.embed_texts.assert_awaited_once_with(["较早的普通文字通知"])
 
     @pytest.mark.parametrize("fts_enabled", [True, False], ids=["fts", "vector-only"])
-    async def test_backfill_drops_unindexable_chunk_and_drains(
+    async def test_backfill_clears_unindexable_chunk_and_drains(
         self, fts_enabled, monkeypatch, caplog
     ):
         from briefdesk.plugins.rag import engine as rag_engine
@@ -2470,7 +2528,8 @@ class TestRagBackfill(_MemoryEngineBase):
         first_chunk_ids = await self._chunk_ids()
         first_skipped = await fetch_all(self.db, "SELECT msg_id FROM rag_skipped")
         first_fts_ids = await self._fts_ids() if fts_enabled else None
-        assert await self._embed_count_by_model() == {"old-model": 1}
+        # 清空载荷连旧模型的向量一起删除：路由行不再持有任何可检索内容。
+        assert await self._embed_count_by_model() == {}
         self.provider.embed_texts.assert_not_awaited()
         second_processed = await self.engine.backfill_step(self.now)
         second_chunk_ids = await self._chunk_ids()
@@ -2479,12 +2538,17 @@ class TestRagBackfill(_MemoryEngineBase):
         assert first_chunk_ids == []
         assert [row["msg_id"] for row in first_skipped] == ["dirty-placeholder"]
         assert second_chunk_ids == ["older-text"]
-        assert "回填清理不可索引的历史 chunk 1 行" in caplog.text
+        # 清空载荷必须保留路由：整行删掉就会回退 raw 首次路由，出域消息被旧会话复活。
+        dirty_route = [row for row in await self._route_keys()
+                       if row["msg_id"] == "dirty-placeholder"]
+        assert len(dirty_route) == 1 and dirty_route[0]["content"] == ""
+        assert dirty_route[0]["session_id"] == "s1"
+        assert "回填清空不可索引的历史 chunk 1 行" in caplog.text
         if fts_enabled:
             assert first_fts_ids == []
             assert await self._fts_ids() == ["older-text"]
         self.provider.embed_texts.assert_awaited_once_with(["较早的虚构活动通知"])
-        assert await self.engine.maintenance_gc() == 1
+        assert await self.engine.maintenance_gc() == 0
         assert await self._embed_count_by_model() == {"test-model": 1}
 
     async def test_backfill_keeps_chunk_recovered_during_embed_wait(self):
@@ -2562,7 +2626,7 @@ class TestRagBackfill(_MemoryEngineBase):
         assert await self._chunk_ids() == ["dirty-placeholder", "older-text"]
         assert await self._embed_count_by_model() == {"test-model": 2}
 
-    async def test_drop_unindexable_chunks_respects_sqlite_variable_limit(self):
+    async def test_clear_unindexable_chunks_respects_sqlite_variable_limit(self):
         import sqlite3
 
         from briefdesk.db import storage_lock
@@ -2581,7 +2645,7 @@ class TestRagBackfill(_MemoryEngineBase):
         )
         try:
             async with storage_lock:
-                await self.engine._drop_unindexable_chunks(
+                await self.engine._clear_unindexable_chunks(
                     self.db, [(row.source, row.msg_id) for row in rows] + [("other-source", "missing")],
                 )
         finally:
@@ -2590,8 +2654,11 @@ class TestRagBackfill(_MemoryEngineBase):
             )
         assert await self._chunk_ids() == ["bounded-0000", "bounded-0400", "bounded-0804"]
         assert await self._fts_ids() == ["bounded-0000", "bounded-0400", "bounded-0804"]
+        routes = await self._route_keys()
+        assert len(routes) == 805, "清空载荷不得丢键：路由行必须全部保留"
+        assert sum(1 for row in routes if row["content"] == "") == 802
 
-    async def test_drop_unindexable_chunks_rechecks_current_content(self, caplog):
+    async def test_clear_unindexable_chunks_rechecks_current_content(self, caplog):
         from briefdesk.db import storage_lock
         from briefdesk.plugins.rag.db import (
             ChunkRow,
@@ -2619,10 +2686,10 @@ class TestRagBackfill(_MemoryEngineBase):
             await sync_fts(self.db, [recovered_chunk])
             caplog.clear()
             changes_before = self.db.total_changes
-            await self.engine._drop_unindexable_chunks(self.db, [recovered_key, missing_key])
+            await self.engine._clear_unindexable_chunks(self.db, [recovered_key, missing_key])
             assert self.db.total_changes == changes_before
             assert caplog.records == []
-            await self.engine._drop_unindexable_chunks(
+            await self.engine._clear_unindexable_chunks(
                 self.db, [recovered_key, dirty_key, missing_key]
             )
 
@@ -2633,8 +2700,13 @@ class TestRagBackfill(_MemoryEngineBase):
             recovered_key,
         )
         assert row["content"] == recovered_chunk.content
+        dirty_route = await fetch_one(
+            self.db, "SELECT content, session_id FROM rag_chunks WHERE source = ? AND msg_id = ?",
+            dirty_key,
+        )
+        assert dirty_route["content"] == "" and dirty_route["session_id"] == "s1"
         assert [record.getMessage() for record in caplog.records] == [
-            "rag: 回填清理不可索引的历史 chunk 1 行"
+            "rag: 回填清空不可索引的历史 chunk 1 行"
         ]
 
     async def test_short_provider_return_guard(self):
@@ -2815,6 +2887,343 @@ class TestRagBackfill(_MemoryEngineBase):
         assert row["sender_id"] == "u1", "回填须从事实源补上身份字段"
         assert await self._chunk_ids() == ["m1"], "窗口外的行不得被本轮选中"
         assert self.engine._vec_watermark == "keep-watermark"
+
+
+class TestRagRoutingAuthority(_MemoryEngineBase):
+    """路由权威：核心 `sessions` 定权限，已提交 chunk 的路由定归属。
+
+    失败模式：后台回填比实时写入晚到，若按 raw_messages 的首次路由回写，
+    已迁移的会话会被反向拉回旧群——新会话问不出、旧会话反而问得出。恢复与
+    出域清理同样不能把出域正文交给嵌入供应商，也不能丢掉迁移后的路由事实
+    （丢掉就只能回退 raw 首次路由，等于复活旧会话）。
+    """
+
+    async def _rows(self, table):
+        db = self.core_db if table in {"raw_messages", "enriched_messages"} else self.db
+        cursor = await db.execute(f"SELECT * FROM {table}")
+        try:
+            return await cursor.fetchall()
+        finally:
+            await cursor.close()
+
+    @pytest.fixture(autouse=True)
+    async def _schema(self):
+        """直接操作索引表的用例需要先建表（引擎的懒初始化在 run/prepare 里）。"""
+
+        await self.engine.prepare()
+
+    async def _chunk(self, msg_id="m1", source="weflow-legacy"):
+        cursor = await self.db.execute(
+            "SELECT source, msg_id, session_id, group_name, content, sender_name, "
+            "sender_id, item_id, msg_time FROM rag_chunks "
+            "WHERE source = ? AND msg_id = ?",
+            (source, msg_id),
+        )
+        try:
+            row = await cursor.fetchone()
+            return dict(row) if row is not None else None
+        finally:
+            await cursor.close()
+
+    async def _seed_raw(self, *, session_id="s1", content="周六6点开会有通知", msg_id="m1"):
+        await self.core_db.execute(
+            "INSERT INTO raw_messages(source,msg_id,session_id,group_name,sender_id,"
+            "sender_name,content,timestamp) VALUES(?,?,?,?,?,?,?,?)",
+            ("weflow-legacy", msg_id, session_id, "测试群", "u1", "小明", content, 1700000000),
+        )
+        await self.core_db.commit()
+
+    async def test_realtime_write_migrates_route(self):
+        """实时重处理是唯一允许迁移路由的写入面。"""
+
+        await self._index([_msg("m1", "周六6点开会有通知", session_id="s1")])
+        assert (await self._chunk())["session_id"] == "s1"
+        await _seed_session(self.core_db, "weflow-legacy", "s2", enabled=1, is_group=1)
+        await self._index([_msg("m1", "周六6点开会有通知", session_id="s2")])
+        assert (await self._chunk())["session_id"] == "s2"
+
+    async def test_backfill_follows_committed_route_not_raw_first_route(self):
+        """raw 仍记首次路由且已停用；chunk 已迁到启用会话，回填须按 chunk 路由重嵌。"""
+
+        from briefdesk.plugins.rag.config import RagSettings
+        from briefdesk.plugins.rag.db import (
+            ChunkRow,
+            fetch_new_embeddings,
+            upsert_chunks,
+        )
+
+        await self.core_db.execute("UPDATE sessions SET enabled = 0 WHERE session_id = 's1'")
+        await _seed_session(self.core_db, "weflow-legacy", "s2", enabled=1, is_group=1)
+        await self._seed_raw(session_id="s1")
+        await upsert_chunks(self.db, [ChunkRow(
+            source="weflow-legacy", msg_id="m1", session_id="s2", group_name="新群",
+            sender_name="小明", msg_time=1700000000, content="周六6点开会有通知",
+            sender_id="u1",
+        )])
+        await self.db.commit()
+        self.engine.settings = RagSettings(backfill_days=-1)
+
+        assert await self.engine.backfill_step(1700003600) == 1
+        chunk = await self._chunk()
+        assert chunk["session_id"] == "s2", "后台写入不得把路由反向拉回 raw 首次路由"
+        assert chunk["group_name"] == "新群"
+        self.provider.embed_texts.assert_awaited_once()
+        rows, _ = await fetch_new_embeddings(
+            self.db, "test-model", "", {("weflow-legacy", "s2")},
+        )
+        assert [row["msg_id"] for row in rows] == ["m1"]
+        rows, _ = await fetch_new_embeddings(
+            self.db, "test-model", "", {("weflow-legacy", "s1")},
+        )
+        assert rows == [], "旧会话不得再检索到已迁移消息"
+
+    async def test_background_write_preserves_route_changed_after_snapshot(self):
+        """锁外快照携带旧路由时，持锁写入必须以已提交路由为准。"""
+
+        from briefdesk.plugins.rag.db import ChunkRow, upsert_chunks
+
+        await _seed_session(self.core_db, "weflow-legacy", "s2", enabled=1, is_group=1)
+        await upsert_chunks(self.db, [ChunkRow(
+            source="weflow-legacy", msg_id="m1", session_id="s2", group_name="新群",
+            sender_name="小明", msg_time=1700000000, content="旧正文",
+        )])
+        await self.db.commit()
+        stale = ChunkRow(
+            source="weflow-legacy", msg_id="m1", session_id="s1", group_name="旧群",
+            sender_name="小明", msg_time=1700000000, content="新正文",
+        )
+
+        assert await self.engine._persist_chunks(
+            [stale], [("weflow-legacy", "m1")], [[1.0, 0.0]], "test-model",
+            sender_id_fill_only=True, preserve_current_route=True,
+        )
+        chunk = await self._chunk()
+        assert (chunk["session_id"], chunk["group_name"]) == ("s2", "新群")
+        assert chunk["content"] == "新正文", "正文仍按最新快照更新，只有路由以已提交值为准"
+
+    async def test_out_of_scope_cleanup_keeps_route_drops_payload(self):
+        """出域清理只清载荷：路由、群名与键保留，检索两腿都不再命中。"""
+
+        from briefdesk.plugins.rag.db import upsert_embeddings
+
+        msg = _msg("m1", "周六6点开会有通知", session_id="s1")
+        await self._index([msg], [(msg, "i1")])
+        assert self.engine._fts_enabled
+        await upsert_embeddings(self.db, [("weflow-legacy", "m1")], [[1.0, 0.0]], "test-model", "t")
+        await self.db.execute("INSERT INTO rag_skipped VALUES('weflow-legacy','m1')")
+        await self.db.commit()
+        assert len(await self._rows("rag_fts")) == 1
+
+        await self.engine._delete_pending_indexes([("weflow-legacy", "m1")])
+
+        chunk = await self._chunk()
+        assert chunk is not None, "路由事实必须保留，否则只能回退 raw 首次路由"
+        assert (chunk["session_id"], chunk["group_name"]) == ("s1", "测试群")
+        assert chunk["content"] == ""
+        assert chunk["sender_name"] == chunk["sender_id"] == chunk["item_id"] == ""
+        assert chunk["msg_time"] == 0
+        for table in ("rag_fts", "rag_chunk_embeddings", "rag_skipped"):
+            assert not await self._rows(table)
+        assert await self.engine.retrieve("周六6点开会") is None
+
+    async def test_backfill_ignores_out_of_scope_route(self):
+        """出域路由不因 raw 仍在启用会话而复活，也不占回填预算。"""
+
+        from briefdesk.plugins.rag.config import RagSettings
+        from briefdesk.plugins.rag.db import ChunkRow, upsert_chunks
+
+        await _seed_session(self.core_db, "weflow-legacy", "s2", enabled=0, is_group=1)
+        await self._seed_raw(session_id="s1")
+        await self.core_db.execute(
+            "INSERT INTO enriched_messages VALUES('weflow-legacy','m1','富化正文','t')"
+        )
+        await self.core_db.commit()
+        await upsert_chunks(self.db, [ChunkRow(
+            source="weflow-legacy", msg_id="m1", session_id="s2", group_name="迁移群",
+            sender_name="小明", msg_time=0, content="",
+        )])
+        await self.db.commit()
+        self.engine.settings = RagSettings(backfill_days=-1)
+
+        assert await self.engine.backfill_step(1700003600) == 0
+        self.provider.embed_texts.assert_not_awaited()
+        assert (await self._chunk())["content"] == ""
+
+    async def test_reenabled_route_reindexes_without_route_fallback(self):
+        """会话恢复启用后，回填按保留的路由重建正文与向量，不改写归属。"""
+
+        from briefdesk.plugins.rag.config import RagSettings
+        from briefdesk.plugins.rag.db import ChunkRow, upsert_chunks
+
+        await _seed_session(self.core_db, "weflow-legacy", "s2", enabled=1, is_group=1)
+        await self._seed_raw(session_id="s1")
+        await self.core_db.execute(
+            "INSERT INTO enriched_messages VALUES('weflow-legacy','m1','富化正文','t')"
+        )
+        await self.core_db.commit()
+        await upsert_chunks(self.db, [ChunkRow(
+            source="weflow-legacy", msg_id="m1", session_id="s2", group_name="迁移群",
+            sender_name="小明", msg_time=0, content="",
+        )])
+        await self.db.commit()
+        self.engine.settings = RagSettings(backfill_days=-1)
+
+        assert await self.engine.backfill_step(1700003600) == 1
+        chunk = await self._chunk()
+        assert chunk["content"] == "富化正文"
+        assert (chunk["session_id"], chunk["group_name"]) == ("s2", "迁移群")
+        self.provider.embed_texts.assert_awaited_once_with(["富化正文"])
+
+    async def test_empty_route_never_borrows_raw_permission(self):
+        """空会话是已提交的脏路由：不可检索，也不能按首次建索引借 raw 权限。"""
+
+        from briefdesk.plugins.rag.config import RagSettings
+        from briefdesk.plugins.rag.db import ChunkRow, upsert_chunks
+
+        await self._seed_raw(session_id="s1")
+        await upsert_chunks(self.db, [ChunkRow(
+            source="weflow-legacy", msg_id="m1", session_id="", group_name="",
+            sender_name="小明", msg_time=1700000000, content="周六6点开会有通知",
+        )])
+        await self.db.commit()
+        self.engine.settings = RagSettings(backfill_days=-1)
+
+        assert await self.engine.backfill_step(1700003600) == 0
+        self.provider.embed_texts.assert_not_awaited()
+        chunk = await self._chunk()
+        assert chunk["session_id"] == "", "空路由不得被回填改写成 raw 的首次路由"
+
+    async def test_backfill_keeps_route_migrated_while_embedding(self):
+        """嵌入等待期间实时迁移路由，回填写入必须以迁移后的归属为准。"""
+
+        from briefdesk.plugins.rag.config import RagSettings
+        from briefdesk.plugins.rag.db import ChunkRow, upsert_chunks
+
+        await _seed_session(self.core_db, "weflow-legacy", "s2", enabled=1, is_group=1)
+        await _seed_session(self.core_db, "weflow-legacy", "s3", enabled=1, is_group=1)
+        await self._seed_raw(session_id="s1")
+        await upsert_chunks(self.db, [ChunkRow(
+            source="weflow-legacy", msg_id="m1", session_id="s2", group_name="二群",
+            sender_name="小明", msg_time=1700000000, content="周六6点开会有通知",
+        )])
+        await self.db.commit()
+        self.engine.settings = RagSettings(backfill_days=-1)
+
+        async def migrate_then_embed(texts):
+            await self.db.execute(
+                "UPDATE rag_chunks SET session_id='s3', group_name='三群' WHERE msg_id='m1'"
+            )
+            await self.db.commit()
+            return _dynamic_embed(texts)
+
+        self.provider.embed_texts = AsyncMock(side_effect=migrate_then_embed)
+        assert await self.engine.backfill_step(1700003600) == 1
+        chunk = await self._chunk()
+        assert (chunk["session_id"], chunk["group_name"]) == ("s3", "三群")
+
+    async def test_fully_dropped_batch_reports_unit_completed(self, tmp_path):
+        """整批都出域时清载荷并确认清单，返回值必须表示单元完成而非失败。"""
+
+        from briefdesk.plugins.rag.db import ChunkRow, upsert_chunks
+        from briefdesk.plugins.rag.journal import RagJournal
+
+        await _seed_session(self.core_db, "weflow-legacy", "s2", enabled=0, is_group=1)
+        stale = ChunkRow(
+            source="weflow-legacy", msg_id="m1", session_id="s2", group_name="迁移群",
+            sender_name="小明", msg_time=1700000000, content="旧正文",
+        )
+        await upsert_chunks(self.db, [stale])
+        await self.db.commit()
+        journal = RagJournal(tmp_path / "dropped.sqlite")
+        journal.record([("weflow-legacy", "m1")])
+        self.engine._journal = journal
+        try:
+            assert await self.engine._persist_chunks(
+                [stale], [], [], "test-model", sender_id_fill_only=True,
+                preserve_current_route=True,
+            )
+        finally:
+            self.engine._journal = None
+        chunk = await self._chunk()
+        assert chunk["content"] == "" and chunk["session_id"] == "s2"
+        assert journal.read() == [], "裁剪键必须确认，否则恢复会反复重试同一批出域键"
+
+    async def test_cleared_payload_identity_stays_empty_after_reseed(self):
+        """重启准备会按 raw 补种空 ID；出域占位行没有正文，不得被补回来。"""
+
+        from briefdesk.plugins.rag.db import ensure_rag_schema
+
+        await self._index([_msg("m1", "周六6点开会有通知", session_id="s1")])
+        await self.engine._delete_pending_indexes([("weflow-legacy", "m1")])
+        assert (await self._chunk())["sender_id"] == ""
+
+        await ensure_rag_schema(self.db, {("weflow-legacy", "m1"): "u1"})
+        assert (await self._chunk())["sender_id"] == "", "占位行没有正文，补种身份会抵消清空"
+
+    async def test_route_only_row_without_indexable_body_does_not_churn(self):
+        """路由占位行没有可索引正文时登记一次跳过账本，下一轮不再占预算。"""
+
+        from briefdesk.plugins.rag.config import RagSettings
+        from briefdesk.plugins.rag.db import ChunkRow, upsert_chunks
+
+        await self._seed_raw(content="[图片]")
+        await self.core_db.execute(
+            "INSERT INTO enriched_messages VALUES('weflow-legacy','m1','[图片]','t')"
+        )
+        await self.core_db.commit()
+        await upsert_chunks(self.db, [ChunkRow(
+            source="weflow-legacy", msg_id="m1", session_id="s1", group_name="测试群",
+            sender_name="小明", msg_time=0, content="",
+        )])
+        await self.db.commit()
+        self.engine.settings = RagSettings(backfill_days=-1)
+
+        assert await self.engine.backfill_step(1700003600) == 1
+        self.provider.embed_texts.assert_not_awaited()
+        assert [(row["source"], row["msg_id"]) for row in await self._rows("rag_skipped")] == [
+            ("weflow-legacy", "m1")
+        ]
+        assert await self.engine.backfill_step(1700003600) == 0
+        assert (await self._chunk())["content"] == "", "账本行不得被当作脏 chunk 删掉"
+        # GC 的「已索引」判定同样只看带正文的 chunk：把路由占位行算作已索引
+        # 会每轮清掉账本，回填随即重新选中，维护循环永远排不空。
+        await self.engine.maintenance_gc()
+        assert [(row["source"], row["msg_id"]) for row in await self._rows("rag_skipped")] == [
+            ("weflow-legacy", "m1")
+        ]
+        assert await self.engine.backfill_step(1700003600) == 0
+
+    async def test_route_only_row_reindexes_after_archive_becomes_indexable(self):
+        """档案补齐正文后，维护复核要能清账；否则保留的路由永远不会再建索引。"""
+
+        from briefdesk.plugins.rag.config import RagSettings
+        from briefdesk.plugins.rag.db import ChunkRow, upsert_chunks
+
+        await self._seed_raw(content="[图片]")
+        await self.core_db.execute(
+            "INSERT INTO enriched_messages VALUES('weflow-legacy','m1','[图片]','t')"
+        )
+        await self.core_db.commit()
+        await upsert_chunks(self.db, [ChunkRow(
+            source="weflow-legacy", msg_id="m1", session_id="s1", group_name="测试群",
+            sender_name="小明", msg_time=0, content="",
+        )])
+        await self.db.commit()
+        self.engine.settings = RagSettings(backfill_days=-1)
+        assert await self.engine.backfill_step(1700003600) == 1
+        assert len(await self._rows("rag_skipped")) == 1
+
+        await self.core_db.execute(
+            "UPDATE enriched_messages SET content='OCR 之后的正文' WHERE msg_id='m1'"
+        )
+        await self.core_db.commit()
+        await self.engine.maintenance_gc()
+        assert not await self._rows("rag_skipped"), "占位行有正文后账本必须能被清掉"
+
+        assert await self.engine.backfill_step(1700003600) == 1
+        chunk = await self._chunk()
+        assert chunk["content"] == "OCR 之后的正文"
+        assert chunk["session_id"] == "s1"
 
 
 class TestRagRetrieve(_MemoryEngineBase):

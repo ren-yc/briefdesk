@@ -19,6 +19,7 @@
 
 - RAG 五表与 FTS 影子表改用独立索引文件，库层不查询核心表、不自行提交；chunks、FTS、跳过账本与向量由一个索引单元发布，失败整批回滚。空清单不触发恢复写入，索引目录可以由准备阶段创建；退出失败也回收索引连接和插件任务。事务体正常返回后立即撤销写视图，再排空队列、校验表白名单与提交，拒绝旧视图在提交窗口追加写入。回归：`test_prepare_creates_only_index_tables_without_committing_core`、`test_unit_publishes_all_legs_once_without_library_commits`、`test_failed_unit_rolls_back_every_leg_and_retains_intent`、`test_empty_journal_does_not_rebuild_legacy_database`、`test_failed_plugin_task_still_closes_index_and_reaps_other_task`、`test_successful_transaction_revokes_view_before_publication`。
 
+- RAG 索引归属改为以已提交 chunk 的路由为准：核心 `sessions` 决定权限，`rag_chunks.session_id` 决定归属，只有首次建索引才回退 `raw_messages` 的首次路由。后台回填与恢复在索引单元内重读已提交路由后再写，避免把已迁移的消息拉回旧会话；出域清理改为清空正文、发送者与卡片关联并删除 FTS、向量与账本，保留键、会话与群名作为路由事实。回归：`test_realtime_write_migrates_route`、`test_backfill_follows_committed_route_not_raw_first_route`、`test_background_write_preserves_route_changed_after_snapshot`、`test_out_of_scope_cleanup_keeps_route_drops_payload`、`test_recovery_scope_follows_route_not_raw`。
 - `platformdirs` 依赖下限从 `>=4` 提升到 `>=4.11.0`，确保隔离探针依赖的平台默认目录覆盖变量在 macOS 与 Windows 可用。回归：`test_rag_journal_sidecar_uses_injected_data_root`、`test_journal_probe_verifies_subprocess_default_root`。
 - 远端端点的分类与问答请求默认替换展示名，模型输出里的别名在落库前还原为真名；本地端点输入保持不变。回归：`test_same_sender_id_uses_same_alias_in_sysb_and_sysc`、`test_quote_and_key_alias_restored_at_parse`。
 - RAG 证据行的群名与发送者名改按「实际派发端点」判定是否替换：供应商没有专用问答通道、override 被丢弃并回退主端点时，按主端点判定。回归：`test_rag_fallback_pseudonymizes_for_actual_main_endpoint`。
@@ -33,6 +34,8 @@
 
 ### 修复
 
+- 跳过账本与 GC 的「已有 chunk」判定改为只看带正文的 chunk：出域留下的路由占位行因此能登记一次、维护循环得以排空，不会每轮重新占满回填预算；档案补齐正文后复核仍会清账并让回填按保留路由重建索引。回归：`test_route_only_row_without_indexable_body_does_not_churn`、`test_route_only_row_reindexes_after_archive_becomes_indexable`。
+- 历史不可索引 chunk 改为清空正文与载荷、保留路由，不再整行删除；重启准备补种发送者身份时跳过无正文的占位行，避免把已清空的 ID 写回；整批键都出域而全部被裁掉时索引单元仍报告完成，恢复不再误判为写入失败。状态汇总的 `rag_chunks` 只计带正文的行。回归：`test_backfill_clears_unindexable_chunk_and_drains`、`test_clear_unindexable_chunks_rechecks_current_content`、`test_cleared_payload_identity_stays_empty_after_reseed`、`test_fully_dropped_batch_reports_unit_completed`、`test_count_status_shape`。
 - 测试夹具的异步清理与取消确认使用真实期限，超时先向看门狗诊断路径写入未完成任务的协程栈，再取消并报错；文件与 stderr 两种诊断出口均有守卫，去掉清理上限的变异仍能留下协程证据。回归：`test_fixture_cleanup_bounds_unreleased_event_and_dumps_coroutine`、`test_cleanup_cancel_confirmation_is_also_bounded`、`test_fixture_cleanup_without_limit_mutation_is_rejected`、`test_watchdog_without_dump_path_falls_back_to_stderr`。
 - RAG 锁竞争用例在握手失败时仍释放门闩、取消 GC 任务并关闭内存连接，避免夹具收尾再次等待未释放的 Event。回归：`test_rag_gate_handshake_failure_releases_waiter_and_closes_workers`、`test_rag_unreleased_gate_dumps_actual_teardown_and_waiter_stack`。
 
