@@ -212,6 +212,9 @@ class RagEngine:
         # 向量缓存：created_at 水位增量填充；模型切换/行数回退全量重建。
         # 整包快照：条目、矩阵、维度、会话、模型与水位一起安装（见 _VecSnapshot）。
         self._vec = _VecSnapshot()
+        # 整表重读义务：全量读取失败、刷新中途改读整表、清空载荷（删除不产生
+        # 新行，水位与行数都看不出它）、写入时间早于水位（校时回退）都登记它，
+        # 只由成功的全量读取或 teardown 清除。
         self._vec_full_retry = False
         # 已提交路由的世代：只在有 chunk 真的换了会话且事务提交成功后前进。
         # 路由迁移不产生新的向量行、不动 created_at 水位，缓存里的会话裁剪
@@ -226,9 +229,6 @@ class RagEngine:
         ] | None = None
         # 退役状态不可逆；缓存清空或关闭不能恢复未决索引连接。
         self._embed_settle_failed = False
-        self._vec_invalidations = 0
-        self._vec_applied_invalidations = 0
-        self._vec_unsettled_writes = 0
         self._refresh_lock = asyncio.Lock()
         # 嵌入降级自愈：before_run 成功前最多踢一次回填，防供应商宕机刷踢
         self._kicked_since_embed_ok = False
@@ -245,10 +245,6 @@ class RagEngine:
     @property
     def schema_ready(self) -> bool:
         return self._schema_ready
-
-    @property
-    def _vec_cache_dirty(self) -> bool:
-        return self._vec_applied_invalidations != self._vec_invalidations
 
     # 旧字段名保留为快照视图：读取看到的是同一份已安装快照，任何写入都必须
     # 整包替换。setter 只为测试与控制路径构造前置状态，不用于逐字段修改。
@@ -400,12 +396,10 @@ class RagEngine:
         if preserve_current_route:
             core = await self._db_factory()
             allowed = await self._allowed_sessions(core, self.settings.group_only, None)
-        registered = bool(rows)
         moved = False
-        if registered:
-            self._vec_invalidations += 1
-            self._vec_unsettled_writes += 1
+        route_checked = False
         dropped: list[tuple[str, str]] = []
+        stamp = datetime.now(UTC).isoformat(timespec="seconds")
         try:
             async with self.storage.transaction() as index:
                 # 已提交路由既用于后台写入的归属保护，也用于判断这一批是否真的
@@ -437,6 +431,7 @@ class RagEngine:
                     for row in rows
                     if (row.source, row.msg_id) in routes
                 )
+                route_checked = True
                 await self._clear_unindexable_chunks(index, unindexable_chunk_keys or [])
                 await mark_skipped(index, skipped_keys or [])
                 await upsert_chunks(index, rows, sender_id_fill_only=sender_id_fill_only,
@@ -445,15 +440,30 @@ class RagEngine:
                     await sync_fts(index, rows)
                 if emb_items:
                     await upsert_embeddings(
-                        index, emb_items, emb_vecs, model,
-                        datetime.now(UTC).isoformat(timespec="seconds"),
+                        index, emb_items, emb_vecs, model, stamp,
                     )
-        finally:
-            if registered and not self.storage.is_quarantined:
-                self._vec_unsettled_writes -= 1
+        except BaseException:
+            # 提交可能已落地而等待被取消（结算确认整批已提交后仍重抛取消），
+            # 事务体里的 moved 既不可信也不完整。只有「确实改过路由」或「还没
+            # 来得及比对路由」的批次才保守推进一次世代：多算一次只让下一次
+            # 检索多一次整表重读，漏算会让新会话一直问不出；身份更新失败或
+            # 整批回滚不该触发整表重读。
+            if not route_checked or moved:
+                self._route_epoch += 1
+            raise
         if moved:
             # 事务已提交：现在推进路由世代，让下一次检索整表重读会话裁剪。
             self._route_epoch += 1
+        if dropped or unindexable_chunk_keys:
+            # 清载荷删掉了向量行但键还在：同批新增可能把总数补平，行数回退看不
+            # 出这次删除，增量读取也永远看不到删除的行。缓存留着这些已删向量
+            # 的候选会占满召回窗口——回读把它们剔除后不再补召回，正确候选就被
+            # 挤掉了。交给下一次刷新整表重读收口。
+            self._vec_full_retry = True
+        if emb_items and stamp < self._vec.watermark:
+            # 系统校时回退：本批向量行的时间早于缓存水位，增量读取永远取不到
+            # 它们，只能靠整表重读。
+            self._vec_full_retry = True
         acknowledged = [*emb_items, *dropped]
         if acknowledged and self._journal is not None:
             try:
@@ -505,9 +515,11 @@ class RagEngine:
             return
         self._raise_if_retired()
         assert self.storage is not None
-        self._vec_invalidations += 1
         async with self.storage.transaction() as index:
             await clear_index_payloads(index, keys)
+        # 载荷已清、向量行已删，键却还在：缓存留着这些键的旧向量会占满召回
+        # 窗口。删除不产生新行，水位与行数都看不出它，只能靠整表重读收口。
+        self._vec_full_retry = True
 
     async def recover_pending(self) -> None:
         """恢复待办键时一律重嵌入：旧向量无法证明与当前正文同版本。"""
@@ -926,7 +938,7 @@ class RagEngine:
 
         force_full 只给查询传空水位，未切换模型时成功前保留原水位与计数；模型切换会在读取前清空缓存，切换后失败不保留原缓存内容。删除检测由全表 key 差集承担，失败后必须全量重试，不能退回不会裁剪旧 key 的增量读取。
 
-        维度决策在未切换模型时只看原水位闭区间内的解析行，空批才退回全表；模型切换时用全批，安装始终用全表，避免旧维度左右新批决策或旧行身份漏更新。脏行删除成功后逐出对应缓存；维度漂移先清空缓存再整表重读，已判定的目标维度随重读保留，不会因为全表旧维度占多数而被推翻。解析、读取或构造失败只丢弃本次结果，已安装快照保持可用；模型切换、行数回退与漂移会先发布空快照，这正是它们的语义。空表同步清空缓存与矩阵并更新水位与计数。
+        维度决策在未切换模型时只看原水位闭区间内的解析行，空批才退回全表；模型切换时用全批，安装始终用全表，避免旧维度左右新批决策，也让整表读取覆盖旧水位之前的行。脏行删除成功后逐出对应缓存；维度漂移先清空缓存再整表重读，已判定的目标维度随重读保留，不会因为全表旧维度占多数而被推翻。解析、读取或构造失败只丢弃本次结果，已安装快照保持可用；模型切换、行数回退与漂移会先发布空快照，这正是它们的语义。空表同步清空缓存与矩阵并更新水位与计数。写入不作废缓存：缓存只用于打分与作用域裁剪，新增向量由水位增量拾取，删除与校时回退由整表重读义务兜住，命中证据再由回读补齐。
         """
 
         async with self._refresh_lock:
@@ -985,12 +997,11 @@ class RagEngine:
 
     async def _refresh_vector_cache(self, *, force_full: bool = False) -> None:
         self._raise_if_retired()
-        # 首个 await 前捕获世代与收尾状态：本轮开始之后才登记的写入与
-        # 尚未收尾的写入都不能被这一轮消账。只有「改读整表」的重启分支
-        # 才重新捕获——那是一次新的读取，重读前已收尾的写入确实已可见。
-        invalidations = self._vec_invalidations
-        settled = self._vec_unsettled_writes == 0
-        force_full = force_full or self._vec_cache_dirty or self._vec_full_retry
+        # 写入不作废缓存：缓存只用来打分与作用域裁剪，命中证据、身份与路由
+        # 一律按命中键回读当前行（见 retrieve）。新增或替换的向量由 created_at
+        # 水位增量拾取；删除、校时回退与全量读取失败都由整表重读义务兜住，
+        # 因此没有「写入即作废」的标志。
+        force_full = force_full or self._vec_full_retry
         if self._vec.route_epoch != self._route_epoch:
             # 缓存里的会话裁剪来自旧的已提交路由。增量读取按 created_at 水位取行，
             # 仅改路由的行永远不会重新出现，只有整表重读才带得进来；否则刚迁入
@@ -1024,8 +1035,6 @@ class RagEngine:
                 self._vec_cache_clear()
                 self._install(replace(self._vec, model=model))
                 previous = self._vec
-                invalidations = self._vec_invalidations
-                settled = self._vec_unsettled_writes == 0
                 continue
             fetched_keys = (
                 {(row["source"], row["msg_id"]) for row in raw_rows}
@@ -1040,10 +1049,6 @@ class RagEngine:
                     # 全表已空：旧目标维度没有意义，留着会让冷缓存重新
                     # 按它删除多数维度的行。
                     self._vec_target_dim = None
-                if settled:
-                    self._vec_applied_invalidations = max(
-                        self._vec_applied_invalidations, invalidations
-                    )
                 break
             parsed, bad_rows = await asyncio.to_thread(parse_embedding_rows, raw_rows)
             entries = {
@@ -1108,9 +1113,9 @@ class RagEngine:
                         bad_versions.append(row_versions[key])
                 entries = kept
             if drift:
-                # 漂移后旧缓存整体不可信。增量读到漂移时改读整表并重新捕获
-                # 世代；已是整表读取时本批就是全表，直接以本批为基线——
-                # 把旧维度条目混进来会让快照构造直接失败。
+                # 漂移后旧缓存整体不可信。增量读到漂移时改读整表；已是整表
+                # 读取时本批就是全表，直接以本批为基线——把旧维度条目混进来
+                # 会让快照构造直接失败。
                 # 目标维度必须带过去：整表里旧维度行通常占多数，重新按多数票
                 # 决策会把刚生成的新维度行当坏行删掉，正好反向。
                 self._vec_target_dim = ref_dim
@@ -1126,8 +1131,6 @@ class RagEngine:
                     # 跳过目标维度清理，残留的旧目标维度会让之后整表读取按旧
                     # 维度判多数并删除新维度行。
                     self._vec_full_retry = True
-                    invalidations = self._vec_invalidations
-                    settled = self._vec_unsettled_writes == 0
                     continue
             else:
                 # 以已安装条目为基线做合并：整表读取同样只「裁剪 + 覆盖」，
@@ -1170,10 +1173,6 @@ class RagEngine:
             self._install(replace(snapshot, route_epoch=route_epoch))
             self._vec_full_retry = False
             self._vec_target_dim = None
-            if settled:
-                self._vec_applied_invalidations = max(
-                    self._vec_applied_invalidations, invalidations
-                )
             break
 
     async def _read_embedding_snapshot(
@@ -1439,7 +1438,6 @@ class RagEngine:
             if moved:
                 fused.pop(key)
                 stale_route = True
-        return stale_route
         return stale_route
 
     def _hits(

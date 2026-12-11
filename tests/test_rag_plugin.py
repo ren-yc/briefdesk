@@ -600,7 +600,6 @@ class TestRagJournalRecovery:
             await self.engine.run(batch)
         for table in ("rag_chunks", "rag_fts", "rag_chunk_embeddings"):
             assert not await self._rows(table)
-        assert self.engine._vec_unsettled_writes == 0
         assert "跳过本批索引写入" in caplog.text
 
     async def test_journal_limit_skips_entire_index_write(self, monkeypatch):
@@ -612,7 +611,6 @@ class TestRagJournalRecovery:
         for table in ("rag_chunks", "rag_fts", "rag_chunk_embeddings"):
             assert not await self._rows(table)
         assert self.engine.last_cycle_embed_failed
-        assert self.engine._vec_unsettled_writes == 0
         assert self.journal.read() == [("other-source", "oldest", 1)]
 
     async def test_directory_sync_failure_skips_index_write(self):
@@ -3489,7 +3487,8 @@ class TestRagVectorSnapshot(_MemoryEngineBase):
         await self.db.execute("DELETE FROM rag_chunk_embeddings")
         await self.db.commit()
         monkeypatch.setattr(self.engine, "_read_embedding_snapshot", real_read)
-        assert self.engine._vec_cache_dirty is False, "本用例的前提是纯默认刷新"
+        # 前提：这一轮是默认刷新，整表义务只能来自上一轮失败留下的重试标记。
+        assert self.engine._vec_full_retry is True
         await self.engine.warm_vectors()
 
         assert self.engine._vec.entries == {}
@@ -3641,6 +3640,68 @@ class TestRagReadSideIdentity(_MemoryEngineBase):
 
         assert await self.engine.retrieve("虚构活动") is None
 
+    async def test_removed_vector_does_not_starve_other_candidates(self):
+        """清掉向量的行不得继续占满召回窗口。
+
+        失败模式：清载荷删掉了向量行，同批新增又把总数补平，行数回退看不见这次
+        删除，增量读取也只覆盖新行。缓存留着已删向量的候选，`top_k` 小时它把
+        正确候选挤出窗口，回读剔除它之后本轮只剩空结果——本来能答的问题变成
+        拒答。
+        """
+        from briefdesk.plugins.rag.db import upsert_chunks, upsert_embeddings
+
+        self.engine._fts_enabled = False
+        self.engine.settings.top_k = 1
+        await self.engine.prepare()
+        stale = self._row("stale")
+        answerable = self._row("answerable")
+        filler = self._row("filler")
+        await upsert_chunks(self.db, [stale, answerable, filler])
+        await upsert_embeddings(
+            self.db, [(stale.source, stale.msg_id)], [[1.0, 0.0]], "test-model", "t0",
+        )
+        await upsert_embeddings(
+            self.db, [(answerable.source, answerable.msg_id)], [[0.9, 0.1]],
+            "test-model", "t0",
+        )
+        await upsert_embeddings(
+            self.db, [(filler.source, filler.msg_id)], [[0.0, 1.0]], "test-model", "t1",
+        )
+        await self.db.commit()
+        await self.engine.warm_vectors()
+        assert self.engine._vec_watermark == "t1"
+        assert (stale.source, stale.msg_id) in self.engine._vec_entries
+
+        # 引擎自己清载荷：键保留、向量行删除
+        await self.engine._delete_pending_indexes([(stale.source, stale.msg_id)])
+        newcomer = self._row("newcomer")
+        await upsert_chunks(self.db, [newcomer])
+        await upsert_embeddings(
+            self.db, [(newcomer.source, newcomer.msg_id)], [[0.0, 1.0]],
+            "test-model", "t2",
+        )
+        await self.db.commit()
+
+        hits = await self.engine.retrieve("虚构活动")
+        assert hits, "被删掉的向量不能把唯一一次召回机会占掉"
+        assert (hits[0].chunk.source, hits[0].chunk.msg_id) == (
+            answerable.source, answerable.msg_id
+        )
+        assert (stale.source, stale.msg_id) not in self.engine._vec_entries
+
+    async def test_cleared_payload_cannot_be_answered_from_cached_vector(self):
+        row = self._row()
+        await self._seed(row, [1.0, 0.0])
+        # 出域清理只清载荷、保留键与路由：键还在缓存里，但它已没有正文可引用
+        await self.db.execute(
+            "UPDATE rag_chunks SET content='', sender_name='', item_id='' "
+            "WHERE source='weflow-legacy' AND msg_id='m1'"
+        )
+        await self.db.commit()
+        assert ("weflow-legacy", "m1") in self.engine._vec_entries
+
+        assert await self.engine.retrieve("虚构活动") is None
+
     async def test_route_move_stops_answering_from_old_scope(self):
         from briefdesk.plugins.rag.db import upsert_chunks
 
@@ -3660,8 +3721,8 @@ class TestRagReadSideIdentity(_MemoryEngineBase):
         """迁入的新会话必须自己问得出，不能等旧会话查询或维护预热搭顺风车。
 
         夹具直接改库再推进世代，等价于一次已提交的路由迁移；不走
-        `_persist_chunks` 是为了不依赖它当前还会登记的失效世代——那套登记
-        正是后续要删掉的东西，用它会把这个守卫变成它的陪衬。
+        `_persist_chunks` 是为了让前置状态只由库与世代构成，不依赖写入
+        路径顺带做了什么。
         """
 
         await _seed_session(self.core_db, "weflow-legacy", "s2", enabled=1, is_group=1)
@@ -4911,16 +4972,17 @@ class TestRagWarmVectorsForceFull(_MemoryEngineBase):
         assert ("weflow-legacy", "m1") not in self.engine._vec_entries, "force_full 后已删向量 key 必须从内存缓存剔除"
         assert len(self.engine._matrix_keys) == 0, "矩阵须同步清空"
 
-    @pytest.mark.parametrize(
-        "refresh_in_flight", [False, True], ids=["idle", "refresh-in-flight"]
-    )
-    async def test_cached_identity_update_without_embedding_refreshes_retrieval(
-        self, monkeypatch, refresh_in_flight
+    async def test_identity_update_reaches_retrieval_without_full_refresh(
+        self, monkeypatch
     ):
-        """旧水位前的身份更新必须重读；并发刷新不得吞掉更新的脏标志。"""
+        """身份更新不写向量行：刷新保持增量，证据按当前行回填。
+
+        失败模式：把每次索引写入都当成缓存作废信号时，身份更新会触发整表
+        重读与全量解析，大库上每次写入都要付一次全表成本；身份正确性只需要
+        在命中时按当前键回读当前行（回归见 TestRagReadSideIdentity）。
+        """
         from dataclasses import replace
 
-        from briefdesk.plugins.rag import engine as rag_engine
         from briefdesk.plugins.rag.db import (
             ChunkRow,
             fetch_all,
@@ -4953,50 +5015,9 @@ class TestRagWarmVectorsForceFull(_MemoryEngineBase):
         updated = replace(
             first, sender_id="new-identity", sender_name="新成员", group_name="新群"
         )
-        if refresh_in_flight:
-            snapshot_read = asyncio.Event()
-            release_refresh = asyncio.Event()
-            metadata_written = asyncio.Event()
-            real_fetch = self.engine._read_embedding_snapshot
-            real_upsert = rag_engine.upsert_chunks
-
-            async def paused_fetch(*args, **kwargs):
-                result = await real_fetch(*args, **kwargs)
-                snapshot_read.set()
-                await release_refresh.wait()
-                return result
-
-            async def observed_upsert(db, rows, **kwargs):
-                await real_upsert(db, rows, **kwargs)
-                metadata_written.set()
-
-            monkeypatch.setattr(self.engine, "_read_embedding_snapshot", paused_fetch)
-            monkeypatch.setattr(rag_engine, "upsert_chunks", observed_upsert)
-            tasks = []
-            try:
-                tasks.append(asyncio.create_task(
-                    self.engine.warm_vectors(force_full=True)
-                ))
-                await asyncio.wait_for(snapshot_read.wait(), timeout=5)
-                tasks.append(asyncio.create_task(self.engine._persist_chunks(
-                    [updated], [], [], "test-model"
-                )))
-                await asyncio.wait_for(metadata_written.wait(), timeout=5)
-                release_refresh.set()
-                results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
-                assert results[1] is False
-            finally:
-                release_refresh.set()
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await _bounded_cleanup(
-                    asyncio.gather(*tasks, return_exceptions=True), label="RAG 遗留任务回收",
-                )
-        else:
-            assert not await self.engine._persist_chunks(
-                [updated], [], [], "test-model"
-            )
+        assert not await self.engine._persist_chunks(
+            [updated], [], [], "test-model"
+        )
         row = await fetch_one(
             self.db, "SELECT * FROM rag_chunks WHERE source = ? AND msg_id = ?", key
         )
@@ -5006,15 +5027,64 @@ class TestRagWarmVectorsForceFull(_MemoryEngineBase):
         assert await fetch_all(
             self.db, "SELECT * FROM rag_chunk_embeddings ORDER BY msg_id"
         ) == embeddings_before
-        assert self.engine._vec_cache_dirty
         hits = await self.engine.retrieve("虚构活动")
         assert hits and hits[0].chunk == updated
-        assert self.engine._vec_entries[key][0] == updated
+
+        watermarks: list[str] = []
+        real_read = self.engine._read_embedding_snapshot
+
+        async def observed_read(model, watermark, allowed_sessions):
+            watermarks.append(watermark)
+            return await real_read(model, watermark, allowed_sessions)
+
+        monkeypatch.setattr(self.engine, "_read_embedding_snapshot", observed_read)
+        await self.engine.warm_vectors()
+        assert watermarks == ["t2"], "身份更新不得让刷新退回整表重读"
+        assert self.engine._vec_entries[key][0] == first, "缓存副本不追身份，证据由命中回填"
         matrix_index = self.engine._matrix_keys.index(key)
-        assert self.engine._matrix_chunks[matrix_index] == updated
         assert self.engine._matrix[matrix_index].tolist() == [1.0, 0.0]
         assert self.engine._vec_watermark == "t2"
-        assert not self.engine._vec_cache_dirty
+
+    async def test_embedding_stamped_before_watermark_forces_full_refresh(
+        self, monkeypatch
+    ):
+        """系统校时回退时，新向量早于缓存水位也要能读到。
+
+        失败模式：增量读取按 `created_at >= 水位` 取行，写入时间早于水位就永远
+        取不到这个版本，而行数与路由都没变，行数回退与路由世代都发现不了它。
+        """
+        from datetime import UTC
+        from datetime import datetime as real_datetime
+
+        from briefdesk.plugins.rag import engine as rag_engine
+        from briefdesk.plugins.rag.db import ChunkRow, upsert_chunks, upsert_embeddings
+
+        class FrozenDatetime(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return real_datetime(2020, 1, 1, tzinfo=UTC)
+
+        await self.engine._ensure_db_ready()
+        self.engine._fts_enabled = False
+        row = ChunkRow(
+            source="weflow-legacy", msg_id="older", session_id="s1",
+            group_name="旧群", sender_name="旧成员", sender_id="old-identity",
+            msg_time=1700000000, content="虚构活动安排", item_id="",
+        )
+        key = (row.source, row.msg_id)
+        await upsert_chunks(self.db, [row])
+        await upsert_embeddings(self.db, [key], [[1.0, 0.0]], "test-model", "t1")
+        await self.engine.warm_vectors()
+        assert self.engine._vec_entries[key][1].tolist() == [1.0, 0.0]
+
+        monkeypatch.setattr(rag_engine, "datetime", FrozenDatetime)
+        assert await self.engine._persist_chunks(
+            [row], [key], [[0.0, 1.0]], "test-model"
+        )
+        assert self.engine._vec_full_retry, "早于水位的写入必须登记整表重读"
+        await self.engine.warm_vectors()
+        assert self.engine._vec_entries[key][1].tolist() == [0.0, 1.0]
+        assert not self.engine._vec_full_retry
 
 
     async def test_dimension_decision_ignores_previous_watermark_after_model_switch(self):
@@ -5065,7 +5135,7 @@ class TestRagWarmVectorsForceFull(_MemoryEngineBase):
             assert self.engine._matrix_chunks[matrix_index] == chunk
 
 
-class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
+class TestRagIndexWriteSettlement(_MemoryEngineBase):
     @pytest.fixture(autouse=True)
     async def _cached_identity(self, _autouse_setup):
         from briefdesk.plugins.rag.db import ChunkRow, upsert_chunks, upsert_embeddings
@@ -5091,7 +5161,6 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
         assert self.engine._vec_watermark == "t2"
         assert self.engine._vec_entries[self.key][0] == self.first
-        assert not self.engine._vec_cache_dirty
 
     @pytest.fixture
     async def _wal_connections(self, _cached_identity, tmp_path):
@@ -6402,10 +6471,9 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             self.key,
         ) is None
 
-    @pytest.mark.parametrize("force_full", [True, False], ids=["explicit-full", "dirty-full"])
     @pytest.mark.parametrize("old_majority", [False, True], ids=["old-minority", "old-majority"])
     async def test_identity_full_refresh_uses_pre_full_batch_dimension(
-        self, monkeypatch, force_full, old_majority
+        self, monkeypatch, old_majority
     ):
         """旧行占比不能左右漂移批的维度，否则删除新向量与回填会无限循环。"""
         from briefdesk.plugins.rag import engine as rag_engine
@@ -6440,21 +6508,14 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         new_chunks = [changed, inserted]
         new_keys = [(chunk.source, chunk.msg_id) for chunk in new_chunks]
         new_vectors = [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-        if force_full:
-            await upsert_chunks(self.db, new_chunks)
-            assert not self.engine._vec_cache_dirty
-        else:
-            assert not await asyncio.wait_for(self.engine._persist_chunks(
-                new_chunks, [], [], "test-model"
-            ), timeout=5)
-            assert self.engine._vec_cache_dirty
+        await upsert_chunks(self.db, new_chunks)
         await upsert_embeddings(self.db, new_keys, new_vectors, "test-model", "t2")
         fetch = AsyncMock(wraps=rag_engine.fetch_new_embeddings)
         delete = AsyncMock(wraps=self.engine._delete_bad_embeddings)
         monkeypatch.setattr(rag_engine, "fetch_new_embeddings", fetch)
         monkeypatch.setattr(self.engine, "_delete_bad_embeddings", delete)
 
-        await asyncio.wait_for(self.engine.warm_vectors(force_full=force_full), timeout=5)
+        await asyncio.wait_for(self.engine.warm_vectors(force_full=True), timeout=5)
         fetch.assert_awaited_once()
         assert fetch.await_args.args[2] == ""
         delete.assert_awaited_once()
@@ -6485,14 +6546,15 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             self.engine.backfill_step(self.first.msg_time + 1), timeout=5
         ) == len(old_keys)
         fetch.reset_mock()
-        await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
+        # 回填按真实时间戳写入：用例里的水位是占位串，与真实时间戳不可比，
+        # 增量口径读不到这些行，因此显式整表重读——与维度决策要覆盖的分支一致。
+        await asyncio.wait_for(self.engine.warm_vectors(force_full=True), timeout=5)
         fetch.assert_awaited_once()
         assert delete.await_count == 1
         assert set(self.engine._vec_entries) == set(old_keys + new_keys)
         assert set(self.engine._matrix_keys) == set(old_keys + new_keys)
         assert self.engine._matrix.shape == (len(old_keys) + 2, 3)
         assert {vector.shape[0] for _, vector in self.engine._vec_entries.values()} == {3}
-        assert not self.engine._vec_cache_dirty
         assert not self.engine._vec_full_retry
         assert await asyncio.wait_for(
             self.engine.backfill_step(self.first.msg_time + 1), timeout=5
@@ -6501,26 +6563,6 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         assert delete.await_count == 1
         assert self.engine._matrix.shape == (len(old_keys) + 2, 3)
 
-    async def test_full_refresh_installs_old_row_identity_outside_decision_batch(self):
-        """维度决策子批不含旧水位身份，全批安装才能避免身份更新永远漏读。"""
-        from briefdesk.plugins.rag.db import fetch_one
-
-        assert not await asyncio.wait_for(self.engine._persist_chunks(
-            [self.updated], [], [], "test-model"
-        ), timeout=5)
-        await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
-        assert self.engine._vec_entries[self.key][0] == self.updated
-        assert self.engine._vec_entries[self.key][1].tolist() == [1.0, 0.0]
-        matrix_index = self.engine._matrix_keys.index(self.key)
-        assert self.engine._matrix_chunks[matrix_index] == self.updated
-        assert self.engine._matrix[matrix_index].tolist() == [1.0, 0.0]
-        row = await fetch_one(
-            self.db, "SELECT created_at FROM rag_chunk_embeddings "
-            "WHERE source = ? AND msg_id = ?", self.key,
-        )
-        assert row["created_at"] == "t1"
-        assert self.engine._vec_watermark == "t2"
-        assert not self.engine._vec_cache_dirty
 
     @pytest.mark.parametrize("failure", ["error", "cancelled"])
     async def test_dimension_delete_failure_preserves_retry_basis(self, monkeypatch, failure):
@@ -6634,8 +6676,6 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             with pytest.raises(sqlite3.IntegrityError, match="injected second-row failure"):
                 await self.engine._persist_chunks([self.updated, self.second], [], [], "test-model")
         assert mutated == [True]
-        assert self.engine._vec_unsettled_writes == int(release_failure == "error")
-        assert self.engine._vec_cache_dirty
         if release_failure == "error":
             assert self.engine.storage.is_quarantined
             with pytest.raises(RuntimeError, match="已隔离"):
@@ -6650,19 +6690,20 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             assert await get_meta(independent, "unrelated") == "committed"
             await self.engine.warm_vectors()
             assert self.engine._vec_entries[self.key][0] == self.first
-            assert self.engine._vec_unsettled_writes == 0
-            assert self.engine._vec_applied_invalidations == self.engine._vec_invalidations
-            assert not self.engine._vec_cache_dirty
         assert await get_meta(independent, "prior-work") == "kept"
         row = await fetch_one(independent, "SELECT sender_id,sender_name,group_name FROM rag_chunks WHERE source=? AND msg_id=?", self.key)
         assert (row["sender_id"], row["sender_name"], row["group_name"]) == (
             self.first.sender_id, self.first.sender_name, self.first.group_name,
         )
 
-    async def test_cancelled_queued_commit_waits_for_outcome_before_settlement(
+    async def test_cancelled_commit_wait_uses_committed_rows_only(
         self, monkeypatch, _wal_connections
     ):
-        """取消 COMMIT 等待不会撤销工作线程队列，清理尚未执行时不能提前收尾。"""
+        """取消 COMMIT 等待不撤销工作线程队列：未提交的写入不得进缓存或被答出。
+
+        失败模式：取消落在清理入队之后、提交执行之前。若按「已收尾」处理，
+        随后真正落地的提交就被漏掉；缓存与检索因此都只认已提交视图。
+        """
         from queue import SimpleQueue
 
         from briefdesk.plugins.rag.db import fetch_one
@@ -6719,6 +6760,10 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         assert observed_queue.get == real_queue.get
         monkeypatch.setattr(write_db, "_tx", observed_queue)
         monkeypatch.setattr(write_db, "commit", paused_commit)
+        # 水位退到目标行之前：否则增量读取根本不覆盖目标行，「未提交的写入不得
+        # 进缓存」就成了恒真断言。
+        self.engine._vec_watermark = "t0"
+        epoch_before = self.engine._route_epoch
         writer = asyncio.create_task(self.engine._persist_chunks(
             [self.updated], [], [], "test-model"
         ))
@@ -6727,34 +6772,27 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             writer.cancel()
             await asyncio.wait_for(cleanup_queued.wait(), timeout=5)
             assert not writer.done()
-            assert self.engine._vec_unsettled_writes == 1
-            applied_before = self.engine._vec_applied_invalidations
             await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
             assert not release_worker.is_set()
-            assert self.engine._vec_entries[self.key][0] == self.first
-            assert self.engine._vec_unsettled_writes == 1
-            assert self.engine._vec_applied_invalidations == applied_before
-            assert self.engine._vec_cache_dirty
+            assert self.engine._vec_entries[self.key][0] == self.first, "未提交的写入不得进缓存"
             release_worker.set()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(writer, timeout=5)
             await asyncio.wait_for(asyncio.gather(*blockers), timeout=5)
             assert not write_db.in_transaction
-            assert self.engine._vec_unsettled_writes == 0
-            assert self.engine._vec_applied_invalidations == applied_before
-            assert self.engine._vec_cache_dirty
+            assert self.engine._route_epoch == epoch_before, "身份更新取消不该推进路由世代"
             row = await fetch_one(
                 reader, "SELECT sender_id FROM rag_chunks WHERE source = ? AND msg_id = ?",
                 self.key,
             )
             assert row["sender_id"] == self.updated.sender_id
-            await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
-            assert self.engine._vec_entries[self.key][0] == self.updated
-            matrix_index = self.engine._matrix_keys.index(self.key)
-            assert self.engine._matrix_chunks[matrix_index] == self.updated
-            assert self.engine._vec_unsettled_writes == 0
-            assert self.engine._vec_applied_invalidations == self.engine._vec_invalidations
-            assert not self.engine._vec_cache_dirty
+            hits = await asyncio.wait_for(
+                self.engine.retrieve(self.first.content), timeout=5
+            )
+            assert hits
+            assert [
+                hit.chunk for hit in hits if hit.chunk.msg_id == self.key[1]
+            ] == [self.updated]
         finally:
             release_worker.set()
             if not writer.done():
@@ -6763,10 +6801,14 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
                 asyncio.gather(writer, *blockers, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
             )
 
-    async def test_cancelled_commit_that_published_settles_registration(
+    async def test_cancelled_commit_that_published_reaches_retrieval(
         self, monkeypatch, _wal_connections
     ):
-        """COMMIT 已排队且随后发布，排空队列后必须确认并释放登记。"""
+        """COMMIT 已排队且随后发布：检索按已提交行答出新身份，不靠缓存刷新。
+
+        失败模式：提交在工作线程里落地而调用方已被取消，缓存仍留着旧的
+        行副本；用缓存副本出证据会把旧身份发给模型。
+        """
 
         reader, write_db = _wal_connections
         self.engine.storage._connection = write_db
@@ -6793,50 +6835,33 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             return await real_execute(function, *args, **kwargs)
 
         monkeypatch.setattr(write_db, "_execute", controlled_execute)
+        # 水位退到目标行之前：让暂停期的那次刷新真的覆盖目标行，否则下面的
+        # 缓存断言恒真。
+        self.engine._vec_watermark = "t0"
+        epoch_before = self.engine._route_epoch
         writer = asyncio.create_task(self.engine._persist_chunks(
             [self.updated], [], [], "test-model"
         ))
-        applied_before = self.engine._vec_applied_invalidations
         try:
             await asyncio.wait_for(commit_in_flight.wait(), timeout=5)
             assert write_db.in_transaction
             writer.cancel()
             await asyncio.wait_for(cleanup_queued.wait(), timeout=5)
             assert not writer.done()
-            assert self.engine._vec_unsettled_writes == 1
             await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
-            assert self.engine._vec_entries[self.key][0] == self.first
-            assert self.engine._vec_applied_invalidations == applied_before
-            assert self.engine._vec_cache_dirty
+            assert self.engine._vec_entries[self.key][0] == self.first, "未提交的写入不得进缓存"
             release_commit.set()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(writer, timeout=5)
             assert not write_db.in_transaction
-            assert self.engine._vec_unsettled_writes == 0
-            assert self.engine._vec_applied_invalidations == applied_before
-            assert self.engine._vec_cache_dirty
-            real_fetch = self.engine._read_embedding_snapshot
-
-            async def observed_fetch(*args, **kwargs):
-                result = await real_fetch(*args, **kwargs)
-                rows = result[0]
-                row = next(
-                    row for row in rows if (row["source"], row["msg_id"]) == self.key
-                )
-                assert row["sender_id"] == self.updated.sender_id
-                assert self.engine._vec_applied_invalidations == applied_before
-                return result
-
-            fetch = AsyncMock(wraps=observed_fetch)
-            monkeypatch.setattr(self.engine, "_read_embedding_snapshot", fetch)
-            await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
-            fetch.assert_awaited_once()
-            assert fetch.await_args.args[1] == ""
-            assert self.engine._vec_entries[self.key][0] == self.updated
-            matrix_index = self.engine._matrix_keys.index(self.key)
-            assert self.engine._matrix_chunks[matrix_index] == self.updated
-            assert self.engine._vec_applied_invalidations == self.engine._vec_invalidations
-            assert not self.engine._vec_cache_dirty
+            assert self.engine._route_epoch == epoch_before, "身份更新取消不该推进路由世代"
+            hits = await asyncio.wait_for(
+                self.engine.retrieve(self.first.content), timeout=5
+            )
+            assert hits
+            assert [
+                hit.chunk for hit in hits if hit.chunk.msg_id == self.key[1]
+            ] == [self.updated]
         finally:
             release_commit.set()
             if not writer.done():
@@ -6844,6 +6869,62 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             await _bounded_cleanup(
                 asyncio.gather(writer, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
             )
+
+    async def test_cancelled_route_migration_still_heals_new_scope(
+        self, monkeypatch, _wal_connections
+    ):
+        """提交已落地而等待被取消时，路由迁移仍要让新会话问得出来。
+
+        失败模式：结算确认整批已提交后仍重抛取消，于是「事务体正常返回」这条
+        路径没走到。若只在正常返回时推进路由世代，这次迁移对缓存就不可见：
+        新会话的向量腿按旧会话元组过滤，候选全被滤掉，融合为空直接拒答，而
+        没有任何后续信号会纠正它。
+        """
+        reader, write_db = _wal_connections
+        self.engine.storage._connection = write_db
+        snapshot = lambda model, watermark, allowed: _snapshot_from_connection(reader, model, watermark, allowed)
+        monkeypatch.setattr(self.engine, "_read_embedding_snapshot", snapshot)
+        loop = asyncio.get_running_loop()
+        commit_in_flight = asyncio.Event()
+        release_commit = asyncio.Event()
+        real_execute = write_db._execute
+        commit_function = write_db._conn.commit
+
+        def blocked_commit():
+            loop.call_soon_threadsafe(commit_in_flight.set)
+            asyncio.run_coroutine_threadsafe(release_commit.wait(), loop).result(timeout=5)
+            commit_function()
+
+        async def controlled_execute(function, *args, **kwargs):
+            if function == commit_function:
+                return await real_execute(blocked_commit)
+            return await real_execute(function, *args, **kwargs)
+
+        monkeypatch.setattr(write_db, "_execute", controlled_execute)
+        await _seed_session(self.core_db, "weflow-legacy", "s2", enabled=1, is_group=1)
+        epoch_before = self.engine._route_epoch
+        writer = asyncio.create_task(self.engine._persist_chunks(
+            [replace(self.first, session_id="s2")], [], [], "test-model"
+        ))
+        try:
+            await asyncio.wait_for(commit_in_flight.wait(), timeout=5)
+            writer.cancel()
+            release_commit.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(writer, timeout=5)
+        finally:
+            release_commit.set()
+            if not writer.done():
+                writer.cancel()
+            await _bounded_cleanup(
+                asyncio.gather(writer, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
+            )
+        assert not write_db.in_transaction
+        hits = await asyncio.wait_for(
+            self.engine.retrieve(self.first.content, session_id="s2"), timeout=5
+        )
+        assert hits and hits[0].chunk.session_id == "s2", "已落地的迁移必须对新会话可见"
+        assert self.engine._route_epoch == epoch_before + 1, "已落地的迁移必须推进路由世代"
 
     async def _exercise_unknown_chunk_unit(self, monkeypatch, connections, failure):
         from briefdesk.config import config
@@ -6855,7 +6936,6 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         self.engine._journal = RagJournal(config.db_path)
         original = RuntimeError("虚构 chunk 写入后失败")
         real_upsert = rag_engine.upsert_chunks
-        applied = self.engine._vec_applied_invalidations
 
         async def failed_write(*args, **kwargs):
             await real_upsert(*args, **kwargs)
@@ -6876,9 +6956,6 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
                 await self.engine._persist_chunks([self.updated], [], [], "test-model")
             assert failed.value is original
         assert self.engine.storage.is_quarantined
-        assert self.engine._vec_unsettled_writes == 1
-        assert self.engine._vec_applied_invalidations == applied
-        assert self.engine._vec_cache_dirty
         assert self.engine._vec_entries[self.key][0] == self.first
         assert self.engine._journal.read() == [(*self.key, 1)]
         assert (await fetch_one(independent, "SELECT sender_id FROM rag_chunks WHERE source=? AND msg_id=?", self.key))["sender_id"] == self.first.sender_id
@@ -6886,176 +6963,21 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             await self.engine.warm_vectors()
         with pytest.raises(RuntimeError, match="已隔离"):
             await self.engine._persist_chunks([self.updated], [], [], "test-model")
-        assert self.engine._vec_unsettled_writes == 1
-        assert self.engine._vec_applied_invalidations == applied
 
     async def test_unit_cleanup_failure_with_open_transaction_is_unknown(
         self, monkeypatch, _wal_connections
     ):
-        """队列已经排空但事务仍打开，必须隔离且保留未收尾登记和恢复意图。"""
+        """队列已经排空但事务仍打开，必须隔离并保留恢复意图。"""
         await self._exercise_unknown_chunk_unit(monkeypatch, _wal_connections, "unfinished")
 
     @pytest.mark.parametrize("failure", ["error", "cancelled"])
-    async def test_unknown_outcome_keeps_write_unsettled(
+    async def test_unknown_outcome_keeps_recovery_intent(
         self, monkeypatch, _wal_connections, failure
     ):
-        """回滚失败或取消无法确认终态，不能通过后续刷新猜测并消掉未决登记。"""
+        """回滚失败或取消无法确认终态，只能隔离并保留意图，不能靠后续刷新猜。"""
         await self._exercise_unknown_chunk_unit(monkeypatch, _wal_connections, failure)
 
-    async def test_identity_refresh_does_not_acknowledge_unsettled_write(
-        self, monkeypatch, _wal_connections
-    ):
-        from briefdesk.plugins.rag import engine as rag_engine
-
-        reader, write_db = _wal_connections
-        snapshot = lambda model, watermark, allowed: _snapshot_from_connection(reader, model, watermark, allowed)
-        monkeypatch.setattr(self.engine, "_read_embedding_snapshot", snapshot)
-        chunk_written = asyncio.Event()
-        release_commit = asyncio.Event()
-
-        async def paused_upsert(
-            db, rows, *, sender_id_fill_only=False, clear_skipped=False
-        ):
-            assert db._connection is reader
-            assert rows == [self.updated]
-            assert not sender_id_fill_only
-            assert clear_skipped
-            try:
-                cursor = await write_db.execute("BEGIN IMMEDIATE")
-                await cursor.close()
-                cursor = await write_db.execute(
-                    "UPDATE rag_chunks SET sender_id = ?, sender_name = ?, "
-                    "group_name = ? WHERE source = ? AND msg_id = ?",
-                    (self.updated.sender_id, self.updated.sender_name,
-                     self.updated.group_name, *self.key),
-                )
-                await cursor.close()
-                chunk_written.set()
-                await asyncio.wait_for(release_commit.wait(), timeout=5)
-                await write_db.commit()
-            finally:
-                await write_db.rollback()
-
-        monkeypatch.setattr(rag_engine, "upsert_chunks", paused_upsert)
-        writer = asyncio.create_task(self.engine._persist_chunks(
-            [self.updated], [], [], "test-model"
-        ))
-        try:
-            await asyncio.wait_for(chunk_written.wait(), timeout=5)
-            assert self.engine._vec_unsettled_writes == 1
-            await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
-            assert write_db.in_transaction
-            assert not writer.done()
-            assert self.engine._vec_cache_dirty
-            assert self.engine._vec_entries[self.key][0] == self.first
-            release_commit.set()
-            assert not await asyncio.wait_for(writer, timeout=5)
-            assert self.engine._vec_unsettled_writes == 0
-            assert self.engine._vec_cache_dirty
-            await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
-            hits = await asyncio.wait_for(
-                self.engine.retrieve(self.first.content), timeout=5
-            )
-            assert hits
-            assert hits[0].chunk == self.updated
-            assert not self.engine._vec_cache_dirty
-        finally:
-            release_commit.set()
-            writer.cancel()
-            await _bounded_cleanup(
-                asyncio.gather(writer, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
-            )
-
-    async def test_identity_existing_uncached_row_receives_invalidation(
-        self, monkeypatch, _wal_connections
-    ):
-        from briefdesk.plugins.rag import engine as rag_engine
-        from briefdesk.plugins.rag.db import upsert_chunks, upsert_embeddings
-
-        uncached = replace(
-            self.first, msg_id="uncached-older", sender_id="uncached-identity"
-        )
-        newer = replace(self.second, msg_id="uncached-newer")
-        key = (uncached.source, uncached.msg_id)
-        updated = replace(
-            uncached, sender_id="updated-identity", sender_name="新成员", group_name="新群"
-        )
-        reader, write_db = _wal_connections
-        snapshot = lambda model, watermark, allowed: _snapshot_from_connection(reader, model, watermark, allowed)
-        monkeypatch.setattr(self.engine, "_read_embedding_snapshot", snapshot)
-        await upsert_chunks(write_db, [uncached, newer])
-        await write_db.commit()
-        await upsert_embeddings(write_db, [key], [[1.0, 0.0]], "test-model", "t3")
-        await write_db.commit()
-        await upsert_embeddings(
-            write_db, [(newer.source, newer.msg_id)], [[0.0, 1.0]],
-            "test-model", "t4",
-        )
-        await write_db.commit()
-        assert self.engine._vec_entries
-        assert key not in self.engine._vec_entries
-        assert (newer.source, newer.msg_id) not in self.engine._vec_entries
-        assert self.engine._vec_watermark == "t2"
-        assert not self.engine._refresh_lock.locked()
-
-        chunk_written = asyncio.Event()
-        release_commit = asyncio.Event()
-
-        async def paused_upsert(
-            db, rows, *, sender_id_fill_only=False, clear_skipped=False
-        ):
-            assert db._connection is reader
-            assert rows == [updated]
-            assert not sender_id_fill_only
-            assert clear_skipped
-            try:
-                cursor = await write_db.execute("BEGIN IMMEDIATE")
-                await cursor.close()
-                cursor = await write_db.execute(
-                    "UPDATE rag_chunks SET sender_id = ?, sender_name = ?, "
-                    "group_name = ? WHERE source = ? AND msg_id = ?",
-                    (updated.sender_id, updated.sender_name, updated.group_name, *key),
-                )
-                await cursor.close()
-                chunk_written.set()
-                await asyncio.wait_for(release_commit.wait(), timeout=5)
-                await write_db.commit()
-            finally:
-                await write_db.rollback()
-
-        monkeypatch.setattr(rag_engine, "upsert_chunks", paused_upsert)
-        writer = asyncio.create_task(self.engine._persist_chunks(
-            [updated], [], [], "test-model"
-        ))
-        try:
-            await asyncio.wait_for(chunk_written.wait(), timeout=5)
-            await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
-            assert write_db.in_transaction
-            assert not writer.done()
-            assert self.engine._vec_entries[key][0] == uncached
-            assert self.engine._vec_watermark == "t4"
-            assert self.engine._vec_cache_dirty
-            release_commit.set()
-            assert not await asyncio.wait_for(writer, timeout=5)
-            assert self.engine._vec_unsettled_writes == 0
-            assert not write_db.in_transaction
-            hits = await asyncio.wait_for(
-                self.engine.retrieve(uncached.content), timeout=5
-            )
-            assert hits
-            assert [
-                hit.chunk for hit in hits
-                if (hit.chunk.source, hit.chunk.msg_id) == key
-            ] == [updated]
-            assert not self.engine._vec_cache_dirty
-        finally:
-            release_commit.set()
-            writer.cancel()
-            await _bounded_cleanup(
-                asyncio.gather(writer, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
-            )
-
-    async def test_identity_settlement_after_snapshot_before_exit_keeps_invalidation(
+    async def test_identity_update_after_snapshot_still_reaches_retrieval(
         self, monkeypatch, _wal_connections
     ):
         from briefdesk.plugins.rag import engine as rag_engine
@@ -7110,26 +7032,22 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         refresh = None
         try:
             await asyncio.wait_for(chunk_written.wait(), timeout=5)
-            assert self.engine._vec_unsettled_writes == 1
             refresh = asyncio.create_task(self.engine.warm_vectors())
             await asyncio.wait_for(parse_started.wait(), timeout=5)
             assert write_db.in_transaction
             assert not refresh.done()
             release_commit.set()
             assert not await asyncio.wait_for(writer, timeout=5)
-            assert self.engine._vec_unsettled_writes == 0
             assert not write_db.in_transaction
             assert not refresh.done()
             release_parse.set()
             await asyncio.wait_for(refresh, timeout=5)
             assert self.engine._vec_entries[self.key][0] == self.first
-            assert self.engine._vec_cache_dirty
             hits = await asyncio.wait_for(
                 self.engine.retrieve(self.first.content), timeout=5
             )
             assert hits
             assert hits[0].chunk == self.updated
-            assert not self.engine._vec_cache_dirty
         finally:
             release_commit.set()
             release_parse.set()
@@ -7142,119 +7060,8 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
                 asyncio.gather(*tasks, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
             )
 
-    async def test_identity_cold_cache_registers_invalidation(self, monkeypatch, tmp_path):
-        from briefdesk.plugins.rag import engine as rag_engine
 
-        async def factory():
-            return self.core_db
 
-        engine = rag_engine.RagEngine(
-            self.engine.settings, db_factory=factory,
-            storage=RagStorage(tmp_path / "fictional-core.sqlite", data_root=tmp_path),
-        )
-        await engine._ensure_db_ready()
-        engine._fts_enabled = False
-        assert engine._vec_model is None
-        assert not engine._vec_entries
-        assert not engine._refresh_lock.locked()
-        upsert_entered = asyncio.Event()
-        release_upsert = asyncio.Event()
-        real_upsert = rag_engine.upsert_chunks
-
-        async def paused_upsert(*args, **kwargs):
-            upsert_entered.set()
-            await asyncio.wait_for(release_upsert.wait(), timeout=5)
-            await real_upsert(*args, **kwargs)
-
-        monkeypatch.setattr(engine, "_read_embedding_snapshot", self.engine._read_embedding_snapshot)
-        monkeypatch.setattr(rag_engine, "upsert_chunks", paused_upsert)
-        writer = asyncio.create_task(engine._persist_chunks(
-            [self.updated], [], [], "test-model"
-        ))
-        try:
-            await asyncio.wait_for(upsert_entered.wait(), timeout=5)
-            await asyncio.wait_for(engine.warm_vectors(), timeout=5)
-            assert engine._vec_entries[self.key][0] == self.first
-            assert engine._vec_cache_dirty
-            release_upsert.set()
-            assert not await asyncio.wait_for(writer, timeout=5)
-            assert engine._vec_unsettled_writes == 0
-            await asyncio.wait_for(engine.warm_vectors(), timeout=5)
-            hits = await asyncio.wait_for(engine.retrieve(self.first.content), timeout=5)
-            assert hits
-            assert hits[0].chunk == self.updated
-            assert not engine._vec_cache_dirty
-        finally:
-            release_upsert.set()
-            writer.cancel()
-            await _bounded_cleanup(
-                asyncio.gather(writer, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
-            )
-            await _bounded_cleanup(
-                engine.teardown(), label="RAG 插件关闭",
-            )
-
-    async def test_identity_new_rows_register_invalidation(self):
-        from briefdesk.plugins.rag.db import upsert_embeddings
-
-        new_row = replace(
-            self.first, msg_id="brand-new", sender_id="brand-new-identity"
-        )
-        new_key = (new_row.source, new_row.msg_id)
-        invalidations = self.engine._vec_invalidations
-        assert self.engine._vec_entries
-        assert new_key not in self.engine._vec_entries
-        assert not self.engine._refresh_lock.locked()
-        assert not await asyncio.wait_for(self.engine._persist_chunks(
-            [new_row], [], [], "test-model"
-        ), timeout=5)
-        assert self.engine._vec_invalidations == invalidations + 1
-        assert self.engine._vec_unsettled_writes == 0
-        assert self.engine._vec_cache_dirty
-        assert self.engine._vec_watermark == "t2"
-        await upsert_embeddings(
-            self.db, [new_key], [[1.0, 0.0]], "test-model", "t3"
-        )
-        await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
-        assert self.engine._vec_entries[new_key][0] == new_row
-        assert self.engine._vec_watermark == "t3"
-        assert self.engine._vec_invalidations == invalidations + 1
-        assert not self.engine._vec_cache_dirty
-
-    async def test_identity_invalidation_survives_cancelled_commit(self, monkeypatch):
-        """拦截 await upsert_chunks 后才登记失效的实现：提交已落地仍可被取消。"""
-
-        chunk_committed = asyncio.Event()
-        release_upsert = asyncio.Event()
-        real_upsert = self.db.commit
-
-        async def paused_upsert(*args, **kwargs):
-            await real_upsert()
-            chunk_committed.set()
-            await asyncio.wait_for(release_upsert.wait(), timeout=5)
-
-        with monkeypatch.context() as patcher:
-            patcher.setattr(self.db, "commit", paused_upsert)
-            writer = asyncio.create_task(self.engine._persist_chunks(
-                [self.updated], [], [], "test-model"
-            ))
-            try:
-                await asyncio.wait_for(chunk_committed.wait(), timeout=5)
-                writer.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await asyncio.wait_for(writer, timeout=5)
-                assert self.engine._vec_cache_dirty
-            finally:
-                release_upsert.set()
-                writer.cancel()
-                await _bounded_cleanup(
-                    asyncio.gather(writer, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
-                )
-        await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
-        hits = await asyncio.wait_for(self.engine.retrieve(self.first.content), timeout=5)
-        assert hits
-        assert hits[0].chunk == self.updated
-        assert not self.engine._vec_cache_dirty
 
     async def test_failed_full_refresh_retries_without_chunk_write(self, monkeypatch):
         """全量解析失败后没有新写入也必须全量重试，否则已删向量仍留在检索中。"""
@@ -7274,8 +7081,6 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             with pytest.raises(RuntimeError, match="injected full parse failure"):
                 await asyncio.wait_for(self.engine.warm_vectors(force_full=True), timeout=5)
         assert self.engine._vec_full_retry
-        assert not self.engine._vec_cache_dirty
-        assert self.engine._vec_unsettled_writes == 0
         assert self.engine._vec_watermark == "t2"
         assert self.engine._vec_count_seen == 2
         assert set(self.engine._vec_entries) == {self.key, second_key}
@@ -7336,7 +7141,6 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
             with pytest.raises(RuntimeError, match="injected full parse failure"):
                 await asyncio.wait_for(self.engine.warm_vectors(force_full=True), timeout=5)
         assert self.engine._vec_full_retry
-        assert not self.engine._vec_cache_dirty
         assert self.engine._vec_watermark == "t2"
         assert self.engine._vec_count_seen == 2
         fetch = AsyncMock(wraps=rag_engine.fetch_new_embeddings)
@@ -7394,233 +7198,16 @@ class TestRagIdentityCacheInvalidation(_MemoryEngineBase):
         assert not await asyncio.wait_for(self.engine._persist_chunks(
             [self.updated], [], [], "test-model"
         ), timeout=5)
-        assert self.engine._vec_cache_dirty
         await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
         assert second_key not in self.engine._vec_entries
         hits = await asyncio.wait_for(self.engine.retrieve(self.first.content), timeout=5)
         assert hits
         assert hits[0].chunk == self.updated
-        assert not self.engine._vec_cache_dirty
 
-    async def test_identity_invalidation_registered_while_factory_suspended(
-        self, monkeypatch
-    ):
-        """拦截首个 await 后才捕获世代的实现：工厂等待期间的更新须保留。"""
-        factory_suspended = asyncio.Event()
-        release_factory = asyncio.Event()
-        real_factory = self.engine._db_factory
 
-        async def paused_factory(*args, **kwargs):
-            if not factory_suspended.is_set():
-                factory_suspended.set()
-                await asyncio.wait_for(release_factory.wait(), timeout=5)
-            return await real_factory(*args, **kwargs)
 
-        monkeypatch.setattr(self.engine, "_db_factory", paused_factory)
-        refresh = asyncio.create_task(self.engine.warm_vectors())
-        try:
-            await asyncio.wait_for(factory_suspended.wait(), timeout=5)
-            assert self.engine._refresh_lock.locked()
-            assert not await asyncio.wait_for(self.engine._persist_chunks(
-                [self.updated], [], [], "test-model"
-            ), timeout=5)
-            assert self.engine._vec_cache_dirty
-            release_factory.set()
-            await asyncio.wait_for(refresh, timeout=5)
-            assert self.engine._vec_cache_dirty
-            assert self.engine._vec_entries[self.key][0] == self.first
-        finally:
-            release_factory.set()
-            refresh.cancel()
-            await _bounded_cleanup(
-                asyncio.gather(refresh, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
-            )
-        await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
-        hits = await asyncio.wait_for(self.engine.retrieve(self.first.content), timeout=5)
-        assert hits
-        assert hits[0].chunk == self.updated
-        assert not self.engine._vec_cache_dirty
 
-    @pytest.mark.parametrize("cancel_at", ["fts-before-commit", "commit-after-fts"])
-    async def test_identity_invalidation_survives_cancelled_fts_sync(self, monkeypatch, cancel_at):
-        from briefdesk.plugins.rag import engine as rag_engine
 
-        chunk_committed = asyncio.Event()
-        release_fts = asyncio.Event()
-
-        real_sync = rag_engine.sync_fts
-        real_commit = self.db.commit
-
-        async def observed_sync(*args, **kwargs):
-            await real_sync(*args, **kwargs)
-            if cancel_at == "fts-before-commit":
-                chunk_committed.set()
-                await asyncio.wait_for(release_fts.wait(), timeout=5)
-
-        async def paused_sync():
-            await real_commit()
-            chunk_committed.set()
-            await asyncio.wait_for(release_fts.wait(), timeout=5)
-
-        monkeypatch.setattr(rag_engine, "sync_fts", observed_sync)
-        monkeypatch.setattr(self.db, "commit", paused_sync)
-        self.engine._fts_enabled = True
-        async with self.engine._refresh_lock:
-            writer = asyncio.create_task(self.engine._persist_chunks(
-                [self.updated], [], [], "test-model"
-            ))
-            try:
-                await asyncio.wait_for(chunk_committed.wait(), timeout=5)
-                writer.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await asyncio.wait_for(writer, timeout=5)
-                assert self.engine._vec_cache_dirty
-            finally:
-                release_fts.set()
-                writer.cancel()
-                await _bounded_cleanup(
-                    asyncio.gather(writer, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
-                )
-        await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
-        expected = self.updated if cancel_at == "commit-after-fts" else self.first
-        assert self.engine._vec_entries[self.key][0] == expected
-        assert self.engine._vec_unsettled_writes == 0
-        assert not self.engine._vec_cache_dirty
-
-    @pytest.mark.parametrize("snapshot_kind", ["rows", "empty", "model-switch"])
-    async def test_identity_invalidation_survives_inflight_refresh(
-        self, monkeypatch, snapshot_kind
-    ):
-
-        snapshot_read = asyncio.Event()
-        release_refresh = asyncio.Event()
-        real_fetch = self.engine._read_embedding_snapshot
-
-        async def paused_fetch(*args, **kwargs):
-            result = await real_fetch(*args, **kwargs)
-            snapshot_read.set()
-            await asyncio.wait_for(release_refresh.wait(), timeout=5)
-            return result
-
-        monkeypatch.setattr(self.engine, "_read_embedding_snapshot", paused_fetch)
-        if snapshot_kind == "empty":
-            self.engine._vec_watermark = "t3"
-        elif snapshot_kind == "model-switch":
-            self.engine._vec_model = "previous-model"
-        refresh = asyncio.create_task(
-            self.engine.warm_vectors(force_full=snapshot_kind == "rows")
-        )
-        try:
-            await asyncio.wait_for(snapshot_read.wait(), timeout=5)
-            if snapshot_kind == "model-switch":
-                assert not self.engine._vec_entries
-            assert not await asyncio.wait_for(self.engine._persist_chunks(
-                [self.updated], [], [], "test-model"
-            ), timeout=5)
-            assert self.engine._vec_cache_dirty
-            release_refresh.set()
-            await asyncio.wait_for(refresh, timeout=5)
-            assert self.engine._vec_cache_dirty
-            assert self.engine._vec_entries[self.key][0] == self.first
-        finally:
-            release_refresh.set()
-            refresh.cancel()
-            await _bounded_cleanup(
-                asyncio.gather(refresh, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
-            )
-        await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
-        assert self.engine._vec_entries[self.key][0] == self.updated
-        assert not self.engine._vec_cache_dirty
-
-    async def test_identity_recursive_refresh_does_not_regress_applied_generation(
-        self, monkeypatch
-    ):
-        from briefdesk.plugins.rag.db import upsert_embeddings
-
-        await upsert_embeddings(
-            self.db, [self.key, (self.second.source, self.second.msg_id)],
-            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], "test-model", "t3",
-        )
-        snapshot_read = asyncio.Event()
-        release_refresh = asyncio.Event()
-        real_fetch = self.engine._read_embedding_snapshot
-
-        async def paused_fetch(*args, **kwargs):
-            result = await real_fetch(*args, **kwargs)
-            if not snapshot_read.is_set():
-                snapshot_read.set()
-                await asyncio.wait_for(release_refresh.wait(), timeout=5)
-            return result
-
-        fetch = AsyncMock(side_effect=paused_fetch)
-        monkeypatch.setattr(self.engine, "_read_embedding_snapshot", fetch)
-        refresh = asyncio.create_task(self.engine.warm_vectors())
-        try:
-            await asyncio.wait_for(snapshot_read.wait(), timeout=5)
-            assert not await asyncio.wait_for(self.engine._persist_chunks(
-                [self.updated], [], [], "test-model"
-            ), timeout=5)
-            assert self.engine._vec_cache_dirty
-            release_refresh.set()
-            await asyncio.wait_for(refresh, timeout=5)
-        finally:
-            release_refresh.set()
-            refresh.cancel()
-            await _bounded_cleanup(
-                asyncio.gather(refresh, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
-            )
-        assert fetch.await_count == 2
-        assert not self.engine._vec_cache_dirty
-        assert self.engine._vec_entries[self.key][0] == self.updated
-        assert self.engine._matrix.shape == (2, 3)
-        matrix_index = self.engine._matrix_keys.index(self.key)
-        assert self.engine._matrix_chunks[matrix_index] == self.updated
-        assert self.engine._matrix[matrix_index].tolist() == [1.0, 0.0, 0.0]
-
-    @pytest.mark.parametrize("failure", ["error", "cancelled"])
-    async def test_identity_failed_refresh_keeps_invalidation(self, monkeypatch, failure):
-        from briefdesk.plugins.rag import engine as rag_engine
-
-        assert not await asyncio.wait_for(self.engine._persist_chunks(
-            [self.updated], [], [], "test-model"
-        ), timeout=5)
-        assert self.engine._vec_cache_dirty
-        snapshot_read = asyncio.Event()
-        release_refresh = asyncio.Event()
-        real_fetch = rag_engine.fetch_new_embeddings
-
-        async def failed_fetch(*args, **kwargs):
-            result = await real_fetch(*args, **kwargs)
-            snapshot_read.set()
-            await asyncio.wait_for(release_refresh.wait(), timeout=5)
-            if failure == "error":
-                raise RuntimeError("injected refresh failure")
-            return result
-
-        with monkeypatch.context() as patcher:
-            patcher.setattr(rag_engine, "fetch_new_embeddings", failed_fetch)
-            refresh = asyncio.create_task(self.engine.warm_vectors())
-            try:
-                await asyncio.wait_for(snapshot_read.wait(), timeout=5)
-                if failure == "error":
-                    release_refresh.set()
-                    with pytest.raises(RuntimeError, match="injected refresh failure"):
-                        await asyncio.wait_for(refresh, timeout=5)
-                else:
-                    refresh.cancel()
-                    with pytest.raises(asyncio.CancelledError):
-                        await asyncio.wait_for(refresh, timeout=5)
-                assert self.engine._vec_cache_dirty
-                assert self.engine._vec_entries[self.key][0] == self.first
-            finally:
-                release_refresh.set()
-                refresh.cancel()
-                await _bounded_cleanup(
-                    asyncio.gather(refresh, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
-                )
-        await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
-        assert self.engine._vec_entries[self.key][0] == self.updated
-        assert not self.engine._vec_cache_dirty
 
 
 class TestRagFreshDbDays0:

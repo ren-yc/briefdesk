@@ -898,7 +898,6 @@ async def test_failed_unit_rolls_back_every_leg_and_retains_intent(index_engine,
     assert _counts(engine.storage.path) == (0, 0, 0)
     assert not engine.storage.is_quarantined
     assert engine._journal.read() == [(*key, 1)]
-    assert engine._vec_unsettled_writes == 0
     async with engine.storage.read() as connection:
         assert len(await rag_db.fetch_all(connection, "SELECT * FROM rag_skipped")) == 1
 
@@ -987,7 +986,6 @@ async def test_queued_sql_timeout_quarantines_whole_connection(index_engine, mon
             await asyncio.wait_for(writer, 1)
         assert store.is_quarantined and engine.embed_settlement_failed
         assert store.reason == "索引事务收尾超过截止时间"
-        assert engine._vec_unsettled_writes == 1
         assert engine._journal.read() == [(*key, 1)]
         assert _counts(store.path) == (0, 0, 0)
         later = _chunk("after-retirement")
@@ -1391,7 +1389,6 @@ async def test_repeated_cancellation_waits_for_rollback_and_preserves_intent(ind
         await asyncio.gather(writer, return_exceptions=True)
     assert not store.is_quarantined
     assert not store._connection.in_transaction
-    assert engine._vec_unsettled_writes == 0
     assert _counts(store.path) == (0, 0, 0)
     assert engine._journal.read() == [(*key, 1)]
     async with store.transaction() as connection:

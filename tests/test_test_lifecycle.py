@@ -312,7 +312,7 @@ def test_rag_gate_handshake_failure_releases_waiter_and_closes_workers(tmp_path)
     test_path = tmp_path / "test_rag_gate_failure.py"
     test_path.write_text(textwrap.dedent("""
         import pytest
-        from tests.test_rag_plugin import TestRagIdentityCacheInvalidation, _GateLock
+        from tests.test_rag_plugin import TestRagIndexWriteSettlement, _GateLock
 
         original_init = _GateLock.__init__
         gates = []
@@ -330,7 +330,7 @@ def test_rag_gate_handshake_failure_releases_waiter_and_closes_workers(tmp_path)
 
         _GateLock.__init__ = failed_handshake_init
 
-        class TestRagGateFailure(TestRagIdentityCacheInvalidation):
+        class TestRagGateFailure(TestRagIndexWriteSettlement):
             @pytest.fixture(autouse=True)
             def verify_release(self):
                 yield
