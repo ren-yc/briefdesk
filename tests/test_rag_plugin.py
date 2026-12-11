@@ -3226,6 +3226,348 @@ class TestRagRoutingAuthority(_MemoryEngineBase):
         assert chunk["session_id"] == "s1"
 
 
+class TestRagVectorSnapshot(_MemoryEngineBase):
+    """向量缓存的整包安装：任何失败路径都不留下半套状态。
+
+    失败模式：条目、矩阵与水位逐字段赋值时，解析失败、取消或矩阵构造抛错
+    会留下「新条目配旧矩阵」或「旧矩阵指向已逐出的 key」，检索路径随即抛
+    形状错误或给出错误命中。这里钉住的是「快照引用要么整体换掉、要么不动」。
+    """
+
+    async def test_parse_failure_and_cancel_keep_previous_snapshot(self, monkeypatch):
+        from briefdesk.plugins.rag import engine as rag_engine
+
+        await self._index([_msg("m1", "周六6点开会有通知")])
+        await self.engine.warm_vectors()
+        before = self.engine._vec
+        assert before.entries and before.matrix is not None
+
+        for failure in (RuntimeError("注入的解析失败"), asyncio.CancelledError()):
+            monkeypatch.setattr(
+                rag_engine, "parse_embedding_rows", Mock(side_effect=failure)
+            )
+            with pytest.raises(type(failure)):
+                await self.engine.warm_vectors(force_full=True)
+            assert self.engine._vec is before, "失败或取消不得改动已安装的快照"
+
+    async def test_model_switch_failure_clears_old_vectors(self, monkeypatch):
+        await self._index([_msg("m1", "周六6点开会有通知")])
+        await self.engine.warm_vectors()
+        assert self.engine._vec_entries
+
+        self.provider.embed_model_name = Mock(return_value="model-b")
+
+        async def failing_read(*args, **kwargs):
+            raise RuntimeError("注入的读取失败")
+
+        monkeypatch.setattr(self.engine, "_read_embedding_snapshot", failing_read)
+        with pytest.raises(RuntimeError, match="注入的读取失败"):
+            await self.engine.warm_vectors()
+        assert self.engine._vec_entries == {}, "换了模型就不能继续服务旧模型的向量"
+        assert self.engine._vec_model == "model-b"
+
+    async def test_dimension_drift_reads_full_table_once_and_publishes_final(
+        self, monkeypatch
+    ):
+        from briefdesk.plugins.rag.db import ChunkRow, upsert_chunks, upsert_embeddings
+
+        await self.engine.prepare()
+        rows = [
+            ChunkRow("weflow-legacy", f"m{index}", "s1", "测试群", "小明", 1700000000, f"正文{index}")
+            for index in (1, 2, 3)
+        ]
+        await upsert_chunks(self.db, rows[:1])
+        await upsert_embeddings(
+            self.db, [("weflow-legacy", "m1")], [[1.0, 0.0]], "test-model", "t0",
+        )
+        await self.db.commit()
+        await self.engine.warm_vectors()
+        assert self.engine._vec.dimension == 2
+        # 把水位推到两条新行之前，让下一次是纯增量读取（只看到 3 维新行），
+        # 从而稳定复现「增量批次维度整体漂移」这一分支。
+        self.engine._vec_watermark = "t1"
+
+        await upsert_chunks(self.db, rows[1:])
+        await upsert_embeddings(
+            self.db,
+            [("weflow-legacy", "m2"), ("weflow-legacy", "m3")],
+            [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], "test-model", "t2",
+        )
+        await self.db.commit()
+
+        reads: list[int] = []
+        installs: list[int] = []
+        real_read = self.engine._read_embedding_snapshot
+        real_install = self.engine._install
+
+        async def counted_read(*args, **kwargs):
+            reads.append(1)
+            return await real_read(*args, **kwargs)
+
+        def counted_install(snapshot):
+            installs.append(1)
+            real_install(snapshot)
+
+        monkeypatch.setattr(self.engine, "_read_embedding_snapshot", counted_read)
+        monkeypatch.setattr(self.engine, "_install", counted_install)
+        await self.engine.warm_vectors()
+
+        assert len(reads) == 2, "漂移后必须整表重读一次，而不是先装增量再递归"
+        assert self.engine._vec.dimension == 3
+        assert set(self.engine._vec_entries) == {
+            ("weflow-legacy", "m2"), ("weflow-legacy", "m3")
+        }
+        assert self.engine._matrix.shape == (2, 3)
+        # 一次清空 + 一次最终安装，绝不把新旧维度混装发布。
+        assert len(installs) == 2
+
+    async def test_drift_to_new_dimension_survives_old_majority(self):
+        """整表里旧维度占多数时，漂移重读仍须按新维度收敛，不能反删新行。"""
+
+        from briefdesk.plugins.rag.db import (
+            ChunkRow,
+            fetch_all,
+            upsert_chunks,
+            upsert_embeddings,
+        )
+
+        await self.engine.prepare()
+        rows = [
+            ChunkRow("weflow-legacy", f"m{index}", "s1", "测试群", "小明", 1700000000, f"正文{index}")
+            for index in (1, 2, 3)
+        ]
+        await upsert_chunks(self.db, rows)
+        await upsert_embeddings(
+            self.db,
+            [("weflow-legacy", "m1"), ("weflow-legacy", "m2")],
+            [[1.0, 0.0], [0.0, 1.0]], "test-model", "t0",
+        )
+        await upsert_embeddings(
+            self.db, [("weflow-legacy", "m3")], [[1.0, 0.0]], "test-model", "t1",
+        )
+        await self.db.commit()
+        await self.engine.warm_vectors()
+        assert self.engine._vec.dimension == 2
+
+        # 把最后一条重嵌为 3 维并推到 t2：水位之后只剩这一条新维度行，
+        # 而整表重读时旧维度的两行占多数——正是会反删新向量的形状。
+        await upsert_embeddings(
+            self.db, [("weflow-legacy", "m3")], [[1.0, 0.0, 0.0]], "test-model", "t2",
+        )
+        await self.db.commit()
+        await self.engine.warm_vectors()
+
+        assert self.engine._vec.dimension == 3
+        assert set(self.engine._vec_entries) == {("weflow-legacy", "m3")}
+        remaining = await fetch_all(self.db, "SELECT msg_id FROM rag_chunk_embeddings")
+        assert [row["msg_id"] for row in remaining] == ["m3"]
+
+    async def test_settlement_rebuild_failure_keeps_previous_snapshot(self):
+        """结算裁剪后的矩阵构造失败不得发布半套：构造在安装之前完成。"""
+
+        import numpy as np
+
+        await self._index([_msg("m1", "周六6点开会有通知")])
+        await self.engine.warm_vectors()
+        before = self.engine._vec
+        entry = next(iter(before.entries.values()))
+        self.engine._pending_entries = {
+            ("weflow-legacy", "m9"): (entry[0], np.zeros(3, dtype=np.float32)),
+            **before.entries,
+        }
+        try:
+            with pytest.raises(ValueError, match="向量维度不一致"):
+                self.engine._rebuild_matrix()
+        finally:
+            self.engine._pending_entries = None
+        assert self.engine._vec is before, "构造失败不得先发布裁剪后的条目"
+
+    async def test_full_refresh_drift_drops_incompatible_cached_entries(self, monkeypatch):
+        """整表刷新读到新维度时，旧维度缓存（含未删掉的解析失败行）不能混进快照。"""
+
+        from briefdesk.plugins.rag.db import ChunkRow, upsert_chunks, upsert_embeddings
+
+        await self.engine.prepare()
+        rows = [
+            ChunkRow("weflow-legacy", f"m{index}", "s1", "测试群", "小明", 1700000000, f"正文{index}")
+            for index in (1, 2)
+        ]
+        await upsert_chunks(self.db, rows)
+        await upsert_embeddings(
+            self.db,
+            [("weflow-legacy", "m1"), ("weflow-legacy", "m2")],
+            [[1.0, 0.0], [0.0, 1.0]], "test-model", "t0",
+        )
+        await self.db.commit()
+        await self.engine.warm_vectors()
+        assert self.engine._vec.dimension == 2
+
+        # m1 的向量变成坏 JSON（不进解析结果，但缓存里仍有 2 维条目），
+        # m2 原地换成 3 维：整表刷新判定漂移后，旧维度条目必须整批丢弃。
+        await upsert_embeddings(
+            self.db, [("weflow-legacy", "m1")], [[1.0, 0.0]], "test-model", "t1",
+        )
+        await self.db.execute(
+            "UPDATE rag_chunk_embeddings SET embedding = 'not-json' WHERE msg_id = 'm1'"
+        )
+        await upsert_embeddings(
+            self.db, [("weflow-legacy", "m2")], [[0.0, 1.0, 0.0]], "test-model", "t1",
+        )
+        await self.db.commit()
+        # 解析期间该行可能已被实时重嵌：版本匹配删除返回空集，旧缓存条目
+        # 不会被逐出——此时漂移仍必须整批丢弃旧维度条目，不能留下混装候选。
+        monkeypatch.setattr(
+            self.engine, "_delete_bad_embeddings", AsyncMock(return_value=set())
+        )
+        await self.engine.warm_vectors(force_full=True)
+
+        assert self.engine._vec.dimension == 3
+        assert set(self.engine._vec_entries) == {("weflow-legacy", "m2")}
+        assert self.engine._matrix.shape == (1, 3), "旧维度条目混入会让快照构造失败"
+
+    async def test_empty_full_snapshot_clears_drift_target(self):
+        """空表全量刷新成功后不得留着旧目标维度，否则冷缓存会按它删新行。"""
+
+        await self._index([_msg("m1", "周六6点开会有通知")])
+        await self.engine.warm_vectors()
+        assert self.engine._vec.dimension == 2
+        # 模拟「上轮漂移保留下来的目标维度」，随后表被清空并整表刷新成功。
+        self.engine._vec_target_dim = 3
+        await self.db.execute("DELETE FROM rag_chunk_embeddings")
+        await self.db.commit()
+        await self.engine.warm_vectors(force_full=True)
+        assert self.engine._vec.entries == {}
+        assert self.engine._vec_target_dim is None, "空快照安装成功后目标维度必须清除"
+
+    async def test_drift_retry_after_failed_full_read_keeps_full_obligation(self, monkeypatch):
+        """漂移改读整表后读取失败，下一次刷新仍须整表重读并清理目标维度。
+
+        失败模式：漂移分支只把布尔参数改成整表口径，不登记到实例状态。整表
+        重读失败后缓存已清空，下一次默认刷新以增量口径进入空表分支，跳过目标
+        维度清理；残留的旧目标维度会让之后整表读取按旧维度判多数，把新维度行
+        当坏行删除。
+        """
+
+        from briefdesk.plugins.rag.db import ChunkRow, upsert_chunks, upsert_embeddings
+
+        await self.engine.prepare()
+        rows = [
+            ChunkRow("weflow-legacy", f"m{index}", "s1", "测试群", "小明", 1700000000, f"正文{index}")
+            for index in (1, 2, 3)
+        ]
+        await upsert_chunks(self.db, rows[:1])
+        await upsert_embeddings(
+            self.db, [("weflow-legacy", "m1")], [[1.0, 0.0]], "test-model", "t0",
+        )
+        await self.db.commit()
+        await self.engine.warm_vectors()
+        assert self.engine._vec.dimension == 2
+        self.engine._vec_watermark = "t1"
+
+        await upsert_chunks(self.db, rows[1:])
+        await upsert_embeddings(
+            self.db,
+            [("weflow-legacy", "m2"), ("weflow-legacy", "m3")],
+            [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], "test-model", "t2",
+        )
+        await self.db.commit()
+
+        real_read = self.engine._read_embedding_snapshot
+        watermarks: list[str] = []
+
+        async def flaky_read(model, watermark, allowed_sessions):
+            watermarks.append(watermark)
+            if len(watermarks) == 2:
+                raise RuntimeError("注入的整表读取失败")
+            return await real_read(model, watermark, allowed_sessions)
+
+        monkeypatch.setattr(self.engine, "_read_embedding_snapshot", flaky_read)
+        with pytest.raises(RuntimeError, match="注入的整表读取失败"):
+            await self.engine.warm_vectors()
+        assert self.engine._vec_target_dim == 3, "漂移判定的目标维度必须跨刷新保留"
+
+        await self.db.execute("DELETE FROM rag_chunk_embeddings")
+        await self.db.commit()
+        monkeypatch.setattr(self.engine, "_read_embedding_snapshot", real_read)
+        assert self.engine._vec_cache_dirty is False, "本用例的前提是纯默认刷新"
+        await self.engine.warm_vectors()
+
+        assert self.engine._vec.entries == {}
+        assert self.engine._vec_target_dim is None, "空表整表刷新成功后目标维度必须清除"
+
+    async def test_drift_retry_does_not_inherit_incompatible_cached_entries(
+        self, monkeypatch
+    ):
+        """整表漂移重试时，旧维度缓存条目不得混进新维度快照。
+
+        失败模式：删除阶段失败会让旧快照与目标维度同时留下。重试时目标维度已
+        等于批内维度，漂移判定为假，安装基线于是继承旧快照里的旧维度条目；与
+        批内新维度条目混装后快照构造直接抛维度不一致，而该异常在每次重试里
+        复现，检索一直失败。
+        """
+
+        from briefdesk.plugins.rag.db import ChunkRow, upsert_chunks, upsert_embeddings
+
+        await self.engine.prepare()
+        rows = [
+            ChunkRow("weflow-legacy", f"m{index}", "s1", "测试群", "小明", 1700000000, f"正文{index}")
+            for index in (1, 2)
+        ]
+        await upsert_chunks(self.db, rows)
+        await upsert_embeddings(
+            self.db,
+            [("weflow-legacy", "m1"), ("weflow-legacy", "m2")],
+            [[1.0, 0.0], [0.0, 1.0]], "test-model", "t0",
+        )
+        await self.db.commit()
+        await self.engine.warm_vectors()
+        assert self.engine._vec.dimension == 2
+
+        # m2 换成 3 维，m1 的向量写成坏 JSON：整表读取判定漂移后进入删除阶段。
+        await upsert_embeddings(
+            self.db, [("weflow-legacy", "m1")], [[1.0, 0.0]], "test-model", "t1",
+        )
+        await self.db.execute(
+            "UPDATE rag_chunk_embeddings SET embedding = 'not-json' WHERE msg_id = 'm1'"
+        )
+        await upsert_embeddings(
+            self.db, [("weflow-legacy", "m2")], [[0.0, 1.0, 0.0]], "test-model", "t1",
+        )
+        await self.db.commit()
+
+        monkeypatch.setattr(
+            self.engine, "_delete_bad_embeddings",
+            AsyncMock(side_effect=RuntimeError("注入的删除失败")),
+        )
+        with pytest.raises(RuntimeError, match="注入的删除失败"):
+            await self.engine.warm_vectors(force_full=True)
+        assert self.engine._vec.dimension == 2, "删除失败时旧快照仍在服务"
+        assert self.engine._vec_target_dim == 3
+        assert self.engine._vec_full_retry is True
+
+        # 重试：m1 的坏行版本已被实时替换，删除返回空集，旧条目因此不会被逐出。
+        monkeypatch.setattr(
+            self.engine, "_delete_bad_embeddings", AsyncMock(return_value=set())
+        )
+        await self.engine.warm_vectors()
+
+        assert self.engine._vec.dimension == 3
+        assert set(self.engine._vec_entries) == {("weflow-legacy", "m2")}
+        assert self.engine._matrix.shape == (1, 3), "旧维度条目混入会让快照构造失败"
+        assert self.engine._vec_target_dim is None
+
+    async def test_retrieve_refuses_quarantined_storage_before_snapshot(self, monkeypatch):
+        await self._index([_msg("m1", "周六6点开会有通知")])
+        await self.engine.warm_vectors()
+        assert self.engine._vec_entries
+        self.engine._fts_enabled = False
+        monkeypatch.setattr(self.engine, "_ensure_db_ready", AsyncMock())
+        monkeypatch.setattr(self.engine, "_refresh_vector_cache", AsyncMock())
+        self.engine.storage.quarantine("注入的索引隔离")
+        with pytest.raises(RuntimeError):
+            await self.engine.retrieve("周六6点开会")
+
+
 class TestRagRetrieve(_MemoryEngineBase):
     """混合检索：RRF 融合、会话白名单、拒答门。"""
 

@@ -156,6 +156,29 @@ class AskResult:
     citations: list[dict] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class _VecSnapshot:
+    """一次发布的完整向量缓存；安装只替换引用，绝不原地改字段。
+
+    失败模式：此前条目、矩阵、维度、会话与水位分散在多个字段上逐个赋值，
+    解析失败、取消或矩阵构造抛错时半套状态会留在引擎上——旧矩阵指向已逐出的
+    key，或新条目配旧维度。收进一个不可变对象后，任何失败路径都只丢弃本次
+    构造结果，读者永远看到一个自洽的整包。
+
+    entries 内部字典按约定只读：安装后不再增删，更新一律构造新快照。
+    """
+
+    entries: dict[tuple[str, str], tuple[ChunkRow, np.ndarray]] = field(default_factory=dict)
+    matrix: np.ndarray | None = None
+    keys: tuple[tuple[str, str], ...] = ()
+    chunks: tuple[ChunkRow, ...] = ()
+    sessions: tuple[tuple[str, str], ...] = ()
+    model: str | None = None
+    watermark: str = ""
+    count: int = 0
+    dimension: int | None = None
+
+
 class RagEngine:
     """RAG 检索引擎（rag 插件私有，经模块级单例暴露给路由层）。"""
 
@@ -183,22 +206,22 @@ class RagEngine:
         self._schema_ready = False
         self._schema_lock = asyncio.Lock()
         self._skipped_recheck_cursor: tuple[str, str] | None = None
-        # 向量缓存：created_at 水位增量填充；模型切换/行数回退全量重建
-        self._vec_model: str | None = None
-        self._vec_watermark = ""
-        self._vec_count_seen = 0
+        # 向量缓存：created_at 水位增量填充；模型切换/行数回退全量重建。
+        # 整包快照：条目、矩阵、维度、会话、模型与水位一起安装（见 _VecSnapshot）。
+        self._vec = _VecSnapshot()
         self._vec_full_retry = False
+        # 漂移目标维度：整表重读期间必须沿用已判定的新维度，不能被全表
+        # 旧维度的多数票推翻；跨刷新保留，失败重试也不会丢掉这个依据。
+        self._vec_target_dim: int | None = None
+        # 结算收尾的待安装条目：先局部裁剪，再由 _rebuild_matrix 构造并安装。
+        self._pending_entries: dict[
+            tuple[str, str], tuple[ChunkRow, np.ndarray]
+        ] | None = None
         # 退役状态不可逆；缓存清空或关闭不能恢复未决索引连接。
         self._embed_settle_failed = False
         self._vec_invalidations = 0
         self._vec_applied_invalidations = 0
         self._vec_unsettled_writes = 0
-        self._vec_entries: dict[tuple[str, str], tuple[ChunkRow, np.ndarray]] = {}
-        # 预组 float32 矩阵（缓存变更时重组，ask 路径零转换零拷贝直用）
-        self._matrix: np.ndarray | None = None
-        self._matrix_keys: list[tuple[str, str]] = []
-        self._matrix_chunks: list[ChunkRow] = []
-        self._matrix_sessions: list[tuple[str, str]] = []
         self._refresh_lock = asyncio.Lock()
         # 嵌入降级自愈：before_run 成功前最多踢一次回填，防供应商宕机刷踢
         self._kicked_since_embed_ok = False
@@ -219,6 +242,53 @@ class RagEngine:
     @property
     def _vec_cache_dirty(self) -> bool:
         return self._vec_applied_invalidations != self._vec_invalidations
+
+    # 旧字段名保留为快照视图：读取看到的是同一份已安装快照，任何写入都必须
+    # 整包替换。setter 只为测试与控制路径构造前置状态，不用于逐字段修改。
+
+    @property
+    def _vec_entries(self) -> dict[tuple[str, str], tuple[ChunkRow, np.ndarray]]:
+        return self._vec.entries
+
+    @property
+    def _matrix(self) -> np.ndarray | None:
+        return self._vec.matrix
+
+    @property
+    def _matrix_keys(self) -> list[tuple[str, str]]:
+        return list(self._vec.keys)
+
+    @property
+    def _matrix_chunks(self) -> list[ChunkRow]:
+        return list(self._vec.chunks)
+
+    @property
+    def _matrix_sessions(self) -> list[tuple[str, str]]:
+        return list(self._vec.sessions)
+
+    @property
+    def _vec_model(self) -> str | None:
+        return self._vec.model
+
+    @_vec_model.setter
+    def _vec_model(self, value: str | None) -> None:
+        self._vec = replace(self._vec, model=value)
+
+    @property
+    def _vec_watermark(self) -> str:
+        return self._vec.watermark
+
+    @_vec_watermark.setter
+    def _vec_watermark(self, value: str) -> None:
+        self._vec = replace(self._vec, watermark=value)
+
+    @property
+    def _vec_count_seen(self) -> int:
+        return self._vec.count
+
+    @_vec_count_seen.setter
+    def _vec_count_seen(self, value: int) -> None:
+        self._vec = replace(self._vec, count=value)
 
     @property
     def embed_settlement_failed(self) -> bool:
@@ -837,191 +907,262 @@ class RagEngine:
 
         force_full 只给查询传空水位，未切换模型时成功前保留原水位与计数；模型切换会在读取前清空缓存，切换后失败不保留原缓存内容。删除检测由全表 key 差集承担，失败后必须全量重试，不能退回不会裁剪旧 key 的增量读取。
 
-        维度决策在未切换模型时只看原水位闭区间内的解析行，空批才退回全表；模型切换时用全批，安装始终用全表，避免旧维度左右新批决策或旧行身份漏更新。脏行删除成功后逐出对应缓存，维度漂移仍清空旧缓存，全量读取不再递归。解析与脏行删除成功后才裁剪并重组矩阵，空表同步清空两者并更新水位与计数。矩阵构造失败的一致性不在保证内。
+        维度决策在未切换模型时只看原水位闭区间内的解析行，空批才退回全表；模型切换时用全批，安装始终用全表，避免旧维度左右新批决策或旧行身份漏更新。脏行删除成功后逐出对应缓存；维度漂移先清空缓存再整表重读，已判定的目标维度随重读保留，不会因为全表旧维度占多数而被推翻。解析、读取或构造失败只丢弃本次结果，已安装快照保持可用；模型切换、行数回退与漂移会先发布空快照，这正是它们的语义。空表同步清空缓存与矩阵并更新水位与计数。
         """
 
         async with self._refresh_lock:
             await self._refresh_vector_cache(force_full=force_full)
 
     def _vec_cache_clear(self) -> None:
-        self._vec_entries.clear()
-        self._vec_watermark = ""
-        self._vec_count_seen = 0
-        self._matrix = None
-        self._matrix_keys = []
-        self._matrix_chunks = []
-        self._matrix_sessions = []
+        """清空条目、矩阵、维度与水位，保留模型名与漂移目标维度（若有）。"""
+
+        self._vec = replace(
+            self._vec, entries={}, matrix=None, keys=(), chunks=(), sessions=(),
+            dimension=None, watermark="", count=0,
+        )
+
+    @staticmethod
+    def _build_snapshot(
+        entries: dict[tuple[str, str], tuple[ChunkRow, np.ndarray]], *,
+        model: str | None, watermark: str, count: int,
+    ) -> _VecSnapshot:
+        """在局部构造整包；维度不一致直接抛错，绝不发布半套或形状不齐的矩阵。"""
+
+        keys = tuple(entries)
+        chunks = tuple(entries[key][0] for key in keys)
+        sessions = tuple((chunk.source, chunk.session_id) for chunk in chunks)
+        dims = {entries[key][1].shape[0] for key in keys}
+        if len(dims) > 1:
+            raise ValueError(f"向量维度不一致，拒绝安装：{sorted(dims)}")
+        matrix = (
+            np.asarray([entries[key][1] for key in keys], dtype=np.float32)
+            if keys else None
+        )
+        return _VecSnapshot(
+            entries=entries, matrix=matrix, keys=keys, chunks=chunks,
+            sessions=sessions, model=model, watermark=watermark, count=count,
+            dimension=next(iter(dims)) if dims else None,
+        )
+
+    def _install(self, snapshot: _VecSnapshot) -> None:
+        """单次引用替换；调用方前后都不 await，读者看不到中间态。"""
+
+        self._vec = snapshot
 
     def _rebuild_matrix(self) -> None:
-        """缓存变更后重组 float32 矩阵（ask 路径零转换直接用）。"""
+        """按当前条目（或结算待装条目）重装整包，矩阵构造失败时保持原快照。
 
-        if not self._vec_entries:
-            self._matrix = None
-            self._matrix_keys = []
-            self._matrix_chunks = []
-            self._matrix_sessions = []
-            return
-        keys = list(self._vec_entries.keys())
-        self._matrix_keys = keys
-        self._matrix_chunks = [self._vec_entries[k][0] for k in keys]
-        self._matrix_sessions = [
-            (chunk.source, chunk.session_id) for chunk in self._matrix_chunks
-        ]
-        self._matrix = np.asarray(
-            [self._vec_entries[k][1] for k in keys], dtype=np.float32
-        )
+        只给「条目已在局部裁剪、矩阵需重算」的收尾路径用。构造与校验全部在
+        局部完成后才单次安装；构造抛错时已安装快照不动，由存储隔离兜底。
+        """
+
+        entries = self._pending_entries
+        if entries is None:
+            entries = dict(self._vec.entries)
+        self._install(self._build_snapshot(
+            entries, model=self._vec.model,
+            watermark=self._vec.watermark, count=self._vec.count,
+        ))
 
     async def _refresh_vector_cache(self, *, force_full: bool = False) -> None:
         self._raise_if_retired()
-        # 首个 await 前同时捕获世代与收尾状态，未收尾写入及刷新中的新登记
-        # 不能随旧快照消账；退出时不重读收尾计数。
+        # 首个 await 前捕获世代与收尾状态：本轮开始之后才登记的写入与
+        # 尚未收尾的写入都不能被这一轮消账。只有「改读整表」的重启分支
+        # 才重新捕获——那是一次新的读取，重读前已收尾的写入确实已可见。
         invalidations = self._vec_invalidations
         settled = self._vec_unsettled_writes == 0
-        previous_watermark = self._vec_watermark
         force_full = force_full or self._vec_cache_dirty or self._vec_full_retry
         if force_full:
             # 全量失败后必须整表重试：清缓存可能已使行数回退检测失效，
             # 普通增量读取又不裁剪 key 差集，否则已删内容会静默留在检索中。
             self._vec_full_retry = True
         model = ai_ports.embed_model_name()
-        model_switched = self._vec_model != model
+        model_switched = self._vec.model != model
         if model_switched:
-            logger.info("rag: 嵌入模型切换 %s -> %s，重建向量缓存", self._vec_model, model)
+            logger.info("rag: 嵌入模型切换 %s -> %s，重建向量缓存", self._vec.model, model)
+            self._vec_target_dim = None
             self._vec_cache_clear()
-            self._vec_model = model
+            self._install(replace(self._vec, model=model))
+        previous = self._vec
         await self._ensure_db_ready()
         core = await self._db_factory()
         allowed = await self._allowed_sessions(core, self.settings.group_only, None)
-        raw_rows, max_created, total = await self._read_embedding_snapshot(
-            model, "" if force_full else self._vec_watermark, allowed,
-        )
-        if force_full:
-            # 先记录整表 key 差集，解析与脏行删除成功后才裁剪缓存并重组矩阵；
-            # 解析或脏行删除失败、取消时不能留下已裁剪字典与旧矩阵。
-            fetched_keys = {(r["source"], r["msg_id"]) for r in raw_rows}
-        if not raw_rows:
-            if force_full:
-                # 全表已空：同步清空缓存与矩阵，否则旧向量仍可参与检索。
-                self._vec_entries.clear()
-                self._rebuild_matrix()
-                self._vec_watermark = max_created
-                self._vec_count_seen = total
-                self._vec_full_retry = False
+        watermark = "" if force_full else previous.watermark
+        while True:
+            raw_rows, max_created, total = await self._read_embedding_snapshot(
+                model, watermark, allowed,
+            )
+            if watermark and total < previous.count:
+                # 行数回退：旧水位与旧条目都不再可信，整表重读后只发布一次。
+                force_full = True
+                watermark = ""
+                self._vec_cache_clear()
+                self._install(replace(self._vec, model=model))
+                previous = self._vec
+                invalidations = self._vec_invalidations
+                settled = self._vec_unsettled_writes == 0
+                continue
+            fetched_keys = (
+                {(row["source"], row["msg_id"]) for row in raw_rows}
+                if force_full else None
+            )
+            if not raw_rows:
+                if force_full:
+                    self._install(self._build_snapshot(
+                        {}, model=model, watermark=max_created, count=total,
+                    ))
+                    self._vec_full_retry = False
+                    # 全表已空：旧目标维度没有意义，留着会让冷缓存重新
+                    # 按它删除多数维度的行。
+                    self._vec_target_dim = None
+                if settled:
+                    self._vec_applied_invalidations = max(
+                        self._vec_applied_invalidations, invalidations
+                    )
+                break
+            parsed, bad_rows = await asyncio.to_thread(parse_embedding_rows, raw_rows)
+            entries = {
+                (chunk.source, chunk.msg_id): (chunk, vec) for chunk, vec in parsed
+            }
+            bad_versions = list(bad_rows)
+            drift = False
+            ref_dim: int | None = None
+            if entries:
+                decision = list(entries.values())
+                # 模型切换后原水位属于旧模型，不能界定新模型的数据；否则较早
+                # 的有效向量被排除，较新的脏向量主导维度决策并误删有效行。
+                if force_full and not model_switched and previous.watermark:
+                    recent_keys = {
+                        (row["source"], row["msg_id"]) for row in raw_rows
+                        if row["created_at"] >= previous.watermark
+                    }
+                    decision = [
+                        pair for key, pair in entries.items() if key in recent_keys
+                    ] or decision
+                batch_dims = {vec.shape[0] for _, vec in decision}
+                # 决策维度可能来自上一轮漂移留下的目标：它只用来决定留下哪些
+                # 行，绝不能用来决定继承哪些已安装条目（见下方 base 的过滤）。
+                decision_dim = (
+                    self._vec_target_dim if self._vec_target_dim is not None
+                    else previous.dimension
+                )
+                if decision_dim is None:
+                    if len(batch_dims) == 1:
+                        ref_dim = next(iter(batch_dims))
+                    else:
+                        counts: dict[int, int] = {}
+                        for _, vec in decision:
+                            counts[vec.shape[0]] = counts.get(vec.shape[0], 0) + 1
+                        ref_dim = max(
+                            counts, key=lambda dimension: (counts[dimension], dimension)
+                        )
+                elif batch_dims == {decision_dim}:
+                    ref_dim = decision_dim
+                elif len(batch_dims) == 1:
+                    logger.warning(
+                        "rag: 向量维度漂移（缓存 %d 维 -> 批内 %d 维，模型名未变），"
+                        "整表重建缓存；旧行由回填按当前维度重嵌入",
+                        decision_dim, next(iter(batch_dims)),
+                    )
+                    ref_dim = next(iter(batch_dims))
+                    drift = True
+                else:
+                    ref_dim = decision_dim
+                row_versions = {
+                    (row["source"], row["msg_id"]): (
+                        row["source"], row["msg_id"], row["model"],
+                        row["created_at"], row["embedding"]
+                    )
+                    for row in raw_rows
+                }
+                kept: dict[tuple[str, str], tuple[ChunkRow, np.ndarray]] = {}
+                for key, (chunk, vec) in entries.items():
+                    if vec.shape[0] == ref_dim:
+                        kept[key] = (chunk, vec)
+                    else:
+                        bad_versions.append(row_versions[key])
+                entries = kept
+            if drift:
+                # 漂移后旧缓存整体不可信。增量读到漂移时改读整表并重新捕获
+                # 世代；已是整表读取时本批就是全表，直接以本批为基线——
+                # 把旧维度条目混进来会让快照构造直接失败。
+                # 目标维度必须带过去：整表里旧维度行通常占多数，重新按多数票
+                # 决策会把刚生成的新维度行当坏行删掉，正好反向。
+                self._vec_target_dim = ref_dim
+                base: dict[tuple[str, str], tuple[ChunkRow, np.ndarray]] = {}
+                if not force_full:
+                    self._vec_cache_clear()
+                    self._install(replace(self._vec, model=model))
+                    previous = self._vec
+                    force_full = True
+                    watermark = ""
+                    # 改读整表是这一轮临时决定的：重读失败时缓存已被清空，
+                    # 若只改局部参数，下一次默认刷新会以增量口径进入空表分支，
+                    # 跳过目标维度清理，残留的旧目标维度会让之后整表读取按旧
+                    # 维度判多数并删除新维度行。
+                    self._vec_full_retry = True
+                    invalidations = self._vec_invalidations
+                    settled = self._vec_unsettled_writes == 0
+                    continue
+            else:
+                # 以已安装条目为基线做合并：整表读取同样只「裁剪 + 覆盖」，
+                # 不重建未变化的行——锁外解析期间被同秒重嵌入的行必须保留
+                # 原条目，否则会被旧快照的读结果覆盖成旧的坏向量。
+                # 基线只收与本轮决策维度一致的条目：删除阶段失败会把旧快照
+                # 与目标维度一起留下，重试时漂移判定为假，继承旧维度条目就会
+                # 与批内新维度混装，快照构造抛维度不一致并在每次重试复现。
+                base = {
+                    key: value for key, value in previous.entries.items()
+                    if ref_dim is None or value[1].shape[0] == ref_dim
+                }
+            installed = {
+                key: value for key, value in base.items()
+                if fetched_keys is None or key in fetched_keys
+            }
+            installed.update(entries)
+            if bad_versions:
+                # 删除失败或取消时不要在这里猜哪些键已经落库：异常交给
+                # RagStorage 的结算任务，它按已提交版本精确逐出（见 confirm_versions），
+                # 无法确认时隔离整条连接，检索侧的 require_usable 会拒绝服务。
+                deleted_keys = await self._delete_bad_embeddings(bad_versions)
+                # 只逐出实际删除的 key；被实时替换的行保留在旧快照里，
+                # 靠 >= 增量拾取新值，不被旧快照提前逐出。
+                for key in deleted_keys:
+                    installed.pop(key, None)
+            try:
+                snapshot = self._build_snapshot(
+                    installed, model=model, watermark=max_created, count=total,
+                )
+            except BaseException:
+                if bad_versions:
+                    # 本批提交过删除：旧快照可能仍含已删键，宁可先不服务，
+                    # 保留模型与重试依据，等下一次整表重读。
+                    self._install(_VecSnapshot(
+                        model=model, watermark=previous.watermark, count=previous.count,
+                    ))
+                    self._vec_full_retry = True
+                raise
+            self._install(snapshot)
+            self._vec_full_retry = False
+            self._vec_target_dim = None
             if settled:
                 self._vec_applied_invalidations = max(
                     self._vec_applied_invalidations, invalidations
                 )
-            return
-        entries, bad_rows = await asyncio.to_thread(parse_embedding_rows, raw_rows)
-        # 维度对账：同模型名下供应商原地换维度或历史脏行会让
-        # float32 矩阵重组抛 inhomogeneous shape、/api/rag/ask 持续 500 直到
-        # 人工清表。以现有缓存维度为基准（无缓存取批内多数维度），不一致的
-        # 行按脏行同款删除（回填反连接重嵌入，产出当前模型维度，全表收敛）；
-        # 批内自洽但与缓存基准整体不同 = 供应商全局换维度，视同模型切换
-        # 整表重建。不一致向量绝不进矩阵。
-        full_rebuild = False
-        if entries:
-            decision_entries = entries
-            # 模型切换后原水位属于旧模型，不能界定新模型的数据；否则较早
-            # 的有效向量被排除，较新的脏向量主导维度决策并误删有效行。
-            if force_full and not model_switched and previous_watermark:
-                recent_keys = {
-                    (row["source"], row["msg_id"]) for row in raw_rows
-                    if row["created_at"] >= previous_watermark
-                }
-                decision_entries = [
-                    (chunk, vec) for chunk, vec in entries
-                    if (chunk.source, chunk.msg_id) in recent_keys
-                ] or entries
-            batch_dims = {vec.shape[0] for _, vec in decision_entries}
-            cached_dim = (
-                next(iter(self._vec_entries.values()))[1].shape[0]
-                if self._vec_entries
-                else None
-            )
-            if cached_dim is None:
-                if len(batch_dims) == 1:
-                    ref_dim = next(iter(batch_dims))
-                else:
-                    counts: dict[int, int] = {}
-                    for _, vec in decision_entries:
-                        counts[vec.shape[0]] = counts.get(vec.shape[0], 0) + 1
-                    ref_dim = max(
-                        counts, key=lambda dimension: (counts[dimension], dimension)
-                    )
-            elif batch_dims == {cached_dim}:
-                ref_dim = cached_dim
-            elif len(batch_dims) == 1:
-                logger.warning(
-                    "rag: 向量维度漂移（缓存 %d 维 -> 批内 %d 维，模型名未变），"
-                    "整表重建缓存；旧行由回填按当前维度重嵌入",
-                    cached_dim, next(iter(batch_dims)),
-                )
-                ref_dim = next(iter(batch_dims))
-                full_rebuild = True
-            else:
-                ref_dim = cached_dim
-            row_versions = {
-                (row["source"], row["msg_id"]): (
-                    row["source"], row["msg_id"], row["model"],
-                    row["created_at"], row["embedding"]
-                )
-                for row in raw_rows
-            }
-            kept: list[tuple[ChunkRow, np.ndarray]] = []
-            for chunk, vec in entries:
-                if vec.shape[0] == ref_dim:
-                    kept.append((chunk, vec))
-                else:
-                    bad_rows.append(row_versions[(chunk.source, chunk.msg_id)])
-            entries = kept
-        if bad_rows:
-            deleted_keys = await self._delete_bad_embeddings(bad_rows)
-            # 只逐出实际删除的 key，且到矩阵重组之间不再 await，保证删除失败
-            # 或取消且版本仍在库中时保留原缓存与矩阵；异常收尾由清理方法
-            # 回读已提交版本，逐出消失版本并重组矩阵。坏 key 仍在 fetched_keys 中，
-            # 仅差集裁剪会让已删除向量继续检索，补行抵消计数回退也不会自愈。
-            # 被实时替换的行保留缓存；同模型同水位替换靠 >= 增量拾取，
-            # 换模型时清缓存重读，不能被旧快照提前逐出或删除新行。
-            for key in deleted_keys:
-                self._vec_entries.pop(key, None)
-        if full_rebuild:
-            # 已删的旧维度 key 仍在 fetched_keys，差集裁剪不会逐出其缓存；
-            # 删除成功后必须清缓存，否则新旧维度混装会让矩阵重组报形状不齐。
-            self._vec_cache_clear()
-        if force_full:
-            for key in list(self._vec_entries):
-                if key not in fetched_keys:
-                    del self._vec_entries[key]
-        for chunk, vec in entries:
-            self._vec_entries[(chunk.source, chunk.msg_id)] = (chunk, vec)
-        self._rebuild_matrix()
-        self._vec_watermark = max_created
-        self._vec_count_seen = total
-        if force_full:
-            self._vec_full_retry = False
-        if full_rebuild and not force_full:
-            # 增量漂移才再拉全表，把水位之前的当前维度行收进缓存；全量读取
-            # 已安装全批，再递归会让原水位边界丢失，旧维度重新左右决策。
-            self._vec_watermark = ""
-            await self._refresh_vector_cache()
-        # 递归重建可能已确认更新的世代，外层不能把确认计数倒退。
-        if settled:
-            self._vec_applied_invalidations = max(
-                self._vec_applied_invalidations, invalidations
-            )
+            break
 
     async def _read_embedding_snapshot(
         self, model: str, watermark: str, allowed_sessions: set[tuple[str, str]],
     ) -> tuple[list[dict], str, int]:
-        """索引锁只保护快照读取，解析与缓存安装不持有连接视图。"""
+        """索引锁只保护快照读取，解析与缓存安装不持有连接视图。
+
+        行数回退不在这里就地改缓存：调用方比较总数后改读整表，避免一次刷新
+        出现两个可见状态。
+        """
         assert self.storage is not None
         async with self.storage.read() as index:
             row = await fetch_one(index, "SELECT COUNT(*) AS c FROM rag_chunk_embeddings")
             total = int(row["c"]) if row is not None else 0
-            if watermark and total < self._vec_count_seen:
-                self._vec_cache_clear()
-                watermark = ""
             rows, max_created = await fetch_new_embeddings(index, model, watermark, allowed_sessions)
         return rows, max_created, total
 
@@ -1045,10 +1186,18 @@ class RagEngine:
                     raise RuntimeError("坏向量版本查询未返回计数")
                 if count["c"] == 0:
                     gone.add((row[0], row[1]))
-            for key in gone:
-                self._vec_entries.pop(key, None)
             if gone:
-                self._rebuild_matrix()
+                # 收尾同样整包安装：先在局部裁剪，再由 _rebuild_matrix 构造后
+                # 单次安装；构造失败（例如内存不足）时已安装快照不动，
+                # 由存储隔离兜底，不会留下「条目已换、矩阵未换」的半套状态。
+                self._pending_entries = {
+                    key: value for key, value in self._vec.entries.items()
+                    if key not in gone
+                }
+                try:
+                    self._rebuild_matrix()
+                finally:
+                    self._pending_entries = None
 
         try:
             async with self.storage.transaction(on_failure=confirm_versions) as index:
@@ -1110,8 +1259,13 @@ class RagEngine:
                 assert self.storage is not None
                 async with self.storage.read() as index:
                     fts_rows = await fts_search(index, cleaned, self.settings.fts_limit, allowed)
+        # 作用域读取与本轮快照之间可能发生隔离：先复查存储可用性再捕获快照，
+        # 否则会把隔离前建立的缓存继续用于检索。
+        if self.storage is not None:
+            self.storage.require_usable()
+        snapshot = self._vec
         if (
-            not self._vec_entries
+            not snapshot.entries
             and not self._stale_warned
             and self.settings.backfill_days == 0
         ):
@@ -1121,22 +1275,22 @@ class RagEngine:
                 ai_ports.embed_model_name(),
             )
             self._stale_warned = True
-        if self._vec_entries:
+        if snapshot.entries:
             self._stale_warned = False
         # 向量腿：预组 float32 矩阵上做作用域/收窄过滤（会话元组判定，
         # 跨源撞名安全；缓存填充时已按白名单过滤，这里再按查询参数收窄）
         vec_hits: list[tuple[ChunkRow, float]] = []
-        if q_vec is not None and self._matrix is not None and self._matrix_keys:
+        if q_vec is not None and snapshot.matrix is not None and snapshot.keys:
             idxs = [
-                i for i, sess in enumerate(self._matrix_sessions) if sess in allowed
+                i for i, sess in enumerate(snapshot.sessions) if sess in allowed
             ]
             if idxs:
                 mats = (
-                    self._matrix[idxs]
-                    if len(idxs) != len(self._matrix_keys)
-                    else self._matrix
+                    snapshot.matrix[idxs]
+                    if len(idxs) != len(snapshot.keys)
+                    else snapshot.matrix
                 )
-                chunks = [self._matrix_chunks[i] for i in idxs]
+                chunks = [snapshot.chunks[i] for i in idxs]
                 for idx, sim in ai_ports.top_k_similar(
                     q_vec, mats, self.settings.top_k, _VEC_MIN_COS
                 ):
