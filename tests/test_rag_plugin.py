@@ -7665,11 +7665,17 @@ class TestRagIndexWriteSettlement(_MemoryEngineBase):
                 label="RAG 遗留任务回收", timeout=5,
             )
         assert not write_db.in_transaction
-        assert await fetch_one(
+        row = await fetch_one(
             reader,
             "SELECT content FROM rag_chunks WHERE source = ? AND msg_id = ?",
             self.key,
-        ) is not None
+        )
+        assert row is not None and row["content"] == "场地取消", "改写确实已提交"
+        assert await fetch_one(
+            reader,
+            "SELECT 1 FROM rag_chunk_embeddings WHERE source = ? AND msg_id = ?",
+            self.key,
+        ) is None, "旧向量确实已删除"
         assert self.engine._vec_full_retry, "删除可能已提交，义务不得随异常丢掉"
 
     @pytest.mark.parametrize("path", ["payload-clear", "gc"])
