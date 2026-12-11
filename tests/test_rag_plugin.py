@@ -7026,6 +7026,9 @@ class TestRagIndexWriteSettlement(_MemoryEngineBase):
 
         monkeypatch.setattr(rag_engine, "upsert_chunks", paused_upsert)
         monkeypatch.setattr(rag_engine, "parse_embedding_rows", paused_parse)
+        # 水位退到目标行之前：让暂停中的读取真的覆盖目标行，否则「缓存仍是旧行」
+        # 的断言恒真。
+        self.engine._vec_watermark = "t0"
         writer = asyncio.create_task(self.engine._persist_chunks(
             [self.updated], [], [], "test-model"
         ))
@@ -7059,9 +7062,6 @@ class TestRagIndexWriteSettlement(_MemoryEngineBase):
             await _bounded_cleanup(
                 asyncio.gather(*tasks, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
             )
-
-
-
 
     async def test_failed_full_refresh_retries_without_chunk_write(self, monkeypatch):
         """全量解析失败后没有新写入也必须全量重试，否则已删向量仍留在检索中。"""
@@ -7203,6 +7203,79 @@ class TestRagIndexWriteSettlement(_MemoryEngineBase):
         hits = await asyncio.wait_for(self.engine.retrieve(self.first.content), timeout=5)
         assert hits
         assert hits[0].chunk == self.updated
+
+    async def test_payload_clear_during_refresh_keeps_full_obligation(self, monkeypatch):
+        """刷新读取期间登记的删除义务不能被这次安装清掉。
+
+        失败模式：增量读取已经拿到行，解析与安装之前另一单元清掉载荷并补一条新
+        向量把总数补平。这次安装若无条件清标记，下一轮既不发现行数回退也没有整
+        表义务，已删向量继续占满召回窗口。
+        """
+        from unittest.mock import Mock  # noqa: F401
+
+        from briefdesk.plugins.rag.db import upsert_chunks, upsert_embeddings
+
+        read_started = asyncio.Event()
+        release_read = asyncio.Event()
+        real_read = self.engine._read_embedding_snapshot
+
+        async def paused_read(model, watermark, allowed_sessions):
+            rows = await real_read(model, watermark, allowed_sessions)
+            read_started.set()
+            await asyncio.wait_for(release_read.wait(), timeout=5)
+            return rows
+
+        monkeypatch.setattr(self.engine, "_read_embedding_snapshot", paused_read)
+        refresh = asyncio.create_task(self.engine.warm_vectors())
+        try:
+            await asyncio.wait_for(read_started.wait(), timeout=5)
+            await self.engine._delete_pending_indexes([self.key])
+            newcomer = replace(self.first, msg_id="newcomer")
+            await upsert_chunks(self.db, [newcomer])
+            await upsert_embeddings(
+                self.db, [(newcomer.source, newcomer.msg_id)], [[0.0, 1.0]],
+                "test-model", "t3",
+            )
+            await self.db.commit()
+            release_read.set()
+            await asyncio.wait_for(refresh, timeout=5)
+        finally:
+            release_read.set()
+            refresh.cancel()
+            await _bounded_cleanup(
+                asyncio.gather(refresh, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
+            )
+        assert self.engine._vec_full_retry, "读取期间登记的删除义务必须留给下一轮"
+        await asyncio.wait_for(self.engine.warm_vectors(), timeout=5)
+        assert self.key not in self.engine._vec_entries
+        assert ("weflow-legacy", "newcomer") in self.engine._vec_entries
+
+    async def test_stale_model_write_requires_full_refresh(self):
+        """换模型后才落地的旧模型批次必须登记整表重读。
+
+        失败模式：同一个键只有一行向量，这次写入顶掉了当前模型的那一行；命中
+        回读只核对 chunk，看不出向量已经换了模型，缓存会继续用它打分。
+        """
+        from unittest.mock import Mock
+
+        assert not await asyncio.wait_for(self.engine._persist_chunks(
+            [self.updated], [], [], "test-model"
+        ), timeout=5)
+        assert not self.engine._vec_full_retry, "身份更新不该登记整表重读"
+
+        # 把「时间已落后」这条排除掉：夹具用的是占位时长，真实时间戳一律排在
+        # 它们之后会被误判成校时回退。改写成真实格式的旧时间再退水位。
+        await self.db.execute(
+            "UPDATE rag_chunk_embeddings SET created_at = '2020-01-01T00:00:00+00:00'"
+        )
+        await self.db.commit()
+        self.engine._vec_watermark = "2020-01-01T00:00:00+00:00"
+
+        self.provider.embed_model_name = Mock(return_value="next-model")
+        assert await asyncio.wait_for(self.engine._persist_chunks(
+            [self.first], [self.key], [[1.0, 0.0]], "test-model"
+        ), timeout=5)
+        assert self.engine._vec_full_retry, "跨模型覆盖同一个键必须整表重读"
 
 
 

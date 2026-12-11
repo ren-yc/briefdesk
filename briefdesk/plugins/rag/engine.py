@@ -213,9 +213,13 @@ class RagEngine:
         # 整包快照：条目、矩阵、维度、会话、模型与水位一起安装（见 _VecSnapshot）。
         self._vec = _VecSnapshot()
         # 整表重读义务：全量读取失败、刷新中途改读整表、清空载荷（删除不产生
-        # 新行，水位与行数都看不出它）、写入时间早于水位（校时回退）都登记它，
-        # 只由成功的全量读取或 teardown 清除。
+        # 新行，水位与行数都看不出它）、写入时间早于已提交最大版本（校时回退
+        # 或并发发布更高水位）、跨模型覆盖同一个键，都登记它。
         self._vec_full_retry = False
+        # 登记序号：刷新只能清掉自己在读取开始前就看到的义务。读取期间新登记的
+        # 义务必须留给下一轮——删除与早时间戳写入不会产生可见的新行，被吞一次
+        # 就永久留在缓存里。
+        self._vec_full_obligation = 0
         # 已提交路由的世代：只在有 chunk 真的换了会话且事务提交成功后前进。
         # 路由迁移不产生新的向量行、不动 created_at 水位，缓存里的会话裁剪
         # 因此无法自己发现它；没有这个信号，刚迁入的消息在新会话里一直问不出。
@@ -292,6 +296,18 @@ class RagEngine:
     @_vec_count_seen.setter
     def _vec_count_seen(self, value: int) -> None:
         self._vec = replace(self._vec, count=value)
+
+    def _require_full_refresh(self) -> None:
+        """登记整表重读义务；只有覆盖了本次登记的成功全量读取才能清除。"""
+
+        self._vec_full_obligation += 1
+        self._vec_full_retry = True
+
+    def _confirm_full_refresh(self, obligation: int) -> None:
+        """清除本轮全量读取开始前已存在的义务；读取期间的新登记留给下一轮。"""
+
+        if self._vec_full_obligation == obligation:
+            self._vec_full_retry = False
 
     @property
     def embed_settlement_failed(self) -> bool:
@@ -399,6 +415,8 @@ class RagEngine:
         moved = False
         route_checked = False
         dropped: list[tuple[str, str]] = []
+        stale_stamp = False
+        stale_model = False
         stamp = datetime.now(UTC).isoformat(timespec="seconds")
         try:
             async with self.storage.transaction() as index:
@@ -442,6 +460,16 @@ class RagEngine:
                     await upsert_embeddings(
                         index, emb_items, emb_vecs, model, stamp,
                     )
+                    # 判断这一批是否落在增量区间之外：增量读取按 `created_at`
+                    # 取行，只要库里已有更晚的版本（并发发布更高水位），或者
+                    # 已安装水位本身更高（校时回退），这批写入就永远读不到。
+                    newest_row = await fetch_one(
+                        index,
+                        "SELECT MAX(created_at) AS newest FROM rag_chunk_embeddings",
+                    )
+                    newest = (newest_row["newest"] or "") if newest_row is not None else ""
+                    stale_stamp = stamp < max(newest, self._vec.watermark)
+                    stale_model = model != ai_ports.embed_model_name()
         except BaseException:
             # 提交可能已落地而等待被取消（结算确认整批已提交后仍重抛取消），
             # 事务体里的 moved 既不可信也不完整。只有「确实改过路由」或「还没
@@ -450,6 +478,10 @@ class RagEngine:
             # 整批回滚不该触发整表重读。
             if not route_checked or moved:
                 self._route_epoch += 1
+            if dropped or unindexable_chunk_keys or emb_items:
+                # 删除与向量写入可能都已落地：这两类改动不产生可见的新行，
+                # 靠后续增量读取补不回来，取消也要按「可能已提交」登记。
+                self._require_full_refresh()
             raise
         if moved:
             # 事务已提交：现在推进路由世代，让下一次检索整表重读会话裁剪。
@@ -459,11 +491,13 @@ class RagEngine:
             # 出这次删除，增量读取也永远看不到删除的行。缓存留着这些已删向量
             # 的候选会占满召回窗口——回读把它们剔除后不再补召回，正确候选就被
             # 挤掉了。交给下一次刷新整表重读收口。
-            self._vec_full_retry = True
-        if emb_items and stamp < self._vec.watermark:
-            # 系统校时回退：本批向量行的时间早于缓存水位，增量读取永远取不到
-            # 它们，只能靠整表重读。
-            self._vec_full_retry = True
+            self._require_full_refresh()
+        if emb_items and stale_stamp:
+            self._require_full_refresh()
+        if emb_items and stale_model:
+            # 换模型的批次晚到：同一个键只有一行向量，这次覆盖会顶掉当前模型
+            # 的那一行，而命中回读只核对 chunk，看不出向量已经换了模型。
+            self._require_full_refresh()
         acknowledged = [*emb_items, *dropped]
         if acknowledged and self._journal is not None:
             try:
@@ -519,7 +553,7 @@ class RagEngine:
             await clear_index_payloads(index, keys)
         # 载荷已清、向量行已删，键却还在：缓存留着这些键的旧向量会占满召回
         # 窗口。删除不产生新行，水位与行数都看不出它，只能靠整表重读收口。
-        self._vec_full_retry = True
+        self._require_full_refresh()
 
     async def recover_pending(self) -> None:
         """恢复待办键时一律重嵌入：旧向量无法证明与当前正文同版本。"""
@@ -870,6 +904,8 @@ class RagEngine:
             cleared += len(dirty)
         if cleared:
             logger.warning("rag: 回填清空不可索引的历史 chunk %d 行", cleared)
+            # 这些行已删掉正文与向量行，缓存里的旧向量同样需要整表重读剔除。
+            self._require_full_refresh()
 
     async def maintenance_gc(self) -> int:
         """先在核心锁内取宿主事实，再获取索引锁完成同事务对账。"""
@@ -883,6 +919,10 @@ class RagEngine:
             async with self.storage.transaction() as index:
                 self._raise_if_retired()
                 removed = await gc_orphans(index, raw_keys)
+        if removed:
+            # 孤儿行被删掉的向量不会再出现在任何增量读取里：宿主消失的键不会
+            # 有新版本推着水位前进，只能靠整表重读把缓存里的旧候选剔掉。
+            self._require_full_refresh()
         recovered = 0
         checked = 0
         while checked < _SKIPPED_RECHECK_BUDGET:
@@ -1001,6 +1041,9 @@ class RagEngine:
         # 一律按命中键回读当前行（见 retrieve）。新增或替换的向量由 created_at
         # 水位增量拾取；删除、校时回退与全量读取失败都由整表重读义务兜住，
         # 因此没有「写入即作废」的标志。
+        # 首个 await 之前记下义务序号：本轮读取期间新登记的删除与早时间戳写入
+        # 必须留给下一轮，不能被这次安装顺手清掉。
+        obligation = self._vec_full_obligation
         force_full = force_full or self._vec_full_retry
         if self._vec.route_epoch != self._route_epoch:
             # 缓存里的会话裁剪来自旧的已提交路由。增量读取按 created_at 水位取行，
@@ -1045,7 +1088,7 @@ class RagEngine:
                     self._install(replace(self._build_snapshot(
                         {}, model=model, watermark=max_created, count=total,
                     ), route_epoch=route_epoch))
-                    self._vec_full_retry = False
+                    self._confirm_full_refresh(obligation)
                     # 全表已空：旧目标维度没有意义，留着会让冷缓存重新
                     # 按它删除多数维度的行。
                     self._vec_target_dim = None
@@ -1171,7 +1214,7 @@ class RagEngine:
                     self._vec_full_retry = True
                 raise
             self._install(replace(snapshot, route_epoch=route_epoch))
-            self._vec_full_retry = False
+            self._confirm_full_refresh(obligation)
             self._vec_target_dim = None
             break
 
