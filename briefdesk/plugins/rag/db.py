@@ -173,6 +173,7 @@ async def set_meta(db: aiosqlite.Connection, key: str, value: str) -> None:
     await cursor.close()
 
 
+
 # ---------------------------------------------------------------- skipped --
 
 
@@ -274,9 +275,29 @@ async def fetch_routes(
     }
 
 
+async def fetch_chunks_by_keys(
+    db: aiosqlite.Connection, keys: list[tuple[str, str]],
+) -> dict[tuple[str, str], ChunkRow]:
+    """按 key 批量读当前已提交 chunk；库中没有的键不出现在结果里。
+
+    检索缓存保留的是打分所需的路由与向量，身份与正文会在命中后回读：身份更新
+    与消息迁移都不产生新的向量行，缓存副本无法证明自己仍与库一致。缺行即视为
+    证据已消失，调用方不得再用缓存里的旧值作答。
+    """
+
+    if not keys:
+        return {}
+    ordered = sorted(set(keys))
+    rows = await fetch_all(
+        db,
+        "SELECT * FROM rag_chunks WHERE (source, msg_id) IN (SELECT "
+        "json_extract(value,'$[0]'), json_extract(value,'$[1]') FROM json_each(?))",
+        [json.dumps([list(key) for key in ordered])],
+    )
+    return {(row["source"], row["msg_id"]): chunk_from_row(row) for row in rows}
+
+
 # ------------------------------------------------------------------- FTS --
-
-
 def _fts_ddl(tokenizer: str) -> str:
     return (
         "CREATE VIRTUAL TABLE IF NOT EXISTS rag_fts USING fts5("

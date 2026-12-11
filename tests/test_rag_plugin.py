@@ -3568,6 +3568,228 @@ class TestRagVectorSnapshot(_MemoryEngineBase):
             await self.engine.retrieve("周六6点开会")
 
 
+class TestRagReadSideIdentity(_MemoryEngineBase):
+    """检索命中一律按当前已提交行回填身份、正文与路由。
+
+    失败模式：缓存条目里存着整行快照，而身份更新（发送者、群名、发送者 ID）
+    与消息迁移都不会产生新的向量行，水位增量永远看不到它们。若把缓存行直接
+    当证据，旧姓名会随证据出站给模型，已迁出会话的消息还会从旧会话被答出来，
+    库里没有任何地方能证明这条归属。
+    """
+
+    async def _seed(self, row, vector):
+        from briefdesk.plugins.rag.db import upsert_chunks, upsert_embeddings
+
+        await self.engine.prepare()
+        # 陪衬行把水位推到目标行之后：否则增量读取会顺带重读目标行，
+        # 身份或路由的陈旧问题被掩盖，守卫就测不到读侧回填。
+        decoy = replace(
+            row, msg_id="decoy", content="无关内容", msg_time=1700000001,
+            sender_name="陪衬", sender_id="decoy-identity",
+        )
+        await upsert_chunks(self.db, [row, decoy])
+        await upsert_embeddings(
+            self.db, [(row.source, row.msg_id)], [vector], "test-model", "t0",
+        )
+        await upsert_embeddings(
+            self.db, [(decoy.source, decoy.msg_id)], [[0.0, 1.0]], "test-model", "t1",
+        )
+        await self.db.commit()
+        await self.engine.warm_vectors()
+        assert self.engine._vec_watermark == "t1"
+
+    @staticmethod
+    def _row(msg_id="m1", **overrides):
+        from dataclasses import replace
+
+        from briefdesk.plugins.rag.db import ChunkRow
+
+        base = ChunkRow(
+            source="weflow-legacy", msg_id=msg_id, session_id="s1", group_name="旧群",
+            sender_name="旧成员", msg_time=1700000000, content="虚构活动安排",
+            item_id="", sender_id="old-identity",
+        )
+        return replace(base, **overrides)
+
+    async def test_hit_identity_and_order_come_from_current_row(self):
+        from dataclasses import replace
+
+        row = self._row()
+        await self._seed(row, [1.0, 0.0])
+        # 直接改库：身份与时间更新不产生新的嵌入行，缓存水位也不会前进
+        await self.db.execute(
+            "UPDATE rag_chunks SET group_name='新群', sender_name='新成员', "
+            "sender_id='new-identity', msg_time=1700009999 "
+            "WHERE source='weflow-legacy' AND msg_id='m1'"
+        )
+        await self.db.commit()
+
+        hits = await self.engine.retrieve("虚构活动")
+        assert hits, "缓存里有向量就必须仍能命中"
+        assert hits[0].chunk == replace(
+            row, group_name="新群", sender_name="新成员",
+            sender_id="new-identity", msg_time=1700009999,
+        ), "证据身份与排序时间必须来自当前行，不能来自缓存快照"
+
+    async def test_deleted_row_cannot_be_answered_from_cached_vector(self):
+        await self._seed(self._row(), [1.0, 0.0])
+        # chunk 已删、嵌入行残留：缓存仍持该键的向量，但它已没有可引用的证据
+        await self.db.execute(
+            "DELETE FROM rag_chunks WHERE source='weflow-legacy' AND msg_id='m1'"
+        )
+        await self.db.commit()
+
+        assert await self.engine.retrieve("虚构活动") is None
+
+    async def test_route_move_stops_answering_from_old_scope(self):
+        from briefdesk.plugins.rag.db import upsert_chunks
+
+        await _seed_session(self.core_db, "weflow-legacy", "s2", enabled=1, is_group=1)
+        await self._seed(self._row(), [1.0, 0.0])
+        # 实时重处理把消息迁到 s2；嵌入行不变，缓存路由仍是 s1
+        await upsert_chunks(self.db, [self._row(session_id="s2")])
+        await self.db.commit()
+
+        assert await self.engine.retrieve("虚构活动", session_id="s1") is None, (
+            "已迁出旧会话的消息不得再从旧会话被答出来"
+        )
+        hits = await self.engine.retrieve("虚构活动", session_id="s2")
+        assert hits and hits[0].chunk.session_id == "s2"
+
+    async def test_route_move_heals_new_scope_without_old_scope_query(self):
+        """迁入的新会话必须自己问得出，不能等旧会话查询或维护预热搭顺风车。
+
+        夹具直接改库再推进世代，等价于一次已提交的路由迁移；不走
+        `_persist_chunks` 是为了不依赖它当前还会登记的失效世代——那套登记
+        正是后续要删掉的东西，用它会把这个守卫变成它的陪衬。
+        """
+
+        await _seed_session(self.core_db, "weflow-legacy", "s2", enabled=1, is_group=1)
+        await self._seed(self._row(), [1.0, 0.0])
+        await self.db.execute(
+            "UPDATE rag_chunks SET session_id='s2' "
+            "WHERE source='weflow-legacy' AND msg_id='m1'"
+        )
+        await self.db.commit()
+        self.engine._route_epoch += 1
+
+        hits = await self.engine.retrieve("虚构活动", session_id="s2")
+        assert hits and hits[0].chunk.session_id == "s2"
+
+    async def test_route_move_after_refresh_is_caught_before_scoring(self, monkeypatch):
+        """刷新之后、打分之前提交的路由迁移也必须被拦住，否则新会话这一轮问不出。"""
+
+        await _seed_session(self.core_db, "weflow-legacy", "s2", enabled=1, is_group=1)
+        await self._seed(self._row(), [1.0, 0.0])
+        real_refresh = self.engine._refresh_vector_cache
+        moves: list[int] = []
+
+        async def move_once_after_refresh(**kwargs):
+            await real_refresh(**kwargs)
+            if not moves:
+                moves.append(1)
+                await self.db.execute(
+                    "UPDATE rag_chunks SET session_id='s2' "
+                    "WHERE source='weflow-legacy' AND msg_id='m1'"
+                )
+                await self.db.commit()
+                self.engine._route_epoch += 1
+
+        monkeypatch.setattr(self.engine, "_refresh_vector_cache", move_once_after_refresh)
+        hits = await self.engine.retrieve("虚构活动", session_id="s2")
+        assert hits and hits[0].chunk.session_id == "s2"
+
+    async def test_engine_route_write_advances_route_epoch(self):
+        """真正的写入路径要在提交后推进世代，否则新会话永远等不到重读。"""
+
+        await _seed_session(self.core_db, "weflow-legacy", "s2", enabled=1, is_group=1)
+        await self._seed(self._row(), [1.0, 0.0])
+        before = self.engine._vec.route_epoch
+        assert not await self.engine._persist_chunks(
+            [self._row(session_id="s2")], [], [], "test-model"
+        )
+        assert self.engine._route_epoch == before + 1
+
+    async def test_identity_only_write_keeps_route_epoch(self):
+        """只改身份的写入不能让检索整表重读：身份由命中回读负责。"""
+
+        await self._seed(self._row(), [1.0, 0.0])
+        assert not await self.engine._persist_chunks(
+            [self._row(sender_name="新成员", sender_id="new-identity")],
+            [], [], "test-model",
+        )
+        assert self.engine._route_epoch == self.engine._vec.route_epoch
+
+        hits = await self.engine.retrieve("虚构活动")
+        assert hits and hits[0].chunk.sender_name == "新成员"
+
+    async def test_fts_hit_moving_out_of_scope_mid_retry_is_not_answered(
+        self, monkeypatch
+    ):
+        """关键词腿没有缓存路由可比，白名单只能按回读的当前行复核。"""
+
+        from briefdesk.plugins.rag.db import ensure_fts, sync_fts, upsert_chunks
+
+        await _seed_session(self.core_db, "weflow-legacy", "s2", enabled=1, is_group=1)
+        self.engine._fts_enabled = True
+        vector_row = self._row()
+        fts_only = replace(vector_row, msg_id="m2", content="虚构活动安排见附件")
+        await self._seed(vector_row, [1.0, 0.0])
+        await upsert_chunks(self.db, [fts_only])
+        await ensure_fts(self.db)
+        await sync_fts(self.db, [vector_row, fts_only])
+        await self.db.commit()
+        # A 的路由先迁出：首轮命中必然因缓存路由过期进入重试
+        await self.db.execute(
+            "UPDATE rag_chunks SET session_id='s2' "
+            "WHERE source='weflow-legacy' AND msg_id='m1'"
+        )
+        await self.db.commit()
+
+        real_read = self.engine._read_current_chunks
+        calls: list[int] = []
+
+        async def moving_read(fused):
+            calls.append(1)
+            if len(calls) == 2:
+                # 第二轮回读前把关键词命中也迁出作用域：这一迁移发生在
+                # FTS 召回之后，只有按当前行复核白名单才拦得住。
+                await self.db.execute(
+                    "UPDATE rag_chunks SET session_id='s2' "
+                    "WHERE source='weflow-legacy' AND msg_id='m2'"
+                )
+                await self.db.commit()
+            return await real_read(fused)
+
+        monkeypatch.setattr(self.engine, "_read_current_chunks", moving_read)
+        assert await asyncio.wait_for(
+            self.engine.retrieve("虚构活动", session_id="s1"), timeout=5,
+        ) is None
+        assert len(calls) > 1, "首轮必须因路由过期触发重试"
+
+    async def test_persistent_route_mismatch_refuses_after_bounded_readback(
+        self, monkeypatch
+    ):
+        from briefdesk.plugins.rag.db import upsert_chunks
+
+        await _seed_session(self.core_db, "weflow-legacy", "s2", enabled=1, is_group=1)
+        await self._seed(self._row(), [1.0, 0.0])
+        await upsert_chunks(self.db, [self._row(session_id="s2")])
+        await self.db.commit()
+
+        refresh_calls: list[int] = []
+
+        async def frozen_refresh(**kwargs):
+            refresh_calls.append(1)
+
+        monkeypatch.setattr(self.engine, "_refresh_vector_cache", frozen_refresh)
+        assert await asyncio.wait_for(
+            self.engine.retrieve("虚构活动", session_id="s1"), timeout=5,
+        ) is None
+        assert self.engine._vec_entries, "缓存仍是旧路由，但不得作为证据"
+        assert len(refresh_calls) > 1, "路由不一致必须触发整表重读后重试"
+
+
 class TestRagRetrieve(_MemoryEngineBase):
     """混合检索：RRF 融合、会话白名单、拒答门。"""
 

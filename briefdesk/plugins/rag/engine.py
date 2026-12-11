@@ -44,6 +44,7 @@ from briefdesk.plugins.rag.db import (
     ensure_fts,
     ensure_rag_schema,
     fetch_all,
+    fetch_chunks_by_keys,
     fetch_new_embeddings,
     fetch_one,
     fetch_routes,
@@ -77,6 +78,7 @@ _EMBED_FAIL_BACKOFF_BASE = 60.0  # 回填失败退避基数（秒）
 _EMBED_FAIL_BACKOFF_CAP = 600.0  # 退避封顶（秒）
 _SKIPPED_RECHECK_BUDGET = 200
 _INDEX_KEYS_CHUNK = 400
+_READBACK_ATTEMPTS = 3  # 命中回读发现路由不一致时的整表重读轮数上限
 
 
 def embed_fail_backoff(step: int) -> float:
@@ -121,12 +123,12 @@ class Hit:
 
 @dataclass
 class _FusionEntry:
-    """RRF 融合的中间累积态。"""
+    """RRF 融合的中间累积态；身份与正文在命中后回读，不在这里持有。"""
 
-    chunk: ChunkRow
     cos: float = 0.0
     rrf: float = 0.0
     has_fts: bool = False
+    has_vec: bool = False
 
 
 def _citation_index(n: object) -> int | None:
@@ -177,6 +179,7 @@ class _VecSnapshot:
     watermark: str = ""
     count: int = 0
     dimension: int | None = None
+    route_epoch: int = 0
 
 
 class RagEngine:
@@ -210,6 +213,10 @@ class RagEngine:
         # 整包快照：条目、矩阵、维度、会话、模型与水位一起安装（见 _VecSnapshot）。
         self._vec = _VecSnapshot()
         self._vec_full_retry = False
+        # 已提交路由的世代：只在有 chunk 真的换了会话且事务提交成功后前进。
+        # 路由迁移不产生新的向量行、不动 created_at 水位，缓存里的会话裁剪
+        # 因此无法自己发现它；没有这个信号，刚迁入的消息在新会话里一直问不出。
+        self._route_epoch = 0
         # 漂移目标维度：整表重读期间必须沿用已判定的新维度，不能被全表
         # 旧维度的多数票推翻；跨刷新保留，失败重试也不会丢掉这个依据。
         self._vec_target_dim: int | None = None
@@ -394,14 +401,18 @@ class RagEngine:
             core = await self._db_factory()
             allowed = await self._allowed_sessions(core, self.settings.group_only, None)
         registered = bool(rows)
+        moved = False
         if registered:
             self._vec_invalidations += 1
             self._vec_unsettled_writes += 1
         dropped: list[tuple[str, str]] = []
         try:
             async with self.storage.transaction() as index:
+                # 已提交路由既用于后台写入的归属保护，也用于判断这一批是否真的
+                # 改了路由：只有路由变化才要让检索侧丢掉缓存的会话裁剪，身份
+                # 更新由命中回读处理，不需要动缓存。
+                routes = await fetch_routes(index, keys)
                 if allowed is not None and keys:
-                    routes = await fetch_routes(index, keys)
                     preserved: list[ChunkRow] = []
                     for row in rows:
                         route = routes.get((row.source, row.msg_id))
@@ -421,6 +432,11 @@ class RagEngine:
                              if key in kept]
                     emb_items = [key for key, _ in pairs]
                     emb_vecs = [vec for _, vec in pairs]
+                moved = any(
+                    routes[(row.source, row.msg_id)][0] != row.session_id
+                    for row in rows
+                    if (row.source, row.msg_id) in routes
+                )
                 await self._clear_unindexable_chunks(index, unindexable_chunk_keys or [])
                 await mark_skipped(index, skipped_keys or [])
                 await upsert_chunks(index, rows, sender_id_fill_only=sender_id_fill_only,
@@ -435,6 +451,9 @@ class RagEngine:
         finally:
             if registered and not self.storage.is_quarantined:
                 self._vec_unsettled_writes -= 1
+        if moved:
+            # 事务已提交：现在推进路由世代，让下一次检索整表重读会话裁剪。
+            self._route_epoch += 1
         acknowledged = [*emb_items, *dropped]
         if acknowledged and self._journal is not None:
             try:
@@ -959,10 +978,10 @@ class RagEngine:
         entries = self._pending_entries
         if entries is None:
             entries = dict(self._vec.entries)
-        self._install(self._build_snapshot(
+        self._install(replace(self._build_snapshot(
             entries, model=self._vec.model,
             watermark=self._vec.watermark, count=self._vec.count,
-        ))
+        ), route_epoch=self._vec.route_epoch))
 
     async def _refresh_vector_cache(self, *, force_full: bool = False) -> None:
         self._raise_if_retired()
@@ -972,6 +991,11 @@ class RagEngine:
         invalidations = self._vec_invalidations
         settled = self._vec_unsettled_writes == 0
         force_full = force_full or self._vec_cache_dirty or self._vec_full_retry
+        if self._vec.route_epoch != self._route_epoch:
+            # 缓存里的会话裁剪来自旧的已提交路由。增量读取按 created_at 水位取行，
+            # 仅改路由的行永远不会重新出现，只有整表重读才带得进来；否则刚迁入
+            # 新会话的消息在缓存刷新前一直问不出。
+            force_full = True
         if force_full:
             # 全量失败后必须整表重试：清缓存可能已使行数回退检测失效，
             # 普通增量读取又不裁剪 key 差集，否则已删内容会静默留在检索中。
@@ -985,6 +1009,7 @@ class RagEngine:
             self._install(replace(self._vec, model=model))
         previous = self._vec
         await self._ensure_db_ready()
+        route_epoch = self._route_epoch
         core = await self._db_factory()
         allowed = await self._allowed_sessions(core, self.settings.group_only, None)
         watermark = "" if force_full else previous.watermark
@@ -1008,9 +1033,9 @@ class RagEngine:
             )
             if not raw_rows:
                 if force_full:
-                    self._install(self._build_snapshot(
+                    self._install(replace(self._build_snapshot(
                         {}, model=model, watermark=max_created, count=total,
-                    ))
+                    ), route_epoch=route_epoch))
                     self._vec_full_retry = False
                     # 全表已空：旧目标维度没有意义，留着会让冷缓存重新
                     # 按它删除多数维度的行。
@@ -1142,7 +1167,7 @@ class RagEngine:
                     ))
                     self._vec_full_retry = True
                 raise
-            self._install(snapshot)
+            self._install(replace(snapshot, route_epoch=route_epoch))
             self._vec_full_retry = False
             self._vec_target_dim = None
             if settled:
@@ -1229,7 +1254,13 @@ class RagEngine:
     async def retrieve(
         self, question: str, session_id: str | None = None
     ) -> list[Hit] | None:
-        """混合检索：向量缓存 + FTS 双路召回 → RRF 融合 → 拒答门。
+        """混合检索：向量缓存 + FTS 双路召回 → RRF 融合 → 回读校验 → 拒答门。
+
+        缓存只用来打分与作用域裁剪，证据正文、身份与路由一律按命中键回读当前
+        已提交行：身份更新与消息迁移都不产生新的向量行，用缓存副本出证据会把
+        旧姓名发给模型、或把已迁出会话的消息从旧会话答出来。回读缺行或载荷已
+        清空的行直接剔除；缓存路由与已提交行不一致时丢弃该向量腿、整表重读
+        缓存后重试，重试仍不一致则本轮拒答（返回 None），不猜归属。
 
         拒答门：存在任一 FTS 命中即放行（最优 FTS 命中的融合位次数学上
         ≤2，「排第 6 之后」不可达，故无需窗口判断）；否则要求 top1 余弦
@@ -1251,16 +1282,46 @@ class RagEngine:
         await self._ensure_db_ready()
         async with self._refresh_lock:
             await self._refresh_vector_cache()
-        fts_rows: list[ChunkRow] = []
         async with storage_lock:
             db = await self._db_factory()
             allowed = await self._allowed_sessions(db, self.settings.group_only, session_id)
-            if self._fts_enabled:
-                assert self.storage is not None
-                async with self.storage.read() as index:
-                    fts_rows = await fts_search(index, cleaned, self.settings.fts_limit, allowed)
-        # 作用域读取与本轮快照之间可能发生隔离：先复查存储可用性再捕获快照，
-        # 否则会把隔离前建立的缓存继续用于检索。
+            # 关键词查询必须与作用域读取同在核心锁内发出：两者都在等索引锁，
+            # 先放锁会让停用会话在查询落地前生效，命中落到已停用的会话上。
+            fts_rows = await self._fts_rows(cleaned, allowed)
+        for attempt in range(_READBACK_ATTEMPTS):
+            self._recheck_snapshot_health()
+            snapshot = self._vec
+            if self._route_epoch_stale(snapshot):
+                if attempt + 1 >= _READBACK_ATTEMPTS:
+                    logger.warning(
+                        "rag: 已提交路由持续变化，向量缓存无法收敛，本轮拒答"
+                    )
+                    return None
+                async with self._refresh_lock:
+                    await self._refresh_vector_cache(force_full=True)
+                continue
+            fused = self._fuse(snapshot, q_vec, allowed, fts_rows)
+            if not fused:
+                return None
+            current = await self._read_current_chunks(fused)
+            if self._drop_stale_entries(snapshot, fused, current, allowed):
+                if attempt + 1 >= _READBACK_ATTEMPTS:
+                    logger.warning(
+                        "rag: 向量缓存路由与已提交行持续不一致，本轮拒答"
+                    )
+                    return None
+                async with self._refresh_lock:
+                    await self._refresh_vector_cache(force_full=True)
+                continue
+            hits = self._hits(fused, current)
+            if not hits:
+                return None
+            return hits[: self.settings.max_evidence]
+        return None
+
+    def _recheck_snapshot_health(self) -> None:
+        """捕获快照前复查隔离状态，并保留「无向量且回填关闭」的一次性告警。"""
+
         if self.storage is not None:
             self.storage.require_usable()
         snapshot = self._vec
@@ -1269,7 +1330,6 @@ class RagEngine:
             and not self._stale_warned
             and self.settings.backfill_days == 0
         ):
-            # 换模型 + 回填关闭：检索将静默全哑，至少告警一次
             logger.warning(
                 "rag: 当前模型 %s 无可用向量且 RAG_BACKFILL_DAYS=0，向量路不可用",
                 ai_ports.embed_model_name(),
@@ -1277,9 +1337,21 @@ class RagEngine:
             self._stale_warned = True
         if snapshot.entries:
             self._stale_warned = False
-        # 向量腿：预组 float32 矩阵上做作用域/收窄过滤（会话元组判定，
-        # 跨源撞名安全；缓存填充时已按白名单过滤，这里再按查询参数收窄）
-        vec_hits: list[tuple[ChunkRow, float]] = []
+
+    def _fuse(
+        self,
+        snapshot: _VecSnapshot,
+        q_vec: list[float] | None,
+        allowed: set[tuple[str, str]],
+        fts_rows: list[ChunkRow],
+    ) -> dict[tuple[str, str], _FusionEntry]:
+        """两路召回融合成按键计分的中间态；这里只算分，不取证据正文。
+
+        向量腿在预组矩阵上按会话元组过滤（跨源撞名安全，缓存填充时已按白名单
+        过滤，这里再按查询参数收窄），因此仍是「作用域内 top_k」。
+        """
+
+        fused: dict[tuple[str, str], _FusionEntry] = {}
         if q_vec is not None and snapshot.matrix is not None and snapshot.keys:
             idxs = [
                 i for i, sess in enumerate(snapshot.sessions) if sess in allowed
@@ -1290,37 +1362,104 @@ class RagEngine:
                     if len(idxs) != len(snapshot.keys)
                     else snapshot.matrix
                 )
-                chunks = [snapshot.chunks[i] for i in idxs]
-                for idx, sim in ai_ports.top_k_similar(
-                    q_vec, mats, self.settings.top_k, _VEC_MIN_COS
+                for rank, (idx, sim) in enumerate(
+                    ai_ports.top_k_similar(
+                        q_vec, mats, self.settings.top_k, _VEC_MIN_COS
+                    ),
+                    start=1,
                 ):
-                    vec_hits.append((chunks[idx], float(sim)))
-        fused: dict[tuple[str, str], _FusionEntry] = {}
-        for rank, (chunk, sim) in enumerate(vec_hits, start=1):
-            entry = fused.setdefault(
-                (chunk.source, chunk.msg_id), _FusionEntry(chunk=chunk)
-            )
-            entry.cos = max(entry.cos, sim)
-            entry.rrf += 1.0 / (_RRF_K + rank)
+                    entry = fused.setdefault(snapshot.keys[idxs[idx]], _FusionEntry())
+                    entry.cos = max(entry.cos, float(sim))
+                    entry.rrf += 1.0 / (_RRF_K + rank)
+                    entry.has_vec = True
         for rank, chunk in enumerate(fts_rows, start=1):
-            entry = fused.setdefault(
-                (chunk.source, chunk.msg_id), _FusionEntry(chunk=chunk)
-            )
+            entry = fused.setdefault((chunk.source, chunk.msg_id), _FusionEntry())
             entry.has_fts = True
             entry.rrf += 1.0 / (_RRF_K + rank)
+        return fused
 
-        hits = sorted(
-            (
-                Hit(chunk=e.chunk, cos=e.cos, rrf=e.rrf, has_fts=e.has_fts)
-                for e in fused.values()
-            ),
-            key=lambda h: (-h.rrf, -h.chunk.msg_time),
-        )
+    def _route_epoch_stale(self, snapshot: _VecSnapshot) -> bool:
+        """缓存里的会话裁剪是否已过期；路由迁移不产生新向量行，只能靠世代发现。"""
+
+        return self._route_epoch != snapshot.route_epoch
+
+    async def _fts_rows(
+        self, cleaned: str, allowed: set[tuple[str, str]],
+    ) -> list[ChunkRow]:
+        """按当前白名单重新召回关键词腿；纯向量模式下为空。"""
+
+        if not self._fts_enabled:
+            return []
+        assert self.storage is not None
+        async with self.storage.read() as index:
+            return await fts_search(index, cleaned, self.settings.fts_limit, allowed)
+
+    async def _read_current_chunks(
+        self, fused: dict[tuple[str, str], _FusionEntry],
+    ) -> dict[tuple[str, str], ChunkRow]:
+        """按命中键回读当前已提交行；检索入口已确保索引存储存在。"""
+
+        assert self.storage is not None
+        async with self.storage.read() as index:
+            return await fetch_chunks_by_keys(index, list(fused))
+
+    def _drop_stale_entries(
+        self,
+        snapshot: _VecSnapshot,
+        fused: dict[tuple[str, str], _FusionEntry],
+        current: dict[tuple[str, str], ChunkRow],
+        allowed: set[tuple[str, str]],
+    ) -> bool:
+        """按回读结果剔除失效命中；返回是否发现路由不一致。
+
+        失败模式：缓存里的向量与路由来自某次刷新，身份更新与消息迁移都不产生
+        新的向量行，水位增量看不到它们。缺行或载荷被清空的行不能再当证据；
+        缓存路由与已提交行不一致时，这条向量腿基于旧归属，必须丢弃并触发整表
+        重读，绝不能用旧会话的缓存把消息答出来。
+        """
+
+        cached_sessions = dict(zip(snapshot.keys, snapshot.sessions))
+        stale_route = False
+        for key, entry in list(fused.items()):
+            row = current.get(key)
+            if row is None or not row.content.strip():
+                fused.pop(key)
+                continue
+            cached = cached_sessions.get(key)
+            moved = (
+                entry.has_vec and cached is not None and cached[1] != row.session_id
+            )
+            if (row.source, row.session_id) not in allowed:
+                # 关键词腿不受缓存路由约束，召回之后行也可能已迁出作用域：
+                # 白名单一律按当前行复核，跨会话证据不得作答。缓存声称在域内、
+                # 当前行已出域时，这笔迁移同时证明缓存里的会话裁剪已过期。
+                fused.pop(key)
+                stale_route = stale_route or moved
+                continue
+            if moved:
+                fused.pop(key)
+                stale_route = True
+        return stale_route
+        return stale_route
+
+    def _hits(
+        self,
+        fused: dict[tuple[str, str], _FusionEntry],
+        chunks: dict[tuple[str, str], ChunkRow],
+    ) -> list[Hit]:
+        """用当前行组装命中，排序按当前 `msg_time`；空结果同时承担拒答门。"""
+
+        hits = [
+            Hit(chunk=chunks[key], cos=entry.cos, rrf=entry.rrf, has_fts=entry.has_fts)
+            for key, entry in fused.items()
+            if key in chunks
+        ]
+        hits.sort(key=lambda hit: (-hit.rrf, -hit.chunk.msg_time))
         if not hits:
-            return None
-        if not any(h.has_fts for h in hits) and hits[0].cos < self.settings.min_score:
-            return None
-        return hits[: self.settings.max_evidence]
+            return []
+        if not any(hit.has_fts for hit in hits) and hits[0].cos < self.settings.min_score:
+            return []
+        return hits
 
     # ------------------------------------------------------------ 问答路径 --
 
