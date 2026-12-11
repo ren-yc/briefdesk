@@ -549,8 +549,14 @@ class RagEngine:
             return
         self._raise_if_retired()
         assert self.storage is not None
-        async with self.storage.transaction() as index:
-            await clear_index_payloads(index, keys)
+        try:
+            async with self.storage.transaction() as index:
+                await clear_index_payloads(index, keys)
+        except BaseException:
+            # 提交已入队或已落地时取消等待，结算确认后仍会重抛：删除可能已经
+            # 生效，义务不能跟着异常一起丢掉。
+            self._require_full_refresh()
+            raise
         # 载荷已清、向量行已删，键却还在：缓存留着这些键的旧向量会占满召回
         # 窗口。删除不产生新行，水位与行数都看不出它，只能靠整表重读收口。
         self._require_full_refresh()
@@ -916,9 +922,14 @@ class RagEngine:
             core = await self._db_factory()
             raw_keys = {(row["source"], row["msg_id"])
                         for row in await fetch_all(core, "SELECT source,msg_id FROM raw_messages")}
-            async with self.storage.transaction() as index:
-                self._raise_if_retired()
-                removed = await gc_orphans(index, raw_keys)
+            try:
+                async with self.storage.transaction() as index:
+                    self._raise_if_retired()
+                    removed = await gc_orphans(index, raw_keys)
+            except BaseException:
+                # 同删除路径：孤儿行可能已删掉，取消也要按可能已提交登记。
+                self._require_full_refresh()
+                raise
         if removed:
             # 孤儿行被删掉的向量不会再出现在任何增量读取里：宿主消失的键不会
             # 有新版本推着水位前进，只能靠整表重读把缓存里的旧候选剔掉。

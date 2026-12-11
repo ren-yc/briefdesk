@@ -7250,6 +7250,28 @@ class TestRagIndexWriteSettlement(_MemoryEngineBase):
         assert self.key not in self.engine._vec_entries
         assert ("weflow-legacy", "newcomer") in self.engine._vec_entries
 
+    @pytest.mark.parametrize("path", ["payload-clear", "gc"])
+    async def test_cancelled_cleanup_still_requires_full_refresh(self, monkeypatch, path):
+        """删除事务的异常出口也要登记整表重读：提交可能已经落地。
+
+        失败场景：GC 或清载荷的 COMMIT 已入队，等待被取消而结算确认删除已提交；
+        义务若只挂在正常返回上，这次删除就再也没有信号，旧候选会一直占窗口。
+        """
+        from briefdesk.plugins.rag import engine as rag_engine
+
+        async def cancelled(*args, **kwargs):
+            raise asyncio.CancelledError("虚构提交等待被取消")
+
+        if path == "payload-clear":
+            monkeypatch.setattr(rag_engine, "clear_index_payloads", cancelled)
+            with pytest.raises(asyncio.CancelledError):
+                await self.engine._delete_pending_indexes([self.key])
+        else:
+            monkeypatch.setattr(rag_engine, "gc_orphans", cancelled)
+            with pytest.raises(asyncio.CancelledError):
+                await self.engine.maintenance_gc()
+        assert self.engine._vec_full_retry, "删除可能已提交，义务不得随异常丢掉"
+
     async def test_stale_model_write_requires_full_refresh(self):
         """换模型后才落地的旧模型批次必须登记整表重读。
 
