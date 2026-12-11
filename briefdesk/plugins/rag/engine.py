@@ -125,20 +125,22 @@ class Hit:
 class _FusionEntry:
     """RRF 融合的中间累积态；身份与正文在命中后回读，不在这里持有。
 
-    `cached_session` 与 `fts_text` 是两路召回各自的「当时依据」：向量腿带上它
-    打分时用的会话，关键词腿带上它匹配到的那份正文。回读时只按命中条数比对，
+    `cached_session` 与 `fts_evidence` 是两路召回各自的「当时依据」：向量腿带上它
+    打分时用的会话，关键词腿带上它召回时的可搜索字段。回读时只按命中条数比对，
     不必为每一轮复制整份缓存索引。
     """
 
     cos: float = 0.0
     rrf: float = 0.0
-    # 关键词腿单独的融合贡献：正文被改写后这一腿失去依据，加分必须一并撤销，
-    # 否则它还会把一条低相似度的命中排到前面，拒答门按它判定就会误拒。
+    # 关键词腿单独的融合贡献：依据失效后这一腿的加分必须一并撤销，否则它还会把
+    # 一条低相似度的命中排到前面，拒答门按它判定就会误拒。
     rrf_fts: float = 0.0
     has_fts: bool = False
     has_vec: bool = False
     cached_session: tuple[str, str] | None = None
-    fts_text: str | None = None
+    # 关键词腿召回时的可搜索字段快照（正文、发送者名、群名）：FTS 的 MATCH 同时
+    # 覆盖这三列，只比正文会漏掉「按旧姓名命中」这一整类。
+    fts_evidence: tuple[str, str, str] | None = None
 
 
 def _citation_index(n: object) -> int | None:
@@ -1475,7 +1477,7 @@ class RagEngine:
         for rank, chunk in enumerate(fts_rows, start=1):
             entry = fused.setdefault((chunk.source, chunk.msg_id), _FusionEntry())
             entry.has_fts = True
-            entry.fts_text = chunk.content
+            entry.fts_evidence = (chunk.content, chunk.sender_name, chunk.group_name)
             entry.rrf += 1.0 / (_RRF_K + rank)
             entry.rrf_fts += 1.0 / (_RRF_K + rank)
         return fused
@@ -1535,7 +1537,9 @@ class RagEngine:
                 and entry.cached_session is not None
                 and entry.cached_session[1] != row.session_id
             )
-            if entry.has_fts and entry.fts_text != row.content:
+            if entry.has_fts and entry.fts_evidence != (
+                row.content, row.sender_name, row.group_name
+            ):
                 if not entry.has_vec:
                     fused.pop(key)
                     continue

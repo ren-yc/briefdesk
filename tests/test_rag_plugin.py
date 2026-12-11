@@ -3769,6 +3769,33 @@ class TestRagReadSideIdentity(_MemoryEngineBase):
         )
         assert await self.engine.retrieve("开会") is None
 
+    async def test_keyword_hit_on_rewritten_identity_does_not_pass_gate(self, monkeypatch):
+        """按旧姓名命中的关键词依据同样会失效。
+
+        FTS 的可搜索字段包含正文、发送者名与群名；只比正文时，「按旧姓名命中」
+        这一整类召回在身份更新后仍算有效：FTS-only 会放行本该拒答的查询，双路
+        低余弦候选还会保留失效加分。
+        """
+        from dataclasses import replace
+
+        from briefdesk.plugins.rag.db import sync_fts, upsert_chunks
+
+        row = self._row("m1", content="活动安排", sender_name="虚构甲")
+        await self.engine.prepare()
+        self.engine._fts_enabled = True
+        await upsert_chunks(self.db, [row])
+        await sync_fts(self.db, [row])
+        await self.db.commit()
+
+        async def rewritten(fused):
+            return {(row.source, row.msg_id): replace(row, sender_name="虚构乙")}
+
+        monkeypatch.setattr(self.engine, "_read_current_chunks", rewritten)
+        monkeypatch.setattr(
+            self.provider, "embed_texts", AsyncMock(side_effect=RuntimeError("虚构离线"))
+        )
+        assert await self.engine.retrieve("虚构甲") is None
+
     async def test_route_move_stops_answering_from_old_scope(self):
         from briefdesk.plugins.rag.db import upsert_chunks
 
