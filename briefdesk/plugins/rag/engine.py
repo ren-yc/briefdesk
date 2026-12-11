@@ -41,6 +41,7 @@ from briefdesk.plugins.rag.db import (
     backfill_candidates,
     clear_index_payloads,
     clear_skipped,
+    delete_embeddings,
     ensure_fts,
     ensure_rag_schema,
     fetch_all,
@@ -435,6 +436,9 @@ class RagEngine:
         dropped: list[tuple[str, str]] = []
         stale_stamp = False
         stale_model = False
+        stale_vectors: list[tuple[str, str]] = []
+        prior: dict[tuple[str, str], ChunkRow] = {}
+        new_content: dict[tuple[str, str], str] = {}
         stamp = datetime.now(UTC).isoformat(timespec="seconds")
         try:
             async with self.storage.transaction() as index:
@@ -442,6 +446,8 @@ class RagEngine:
                 # 改了路由：只有路由变化才要让检索侧丢掉缓存的会话裁剪，身份
                 # 更新由命中回读处理，不需要动缓存。
                 routes = await fetch_routes(index, keys)
+                # 这一批写入之前的正文：用于判断「改了正文却没配新向量」。
+                prior = await fetch_chunks_by_keys(index, keys) if keys else {}
                 if allowed is not None and keys:
                     preserved: list[ChunkRow] = []
                     for row in rows:
@@ -468,12 +474,26 @@ class RagEngine:
                     if (row.source, row.msg_id) in routes
                 )
                 route_checked = True
+                new_content = {(row.source, row.msg_id): row.content for row in rows}
+                # 正文改写却没有配上新向量时，旧向量再也证明不了与新正文同版本：
+                # 留着它会让下一次刷新读到「旧向量 + 新正文」，旧分数照样能用。
+                rewritten_keys = [
+                    key for key in keys
+                    if key in prior and key in new_content
+                    and prior[key].content != new_content[key]
+                ]
                 await self._clear_unindexable_chunks(index, unindexable_chunk_keys or [])
                 await mark_skipped(index, skipped_keys or [])
                 await upsert_chunks(index, rows, sender_id_fill_only=sender_id_fill_only,
                                     clear_skipped=clear_skipped)
                 if self._fts_enabled:
                     await sync_fts(index, rows)
+                if rewritten_keys:
+                    stale_vectors = [
+                        key for key in rewritten_keys if key not in set(emb_items)
+                    ]
+                    if stale_vectors:
+                        await delete_embeddings(index, stale_vectors)
                 if emb_items:
                     # 覆盖之前先取邻行最大版本：被覆盖的那一行可能就是库里唯一的
                     # 最新版本，覆盖后库里的最大值退回本批写入的时间戳，事后再读
@@ -509,6 +529,8 @@ class RagEngine:
         if moved:
             # 事务已提交：现在推进路由世代，让下一次检索整表重读会话裁剪。
             self._route_epoch += 1
+        if stale_vectors:
+            self._require_full_refresh()
         if dropped or unindexable_chunk_keys:
             # 清载荷删掉了向量行但键还在：同批新增可能把总数补平，行数回退看不
             # 出这次删除，增量读取也永远看不到删除的行。缓存留着这些已删向量
@@ -1061,13 +1083,16 @@ class RagEngine:
 
         失败模式：让「按子集重读」走安装路径时，它会用一个会话的向量决定全局
         维度、把全局水位退回去，还会把别的会话里维度不同的有效向量当坏行删掉。
-        局部快照只解出本次可用的条目：维度沿用已安装快照（冷缓存时取批内多数），
-        不匹配的行跳过而不删除，水位与计数只用于本次融合。
+        局部快照只解出本次可用的条目：维度沿用已安装快照（没有可信维度时只接受
+        批内唯一的一种，混维直接放弃），不匹配的行跳过而不删除，水位与计数只用于
+        本次融合。路由世代在读取前捕获：解析期间发生的迁移必须让这次快照显得过期，
+        交给检索的有界重试，否则新迁入的候选会被静默漏掉。
         """
 
         await self._ensure_db_ready()
         assert self.storage is not None
         model = ai_ports.embed_model_name()
+        route_epoch = self._route_epoch
         rows, max_created, total = await self._read_embedding_snapshot(model, "", scope)
         if not rows:
             return None
@@ -1093,7 +1118,7 @@ class RagEngine:
         except ValueError:
             return None
         return replace(
-            snapshot, route_epoch=self._route_epoch, allowed=frozenset(scope),
+            snapshot, route_epoch=route_epoch, allowed=frozenset(scope),
         )
 
     def _rebuild_matrix(self) -> None:
@@ -1589,6 +1614,7 @@ class RagEngine:
                     fused.pop(key)
                     continue
                 entry.has_vec = False
+                entry.cos = 0.0
                 entry.rrf -= entry.rrf_vec
                 entry.rrf_vec = 0.0
             if (row.source, row.session_id) not in allowed:

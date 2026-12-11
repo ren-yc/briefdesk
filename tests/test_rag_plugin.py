@@ -3628,6 +3628,9 @@ class TestRagReadSideIdentity(_MemoryEngineBase):
         )
         await self.db.commit()
         await self.engine.warm_vectors()
+        # 把水位推到这些向量之后：初始刷新不得顺带重读它们，验证的才是缓存与
+        # 当前行的差异，而不是「刷新刚好读到了新行」。
+        self.engine._vec_watermark = "t1"
 
         # 提交后：两行时间对调（当前顺序与缓存顺序相反），并改写向量行的身份
         await self.db.execute(
@@ -3893,6 +3896,8 @@ class TestRagReadSideIdentity(_MemoryEngineBase):
         标记清掉了但加分还在，于是它排在向量第一名甲前面；拒答门按排序后的第一条
         判定，用乙的低余弦把整轮判成拒答，正确的甲被丢掉。
         """
+        from dataclasses import replace
+
         from briefdesk.plugins.rag.db import sync_fts, upsert_chunks, upsert_embeddings
 
         await self.engine.prepare()
@@ -3913,6 +3918,68 @@ class TestRagReadSideIdentity(_MemoryEngineBase):
             self.provider, "embed_texts", AsyncMock(return_value=[[1.0, 0.0]])
         )
 
+        async def renamed(fused):
+            # 只改发送者名：关键词依据失效（FTS 也索引身份字段），向量腿不受影响
+            return {
+                (leader.source, leader.msg_id): leader,
+                (boosted.source, boosted.msg_id): replace(boosted, sender_name="新名字"),
+            }
+
+        monkeypatch.setattr(self.engine, "_read_current_chunks", renamed)
+        hits = await self.engine.retrieve("开会")
+        assert hits, "低相似度的失效关键词命中不能把整轮拖成拒答"
+        assert (hits[0].chunk.source, hits[0].chunk.msg_id) == (
+            leader.source, leader.msg_id
+        )
+
+    async def test_content_update_without_vector_drops_stale_embedding(self):
+        """改正文却没写新向量时，旧向量必须删除。
+
+        失败模式：实时重处理更新了正文，但嵌入失败没写新向量。旧向量留着，下一次
+        刷新读到的是「旧向量 + 新正文」，回读看不出差异，旧余弦照样能通过拒答门，
+        把一段从未参与打分的正文答出去。
+        """
+        from dataclasses import replace
+
+        from briefdesk.plugins.rag.db import fetch_one
+
+        row = self._row("m1", content="会议安排在周六")
+        await self._seed(row, [1.0, 0.0])
+        self.engine._fts_enabled = False
+
+        assert not await self.engine._persist_chunks(
+            [replace(row, content="场地取消")], [], [], "test-model"
+        )
+        assert await fetch_one(
+            self.db,
+            "SELECT 1 FROM rag_chunk_embeddings WHERE source = 'weflow-legacy' "
+            "AND msg_id = 'm1'",
+        ) is None, "正文已改写，旧向量必须一并删除"
+        assert self.engine._vec_full_retry
+        hits = await self.engine.retrieve("会议安排")
+        assert hits is None or all(hit.chunk.content != "场地取消" for hit in hits)
+
+    async def test_local_snapshot_keeps_epoch_from_before_the_read(self, monkeypatch):
+        """局部快照的世代必须是读取前捕获的，读取期间的迁移要让它显得过期。
+
+        失败模式：解析结束后才取世代，读取期间迁入的候选既不在快照里、又不会被
+        判为过期，检索会直接拒答而不是进入有界重试。
+        """
+        self.engine._fts_enabled = False
+        await self._seed(self._row(), [1.0, 0.0])
+        scope = {("weflow-legacy", "s1")}
+        real_read = self.engine._read_embedding_snapshot
+        epoch_before = self.engine._route_epoch
+
+        async def migrated_during_read(model, watermark, allowed_sessions):
+            self.engine._route_epoch += 1
+            return await real_read(model, watermark, allowed_sessions)
+
+        monkeypatch.setattr(self.engine, "_read_embedding_snapshot", migrated_during_read)
+        snapshot = await self.engine._scope_local_snapshot(scope)
+        assert snapshot is not None
+        assert snapshot.route_epoch == epoch_before, "读取期间的迁移必须让快照显得过期"
+        assert self.engine._route_epoch_stale(snapshot)
 
     async def test_route_retry_keeps_query_scope(self, monkeypatch):
         """路由重试期间的停用不得把已冻结作用域里的候选剔掉。

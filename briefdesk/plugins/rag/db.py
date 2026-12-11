@@ -514,6 +514,25 @@ async def upsert_chunks(
         await cursor.close()
 
 
+async def delete_embeddings(
+    db: aiosqlite.Connection, keys: list[tuple[str, str]],
+) -> int:
+    """按 (source, msg_id) 批量删除向量行；返回删除行数。
+
+    正文被改写却没有同时写入新向量时用：旧向量再也证明不了与新正文同版本，
+    留着它会把旧分数贴到新正文上。
+    """
+
+    if not keys:
+        return 0
+    cursor = await db.executemany(
+        "DELETE FROM rag_chunk_embeddings WHERE source = ? AND msg_id = ?", list(keys)
+    )
+    deleted = int(cursor.rowcount or 0)
+    await cursor.close()
+    return deleted
+
+
 async def upsert_embeddings(
     db: aiosqlite.Connection,
     items: list[tuple[str, str]],
