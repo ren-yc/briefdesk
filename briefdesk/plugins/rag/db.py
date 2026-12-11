@@ -126,6 +126,10 @@ _SCHEMA = [
         msg_id     TEXT NOT NULL,
         PRIMARY KEY (source, msg_id)
     )""",
+    # 向量读取按 created_at 取水位区间、写入前还要取邻行最大版本：没有索引时
+    # 这两类查询都要扫全表，且发生在索引写锁内。
+    """CREATE INDEX IF NOT EXISTS idx_rag_chunk_embeddings_created_at
+        ON rag_chunk_embeddings(created_at)""",
 ]
 
 
@@ -139,9 +143,11 @@ async def ensure_rag_schema(
         await cursor.close()
     await _migrate_sender_id(db)
     if sender_ids:
+        # 出域清空载荷时把发送者一并置空；占位行没有正文，补种身份只会把
+        # 清空动作抵消，重启后又把 ID 写回来。
         cursor = await db.executemany(
             "UPDATE rag_chunks SET sender_id = ? "
-            "WHERE source = ? AND msg_id = ? AND sender_id = ''",
+            "WHERE source = ? AND msg_id = ? AND sender_id = '' AND content <> ''",
             [(sender_id, *key) for key, sender_id in sender_ids.items()],
         )
         await cursor.close()
@@ -171,16 +177,20 @@ async def set_meta(db: aiosqlite.Connection, key: str, value: str) -> None:
     await cursor.close()
 
 
+
 # ---------------------------------------------------------------- skipped --
 
 
 async def mark_skipped(db: aiosqlite.Connection, keys: list[tuple[str, str]]) -> None:
-    """登记纯占位符且当前没有 chunk 的行，令回填反连接跳过它们。
+    """登记纯占位符且当前没有正文的行，令回填反连接跳过它们。
 
     跳过判定由引擎 `_indexable`（masking.PLACEHOLDER_ONLY_RE 单源）作出；
     正文按可索引性从档案 → chunk → raw 择优。raw 可能先于 OCR 处理落库，
-    只有尚无 chunk 时才能登记；upsert_chunks 在正文进入索引时同事务清账，
+    只有尚无正文时才能登记；upsert_chunks 在正文进入索引时同事务清账，
     避免早期占位符判定永久阻断后续模型切换的重嵌入。
+
+    出域清理留下的路由占位行正文为空，不算「已有正文」：否则这类行永远登记
+    不上账本，回填每轮都会重新选中它们、把预算窗口占满。
     """
 
     if not keys:
@@ -188,7 +198,7 @@ async def mark_skipped(db: aiosqlite.Connection, keys: list[tuple[str, str]]) ->
     cursor = await db.executemany(
         "INSERT OR IGNORE INTO rag_skipped(source, msg_id) SELECT ?, ? "
         "WHERE NOT EXISTS (SELECT 1 FROM rag_chunks c "
-        "WHERE c.source = ? AND c.msg_id = ?)",
+        "WHERE c.source = ? AND c.msg_id = ? AND c.content <> '')",
         [(source, msg_id, source, msg_id) for source, msg_id in keys],
     )
     await cursor.close()
@@ -216,9 +226,82 @@ async def delete_chunks(db: aiosqlite.Connection, keys: list[tuple[str, str]]) -
     await cursor.close()
 
 
+async def clear_index_payloads(
+    db: aiosqlite.Connection, keys: list[tuple[str, str]],
+) -> None:
+    """出域清理只清载荷：保留键、会话与群名，供路由归属继续生效。
+
+    raw_messages 只记录首次路由；整行删掉 chunk 会让恢复与回填回退到那个旧
+    会话，于是已迁出该会话的消息又被旧会话问得出来。raw 宿主真的消失后仍由
+    gc_orphans 全删，所以这里保留的行不是永久宿主，只是路由事实。
+    """
+
+    if not keys:
+        return
+    cursor = await db.executemany(
+        "UPDATE rag_chunks SET content='', sender_name='', sender_id='', "
+        "item_id='', msg_time=0 WHERE source=? AND msg_id=?",
+        keys,
+    )
+    await cursor.close()
+    tables = ["rag_chunk_embeddings"]
+    if await get_meta(db, "fts_tokenizer"):
+        tables.append("rag_fts")
+    for table in tables:
+        cursor = await db.executemany(
+            f"DELETE FROM {table} WHERE source = ? AND msg_id = ?", keys,
+        )
+        await cursor.close()
+    await clear_skipped(db, keys)
+
+
+async def fetch_routes(
+    db: aiosqlite.Connection, keys: list[tuple[str, str]],
+) -> dict[tuple[str, str], tuple[str, str]]:
+    """批量读已提交路由（会话、群名）；只返回库中确实存在的键。
+
+    空会话也是已提交值：存在性只由「有没有这一行」判断，不能用会话值真假
+    代替，否则空路由会被当成首次建索引而回退 raw，等于把权限借给旧会话。
+    """
+
+    if not keys:
+        return {}
+    rows = await fetch_all(
+        db,
+        "SELECT source, msg_id, session_id, group_name FROM rag_chunks "
+        "WHERE (source, msg_id) IN (SELECT json_extract(value,'$[0]'),"
+        "json_extract(value,'$[1]') FROM json_each(?))",
+        [json.dumps(sorted(keys))],
+    )
+    return {
+        (row["source"], row["msg_id"]): (row["session_id"], row["group_name"])
+        for row in rows
+    }
+
+
+async def fetch_chunks_by_keys(
+    db: aiosqlite.Connection, keys: list[tuple[str, str]],
+) -> dict[tuple[str, str], ChunkRow]:
+    """按 key 批量读当前已提交 chunk；库中没有的键不出现在结果里。
+
+    检索缓存保留的是打分所需的路由与向量，身份与正文会在命中后回读：身份更新
+    与消息迁移都不产生新的向量行，缓存副本无法证明自己仍与库一致。缺行即视为
+    证据已消失，调用方不得再用缓存里的旧值作答。
+    """
+
+    if not keys:
+        return {}
+    ordered = sorted(set(keys))
+    rows = await fetch_all(
+        db,
+        "SELECT * FROM rag_chunks WHERE (source, msg_id) IN (SELECT "
+        "json_extract(value,'$[0]'), json_extract(value,'$[1]') FROM json_each(?))",
+        [json.dumps([list(key) for key in ordered])],
+    )
+    return {(row["source"], row["msg_id"]): chunk_from_row(row) for row in rows}
+
+
 # ------------------------------------------------------------------- FTS --
-
-
 def _fts_ddl(tokenizer: str) -> str:
     return (
         "CREATE VIRTUAL TABLE IF NOT EXISTS rag_fts USING fts5("
@@ -431,6 +514,25 @@ async def upsert_chunks(
         await cursor.close()
 
 
+async def delete_embeddings(
+    db: aiosqlite.Connection, keys: list[tuple[str, str]],
+) -> int:
+    """按 (source, msg_id) 批量删除向量行；返回删除行数。
+
+    正文被改写却没有同时写入新向量时用：旧向量再也证明不了与新正文同版本，
+    留着它会把旧分数贴到新正文上。
+    """
+
+    if not keys:
+        return 0
+    cursor = await db.executemany(
+        "DELETE FROM rag_chunk_embeddings WHERE source = ? AND msg_id = ?", list(keys)
+    )
+    deleted = int(cursor.rowcount or 0)
+    await cursor.close()
+    return deleted
+
+
 async def upsert_embeddings(
     db: aiosqlite.Connection,
     items: list[tuple[str, str]],
@@ -514,12 +616,17 @@ def parse_embedding_rows(
 
 
 async def count_status(db: aiosqlite.Connection) -> dict[str, object]:
-    """状态汇总（/api/rag/status 用）。"""
+    """状态汇总（/api/rag/status 用）；chunks 只计带正文的行。
+
+    出域清理会保留只带路由的占位行，它们没有检索内容；若计入正文行数，
+    界面会在清空后仍显示「索引 1 行、向量 0 条」这类自相矛盾的读数。
+    """
 
     out: dict[str, object] = {}
-    for table in ("rag_chunks", "rag_chunk_embeddings"):
-        row = await fetch_one(db, "SELECT COUNT(*) AS c FROM " + table)
-        out[table] = row["c"] if row else 0
+    row = await fetch_one(db, "SELECT COUNT(*) AS c FROM rag_chunks WHERE content <> ''")
+    out["rag_chunks"] = row["c"] if row else 0
+    row = await fetch_one(db, "SELECT COUNT(*) AS c FROM rag_chunk_embeddings")
+    out["rag_chunk_embeddings"] = row["c"] if row else 0
     out["fts_tokenizer"] = await get_meta(db, "fts_tokenizer") or ""
     return out
 
@@ -528,13 +635,17 @@ async def gc_orphans(
     db: aiosqlite.Connection, raw_keys: set[tuple[str, str]],
 ) -> int:
     """核心宿主集合由调用方提供，索引内部级联清理在同一事务内完成。"""
-    chunks = await fetch_all(db, "SELECT source, msg_id FROM rag_chunks")
+    chunks = await fetch_all(db, "SELECT source, msg_id, content <> '' AS has_content FROM rag_chunks")
     orphan_keys = [(row["source"], row["msg_id"]) for row in chunks
                    if (row["source"], row["msg_id"]) not in raw_keys]
     await delete_chunks(db, orphan_keys)
     removed = len(orphan_keys)
     skipped = await fetch_all(db, "SELECT source, msg_id FROM rag_skipped")
-    indexed_keys = {(row["source"], row["msg_id"]) for row in chunks} - set(orphan_keys)
+    # 只有带正文的 chunk 才算「已入索引」；出域留下的路由占位行正文为空，
+    # 若把它当成已索引，账本每轮都会被清掉，回填随即重新选中并反复消耗预算。
+    # 这里只取布尔标志，不把整库正文搬进内存。
+    indexed_keys = {(row["source"], row["msg_id"]) for row in chunks
+                    if row["has_content"]} - set(orphan_keys)
     stale = [(row["source"], row["msg_id"]) for row in skipped
              if (row["source"], row["msg_id"]) not in raw_keys
              or (row["source"], row["msg_id"]) in indexed_keys]
@@ -559,9 +670,11 @@ async def backfill_candidates(
     db: aiosqlite.Connection, core_rows: list[dict], model: str,
     allowed_sessions: set[tuple[str, str]], limit: int,
 ) -> list[dict]:
-    """按核心键批次反连接；元数据页只筛缺口，正文页再排除空正文。"""
-    core_rows = [row for row in core_rows
-                 if (row["source"], row["session_id"]) in allowed_sessions]
+    """按核心键批次反连接；归属按已提交路由判定，正文页再排除空正文。
+
+    raw 只有首次路由，用它判作用域会让已迁移到别的会话的消息漏索引，
+    也会让出域消息借旧会话复活；库中还没有 chunk 时才回退 raw。
+    """
     if not core_rows or limit <= 0:
         return []
     states = {}
@@ -569,7 +682,8 @@ async def backfill_candidates(
         batch = core_rows[start:start + 400]
         placeholders = ", ".join("(?, ?)" for _ in batch)
         rows = await fetch_all(
-            db, "SELECT k.column1 AS source,k.column2 AS msg_id,c.content AS chunk_content,e.model,"
+            db, "SELECT k.column1 AS source,k.column2 AS msg_id,c.content AS chunk_content,"
+            "c.session_id AS chunk_session,e.model,"
             f"s.msg_id AS skipped_id FROM (VALUES {placeholders}) k "
             "LEFT JOIN rag_chunks c ON c.source=k.column1 AND c.msg_id=k.column2 "
             "LEFT JOIN rag_chunk_embeddings e ON e.source=k.column1 AND e.msg_id=k.column2 "
@@ -584,6 +698,16 @@ async def backfill_candidates(
         state = states.get(key)
         if state is None:
             continue
+        # 归属看已提交路由：raw 只有首次路由，拿它判作用域会让已迁移的会话
+        # 漏索引、并让出域消息在旧会话里复活。首次建索引时 chunk 还不存在，
+        # 此时才回退 raw。
+        route_session = state["chunk_session"]
+        if route_session is None:
+            # 只有「库中没有这一行」才是首次建索引；空会话是已提交的脏路由，
+            # 不可检索，但不能因此借 raw 首次路由拿回权限。
+            route_session = raw["session_id"]
+        if (raw["source"], route_session) not in allowed_sessions:
+            continue
         chunk_content = state["chunk_content"]
         if "raw_content" in raw and not any((content or "").strip(" \t") for content in
                                            (raw["archived_content"], chunk_content, raw["raw_content"])):
@@ -597,10 +721,11 @@ async def backfill_candidates(
 async def skipped_recheck_keys(
     db: aiosqlite.Connection, after: tuple[str, str] | None, limit: int,
 ) -> list[tuple[str, str]]:
-    """稳定键分页，不携带正文；有 chunk 的登记不占复核页。"""
+    """稳定键分页，不携带正文；已有正文的登记不占复核页。"""
     sql = (
         "SELECT k.source,k.msg_id FROM rag_skipped k WHERE NOT EXISTS "
-        "(SELECT 1 FROM rag_chunks c WHERE c.source=k.source AND c.msg_id=k.msg_id)"
+        "(SELECT 1 FROM rag_chunks c WHERE c.source=k.source AND c.msg_id=k.msg_id "
+        "AND c.content <> '')"
     )
     parameters: list[object] = []
     if after is not None:
@@ -622,7 +747,7 @@ async def skipped_recheck_candidates(
     rows = await fetch_all(
         db, "SELECT k.source, k.msg_id FROM rag_skipped k "
         "WHERE NOT EXISTS (SELECT 1 FROM rag_chunks c "
-        "WHERE c.source=k.source AND c.msg_id=k.msg_id) "
+        "WHERE c.source=k.source AND c.msg_id=k.msg_id AND c.content <> '') "
         f"AND (k.source,k.msg_id) IN (VALUES {placeholders}) ORDER BY k.source,k.msg_id",
         [value for key in contents for value in key],
     )
