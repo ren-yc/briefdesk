@@ -233,6 +233,12 @@ def load_truth_rows(paths: list[Path]) -> dict[str, Any]:
             if isinstance(cosine_raw, bool):
                 bad_lines += 1
                 continue
+            # JSON 的 cosine 只可能是数字或字符串；先显式收窄再交给 float()，
+            # 让「非数字字段按坏行跳过」的行为对类型检查可见，也避免把
+            # None/对象悄悄交给 float() 才抛 TypeError。
+            if not isinstance(cosine_raw, (int, float, str)):
+                bad_lines += 1
+                continue
             try:
                 cosine = float(cosine_raw)
             except (TypeError, ValueError):
