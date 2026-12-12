@@ -345,10 +345,36 @@ class RunnerSpawnTest(unittest.TestCase):
             self.assertTrue(scratch.exists())
 
 
+async def test_stub_provider_accepts_role_without_type_error() -> None:
+    """直接调用替身：补了与协议一致的签名后，judge/gen 不再 TypeError。"""
+    from briefdesk.plugins.benchmark.runner import _StubProvider
+
+    stub = _StubProvider()
+    dedup_resp = await stub.chat(
+        [
+            {"role": "system", "content": "信息去重助手"},
+            {"role": "user", "content": "A vs B"},
+        ],
+        temperature=0.1,
+        max_tokens=128,
+        role="judge",
+    )
+    assert dedup_resp.choices[0].message.content
+    title_resp = await stub.chat(
+        [{"role": "system", "content": "重拟一个标题"}],
+        temperature=0.1,
+        max_tokens=64,
+        role="gen",
+    )
+    assert title_resp.choices[0].message.content
+
+
 class RunnerStubSpawnTest(unittest.TestCase):
     """真实 spawn + AI 替身：验证替身入口可达，且替身不吃网络也能跑完。
 
-    与上面的离线用例互补——那条路径根本不调 AI，这条一定调。
+    与上面的离线用例互补——那条路径根本不调 AI，这条一定调。额外证明角色契约
+    真的接到了替身：报告里的 `stub_role_counts` 是替身收到的 role 纯计数回执，
+    它非零而 `egress_summary` 的发送尝试为零，才算「角色传到了、但没出境」。
     """
 
     def test_spawned_run_with_ai_stub(self) -> None:
@@ -394,6 +420,7 @@ class RunnerStubSpawnTest(unittest.TestCase):
                 },
             )
             self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+            self.assertNotIn("TypeError", proc.stderr)
             lines = _read_lines(run_dir / "progress.jsonl")
             self.assertEqual(lines[-1]["kind"], "done")
             payload = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
@@ -404,6 +431,18 @@ class RunnerStubSpawnTest(unittest.TestCase):
             # 替身恒判「不重复」而用例期望 same=true → 记一个假阴性。
             self.assertEqual(summary["skipped"], 0)
             self.assertEqual((summary["tp"], summary["fn"]), (0, 1))
+            # 角色实收：判官调用带着 role=judge 到达替身；回执是纯计数，不进
+            # 出境桶——替身没有网络请求，把它算成发送会让「零出境」假绿。
+            counts = payload["stub_role_counts"]
+            self.assertGreaterEqual(counts.get("judge", 0), 1, counts)
+            self.assertEqual(payload["egress_summary"]["attempt_total"], 0)
+            # 角色快照来自父进程下传的生效档案：未配置 → 未激活，不建通道预算
+            self.assertFalse(payload["ai_roles"]["judge"]["active"])
+            self.assertFalse(payload["ai_roles"]["gen"]["active"])
+            self.assertEqual(
+                payload["ai_roles"]["gen"]["concurrency_state"], "unset"
+            )
+            self.assertNotIn("://", json.dumps(payload["ai_roles"], ensure_ascii=False))
 
 
 if __name__ == "__main__":

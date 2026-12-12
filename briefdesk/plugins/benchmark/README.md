@@ -140,5 +140,5 @@ python -m briefdesk.plugins.benchmark.cli --model deepseek-v4-flash --concurrenc
 
 - **`DatasetError: 用例校验失败`**：`--dry-run` 会列出全部非法用例与字段错误，按提示修正。
 - **dedup 大量"预筛跳过"**：标题重叠不足，未走到 AI；参考上文候选预筛注意。
-- **想测不同模型**：`--model` 覆盖模型名；同一测试集多跑几次可观察判定稳定性。
+- **想测不同模型**：`--model` 覆盖模型名，同一测试集多跑几次可观察判定稳定性。该覆盖**只改主通道**：配置为继承主通道的判官/生成角色会跟着变，显式配置了 `AI_JUDGE_MODEL` / `AI_GEN_MODEL` 的角色保持原值——报告的角色快照记录的就是实际生效值，交叉对比前先看它。
 - **Web 导出的用例去哪了**：用户用例目录 `cases/*.fromweb.json`（classify/dedup/merge/title 四类，合并式文件，不写数据库；含真实聊天内容，已 gitignore，禁止提交）；CLI 未找到 `<feature>.json` 时会自动回退使用它们。

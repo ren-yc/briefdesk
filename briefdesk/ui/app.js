@@ -4571,9 +4571,12 @@ function _envControl(item) {
     // 一项」当成用户改动写回，静默改写配置。
     const shown = String(displayValue);
     if (shown !== "" && !options.includes(shown)) options.unshift(shown);
+    // 空选项的展示文案：角色枚举与隐私开关的「空」各有准确含义（继承主通道 /
+    // 自动），留白会让下拉里出现一行看不见的选项。缺省仍给出通用说明。
+    const emptyLabel = item.emptyOptionLabel || "（继承/自动）";
     return '<select class="settings-select" data-env-key="' + keyAttr + '">'
       + options.map(o => '<option value="' + escAttr(o) + '"'
-        + (String(displayValue) === o ? " selected" : "") + ">" + esc(o) + "</option>").join("")
+        + (String(displayValue) === o ? " selected" : "") + ">" + esc(o === "" ? emptyLabel : o) + "</option>").join("")
       + "</select>";
   }
   if (item.type === "multi") {
@@ -4594,6 +4597,7 @@ function _envControl(item) {
       + (item.min !== undefined ? ' min="' + item.min + '"' : "")
       + (item.max !== undefined ? ' max="' + item.max + '"' : "")
       + (item.step !== undefined ? ' step="' + item.step + '"' : "")
+      + (item.allowEmptyInherit ? ' placeholder="留空 = 继承"' : "")
       + ' value="' + escAttr(String(displayValue)) + '">';
   }
   return '<input type="text" class="env-input" data-env-key="' + keyAttr + '" value="' + escAttr(String(displayValue)) + '">';
@@ -4734,16 +4738,56 @@ function _patchSecretRow(name, fresh) {
   _applyEnvFilter();
 }
 
+// 角色通道启动快照：生效模型/脱敏端点/JSON/推理强度/预算与继承状态。
+// 数据来自 GET /api/settings/env 的 aiChannels（服务端核心侧纯数据解析），
+// 只展示、不参与暂存提交；Key 永不下发，判定用 has_api_key 布尔也不渲染。
+const _CHANNEL_LABELS = { judge: "判官通道", gen: "生成通道" };
+
+function _channelBudgetText(channel) {
+  if (channel.concurrency_state === "inherit") return "继承主并发";
+  if (channel.max_concurrency === null || channel.max_concurrency === undefined || channel.max_concurrency === 0) {
+    return "仅受全局并发限制";
+  }
+  return String(channel.max_concurrency);
+}
+
+function _envAiChannelsHtml() {
+  const channels = (envData && envData.aiChannels) || {};
+  const rows = Object.keys(channels).map(role => {
+    const channel = channels[role] || {};
+    const badge = channel.active
+      ? '<span class="env-badge env-badge-ok">生效</span>'
+      : '<span class="env-badge">未激活 · 回退主通道</span>';
+    const parts = [];
+    if (channel.active) {
+      parts.push("模型：" + _envValueText(channel.model)
+        + (channel.model_inherited ? "（继承主）" : ""));
+      parts.push("端点：" + (channel.api_endpoint || "—")
+        + (channel.api_base_inherited ? "（继承主）" : ""));
+      parts.push("JSON：" + _envValueText(channel.json_mode));
+      parts.push("推理：" + _envValueText(channel.reasoning_effort));
+      parts.push("并发：" + _channelBudgetText(channel));
+    }
+    return '<div class="env-ai-channel">'
+      + '<span class="env-group-title">' + esc(_CHANNEL_LABELS[role] || role) + "</span>" + badge
+      + '<p class="text-muted settings-hint">'
+      + esc(parts.length ? parts.join("；") : "未配置独立通道参数") + "</p></div>";
+  }).join("");
+  return rows ? '<div class="env-ai-channels">' + rows + "</div>" : "";
+}
+
 function renderEnvConfig() {
   const $path = document.getElementById("env-file-path");
   const $items = document.getElementById("env-items");
   const $secrets = document.getElementById("env-secrets");
+  const $channels = document.getElementById("env-ai-channels");
   if (!envData) {
     if ($items) $items.innerHTML = '<p class="text-muted">加载失败，请刷新页面重试</p>';
     // 全局「保存」无需禁用：暂存段对 envData 为空按 skipped 处理，不影响类别/会话保存
     return;
   }
   if ($path) $path.textContent = "暂存文件：" + envData.filePath;
+  if ($channels) $channels.innerHTML = _envAiChannelsHtml();
   if ($items) $items.innerHTML = _envItemsHtml();
   if ($secrets) $secrets.innerHTML = _envSecretsHtml();
   _updateSaveButton();
@@ -4818,9 +4862,18 @@ function _collectEnvChanges() {
       // 整次保存失败（界面只显示笼统的「暂存失败，请检查输入后重试」）。
       const raw = _envInputValue(item);
       oldVal = raw === null || raw === undefined ? "" : String(raw);
-      // 空数字不入 payload：<input type=number> 对非法输入返回空串，提交必 422；
-      // 要清掉已暂存的值请走行内「恢复默认」按钮。
-      if (item.type === "number" && newVal.trim() === "") continue;
+      if (item.type === "number") {
+        // badInput：<input type=number> 对非法输入返回空串。它是「输入到一半」，
+        // 不是「空 = 继承」，本轮不采集——否则会把用户输入的残值静默清成继承。
+        if (el.validity && el.validity.badInput) continue;
+        if (newVal.trim() === "") {
+          // 只有角色并发这类 allowEmptyInherit 字段允许真空值提交（显式继承主
+          // 预算）；其它数字仍按旧规则跳过，清掉已有草稿请用行内「恢复默认」。
+          if (!item.allowEmptyInherit) continue;
+          if (newVal !== oldVal) changes[key] = "";
+          continue;
+        }
+      }
       if (newVal === oldVal) continue;
     }
     if (item.type === "boolean") changes[key] = newVal ? "true" : "false";

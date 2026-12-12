@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
 
-from briefdesk import announcements, paths, pipeline
+from briefdesk import ai_roles, announcements, paths, pipeline
 from briefdesk.config import config
 from briefdesk.plugins.benchmark import store
 
@@ -243,12 +243,51 @@ def _line_count(path: Path) -> int:
         return 0
 
 
+def _role_env_keys() -> dict[str, str]:
+    """角色通道的十个非密钥覆盖键：原始值下传，不做主通道回退。
+
+    传回退后的值会把「未配置」伪装成「显式配置主值」：子进程会因此把角色当成
+    已激活并建出一层父进程没有的通道预算。空串在这里表示「留空」，具体是
+    继承还是未设置由下面的生效档案补齐（见 `_profile_json`）。
+    """
+    return {
+        "AI_JUDGE_MODEL": config.ai_judge_model,
+        "AI_JUDGE_API_BASE": config.ai_judge_api_base,
+        "AI_JUDGE_JSON_MODE": config.ai_judge_json_mode,
+        "AI_JUDGE_REASONING_EFFORT": config.ai_judge_reasoning_effort,
+        "AI_JUDGE_MAX_CONCURRENCY": _env_concurrency(
+            config.ai_judge_max_concurrency
+        ),
+        "AI_GEN_MODEL": config.ai_gen_model,
+        "AI_GEN_API_BASE": config.ai_gen_api_base,
+        "AI_GEN_JSON_MODE": config.ai_gen_json_mode,
+        "AI_GEN_REASONING_EFFORT": config.ai_gen_reasoning_effort,
+        "AI_GEN_MAX_CONCURRENCY": _env_concurrency(config.ai_gen_max_concurrency),
+    }
+
+
+def _env_concurrency(value: int | None) -> str:
+    """并发上限的 env 形态：None（继承）与 0（只受全局限制）必须可区分。"""
+    return "" if value is None else str(value)
+
+
+def _profile_json() -> str:
+    """冻结生效角色档案（JSON，不含 Key）：未激活/unset 与显式空/继承可区分。
+
+    为什么不能只靠十个环境变量：空串在 env 里只能表达「显式留空 = 继承主」，
+    表达不了「未设置」；而生成角色缺省预算 1 只在激活时生效——两者混用会让
+    子进程把父进程未激活的角色当成激活，或把缺省 1 读成继承主预算（4）。
+    """
+    return json.dumps(ai_roles.build_profile(config), ensure_ascii=False, sort_keys=True)
+
+
 def _child_env() -> dict[str, str]:
     """把父进程**当前生效**的 benchmark 非密钥配置下传给子进程。
 
     设置页的非密钥改动是「暂存、重启后生效」，而子进程会重新读 .env 与暂存文件，
     拿到的是尚未生效的值——两条路径可能不是同一套实验配置。环境变量优先级高于
-    暂存文件，故在这里显式下传。密钥不下传，子进程仍走自己的密钥来源。
+    暂存文件，故在这里显式下传。密钥不下传，子进程仍走自己的密钥来源；父环境
+    里本来就存在的同名 Key 随 `dict(os.environ)` 自然继承，不额外解密注入。
     """
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
@@ -277,6 +316,9 @@ def _child_env() -> dict[str, str]:
             ),
             "DEDUP_STRONG_THRESHOLD": str(config.dedup_strong_threshold),
             "MERGE_PREFILTER_THRESHOLD": str(config.merge_prefilter_threshold),
+            # 角色通道：十个原始值 + 生效档案。档案不含 Key，也只编码非密钥字段。
+            **_role_env_keys(),
+            "BRIEFDESK_BENCH_AI_PROFILE": _profile_json(),
         }
     )
     return env

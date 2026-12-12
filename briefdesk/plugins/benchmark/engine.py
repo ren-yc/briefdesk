@@ -20,9 +20,9 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
-from briefdesk import ai_ports, telemetry
+from briefdesk import ai_ports, ai_roles, telemetry
+from briefdesk.ai_roles import provider_label
 from briefdesk.config import config
 from briefdesk.db import ItemText, delete_items, get_item_texts_by_ids, insert_item
 from briefdesk.plugins.benchmark.metrics import (
@@ -72,35 +72,6 @@ FROMWEB_SOURCE_LABEL = "cases/*.fromweb.json"  # 网页导出用例的 dataset �
 _TELEMETRY_SOURCE = "bench"
 
 
-def provider_label(api_base: str) -> str:
-    """端点的脱敏归类：只输出 `ollama` / `deepseek` / `custom`，空配置输出空串。
-
-    为什么报告需要这一位：同一个模型名打到本机 ollama 与云端 API 的结果不可互比，
-    而报告此前只记 `model`——两轮看起来同配置、实为不同供应商，事后无从分辨，
-    回归对比就在比较两件不同的事。曾经直接记 `ai_api_base` 又走得太远：完整 URL
-    含主机名与端口（内网自建服务时就是内网拓扑），而报告 JSON 会长期留在用户目录、
-    也可能被贴进 issue，属隐私面。枚举是这两者之间唯一站得住的取舍。
-
-    解析用 `urlsplit`：无 scheme 的写法（`localhost:11434`）会被当成
-    scheme='localhost'、hostname 为 None → 归 `custom`。不猜、不补 scheme——
-    补出来的归类会让读者误信「这就是本机 ollama」。
-    """
-    if not api_base:
-        return ""
-    try:
-        parsed = urlsplit(api_base)
-        port = parsed.port
-    except ValueError:
-        # 端口越界等畸形 URL：降级 custom，绝不让基准因为一行配置而整轮失败
-        return "custom"
-    host = (parsed.hostname or "").lower()
-    if port == 11434 or "ollama" in host:
-        return "ollama"
-    if "deepseek" in host:
-        return "deepseek"
-    return "custom"
-
-
 def _egress_summary(baseline: dict[str, int]) -> dict[str, Any]:
     """出境观测摘要（脱敏）：只落汇总数字与可用性状态位。
 
@@ -133,6 +104,31 @@ def _egress_summary(baseline: dict[str, int]) -> dict[str, Any]:
         "sdk_retry_total": retries,
         "sdk_retry_observed": observed > 0,
     }
+
+
+# 基准替身的角色回执计数前缀：只证明「role 真的传到了替身」，不是出境尝试。
+# 替身没有网络请求，把它记进 ai.egress.* 会让「stub 零出境」的对照假绿。
+_STUB_ROLE_PREFIX = "benchmark.stub.chat."
+
+
+def _stub_role_counts(baseline: dict[str, int]) -> dict[str, int]:
+    """本轮替身收到的角色回执（逐角色减去运行开始基线，避免历史调用混入）。
+
+    遥测计数器键形如 `指标|源`（替身不设源维度 → 空源），因此角色名取竖线前的
+    部分；保留 `|` 会得到 `judge|` 这种看起来像别的角色的键。
+    """
+    counters = telemetry.snapshot().get("counters") or {}
+    counts: dict[str, int] = {}
+    for key, value in counters.items():
+        if not key.startswith(_STUB_ROLE_PREFIX):
+            continue
+        role = key[len(_STUB_ROLE_PREFIX) :].split("|", 1)[0]
+        if not role:
+            continue
+        delta = value - baseline.get(key, 0)
+        if delta > 0:
+            counts[role] = counts.get(role, 0) + delta
+    return counts
 
 
 def benchmark_config_snapshot() -> dict[str, Any]:
@@ -613,6 +609,11 @@ def _build_payload(
         # 出境观测摘要：只落汇总数字与状态位，不带端点、密钥或身份值。
         # sdk_retry_observed=false 表示「重试值未知」，消费方不得把它读成零。
         "egress_summary": _egress_summary(egress_baseline or {}),
+        # 角色通道的脱敏生效快照：只有供应商枚举、模型、JSON/effort、预算与
+        # 激活状态；不含 Key/URL/host/port（报告会长期落盘、也可能被贴进 issue）。
+        "ai_roles": ai_roles.role_report_snapshot(config),
+        # 替身角色回执：stub 模式下证明判官/生成调用真的带上了 role。
+        "stub_role_counts": _stub_role_counts(egress_baseline or {}),
         "concurrency": max(1, concurrency),
         "elapsed_sec": total_elapsed,
         "features": {

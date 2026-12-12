@@ -15,6 +15,7 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -251,14 +252,25 @@ class SupervisorTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_subprocess_run_completes_and_serves_report(self) -> None:
         self.settings = _settings(mode="subprocess")
-        env = dict(os.environ)
-        env["EMBED_API_BASE"] = ""  # 判重缓存不去建向量：夹具要真正离线
-        with patch.object(supervisor, "_child_env", lambda: env):
+        from briefdesk.config import config
+
+        original_fields = set(config.model_fields_set)
+        # 走**真实** _child_env：让角色十键与生效档案真的经过一次父子进程传递，
+        # 子进程报告里的角色快照才能证明 profile 被应用（mock 掉就只测了个空壳）。
+        with (
+            patch.object(config, "embed_api_base", ""),  # 判重缓存不去建向量
+            patch.object(config, "ai_gen_api_base", "http://127.0.0.1:9/v1"),
+            patch.object(config, "ai_gen_max_concurrency", 1),
+            # setattr 会把字段记进显式来源集合；不清空会让后续用例把临时覆盖
+            # 读成「用户显式配置」（显式并发是角色激活条件的一部分）。
+            patch.object(config, "__pydantic_fields_set__", set()),
+        ):
             info = await supervisor.start(["dedup"])
             for _ in range(1200):
                 if not supervisor.is_running():
                     break
                 await asyncio.sleep(0.1)
+        config.__pydantic_fields_set__ = original_fields
         self.assertFalse(supervisor.is_running(), "子进程未在限时内结束")
 
         dirs = list(self.run_root.iterdir())
@@ -277,8 +289,18 @@ class SupervisorTest(unittest.IsolatedAsyncioTestCase):
         assert payload is not None
         self.assertEqual(payload["run_id"], info["run_id"])
         self.assertIn("dedup", payload["features"])
+        # 角色生效档案跨进程等价：父进程把生成通道冻结成 explicit 1，子进程
+        # 重建出的快照必须仍是激活 + 峰值 1（不能退化成「继承主预算」）。
+        gen = payload["ai_roles"]["gen"]
+        self.assertTrue(gen["active"], gen)
+        self.assertEqual(gen["max_concurrency"], 1)
+        self.assertEqual(gen["concurrency_state"], "explicit")
+        # 判官未配置 → 未激活，不因缺省属性值建通道
+        self.assertFalse(payload["ai_roles"]["judge"]["active"])
+        self.assertNotIn("127.0.0.1", json.dumps(payload, ensure_ascii=False))
         html = supervisor.report_html()
         self.assertTrue(html and "html" in html.lower())
+        self.assertIn("生成通道", html or "")
 
         state = supervisor.state()
         self.assertFalse(state["running"])
@@ -286,31 +308,58 @@ class SupervisorTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("summary", state)
 
     def test_child_env_carries_effective_benchmark_config(self) -> None:
-        """子进程环境必须带生效的 benchmark 行为配置。
+        """子进程环境必须带生效的 benchmark 行为配置与角色生效档案。
 
         直接调真实实现——既有的子进程用例会把 _child_env mock 掉，用它断言等于
         什么都没测（下传键名改错也不会红）。
         """
+        from briefdesk import ai_roles
         from briefdesk.config import config
 
-        with (
-            patch.object(config, "ai_reasoning_effort", "off"),
-            patch.object(config, "ai_model", "m1"),
-            patch.object(config, "ai_json_mode", "on"),
-            patch.object(config, "ai_pseudonymize_names", "on"),
-            patch.object(config, "max_classify_tokens", 1234),
-            patch.object(config, "ai_vision_enabled", True),
-            patch.object(config, "ai_vision_max_images", 7),
-            patch.object(config, "embed_api_base", ""),
-            patch.object(config, "embed_model", ""),
-            patch.object(config, "embed_batch_size", 9),
-            patch.object(config, "dedup_similarity_threshold", 0.11),
-            patch.object(config, "dedup_embed_threshold", 0.77),
-            patch.object(config, "dedup_embed_top_k", 5),
-            patch.object(config, "dedup_embed_fallback_threshold", 0.44),
-            patch.object(config, "dedup_strong_threshold", 0.98),
-        ):
+        # 二十多个配置项超过 with 语句的静态嵌套上限，改用 ExitStack 逐个压栈。
+        overrides: dict[str, object] = {
+            "ai_reasoning_effort": "off",
+            "ai_model": "m1",
+            "ai_json_mode": "on",
+            "ai_pseudonymize_names": "on",
+            "max_classify_tokens": 1234,
+            "ai_vision_enabled": True,
+            "ai_vision_max_images": 7,
+            "embed_api_base": "",
+            "embed_model": "",
+            "embed_batch_size": 9,
+            "dedup_similarity_threshold": 0.11,
+            "dedup_embed_threshold": 0.77,
+            "dedup_embed_top_k": 5,
+            "dedup_embed_fallback_threshold": 0.44,
+            "dedup_strong_threshold": 0.98,
+            # 判官：模型激活、并发显式 2；JSON/effort 原始留空 → 条件默认由
+            # 子进程用同一套解析重算，档案里记 inherit 而不是把 on/off 写死。
+            "ai_judge_model": "judge-m",
+            "ai_judge_api_base": "",
+            "ai_judge_json_mode": "",
+            "ai_judge_reasoning_effort": "",
+            "ai_judge_max_concurrency": 2,
+            # 生成：全部未配置 → 档案必须写 unset，不能写空串（空串会被子进程
+            # 读成显式继承，把缺省 1 变成继承主预算）。
+            "ai_gen_model": "",
+            "ai_gen_api_base": "",
+            "ai_gen_json_mode": "",
+            "ai_gen_reasoning_effort": "",
+            "ai_gen_max_concurrency": 1,
+        }
+        original_fields = set(config.model_fields_set)
+        with ExitStack() as stack:
+            for name, value in overrides.items():
+                stack.enter_context(patch.object(config, name, value))
+            # pydantic 的 setattr 会把被写字段记进 fields_set（显式并发来源是激活
+            # 条件的一部分），这些临时覆盖必须在判定期间清空来源标记。
+            stack.enter_context(
+                patch.object(config, "__pydantic_fields_set__", set())
+            )
             env = supervisor._child_env()
+            expected_profile = ai_roles.build_profile(config)
+        config.__pydantic_fields_set__ = original_fields
         self.assertEqual(env.get("AI_REASONING_EFFORT"), "off")
         self.assertEqual(env.get("AI_MODEL"), "m1")
         self.assertEqual(env.get("AI_JSON_MODE"), "on")
@@ -328,17 +377,85 @@ class SupervisorTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(env.get("DEDUP_EMBED_TOP_K"), "5")
         self.assertEqual(env.get("DEDUP_EMBED_FALLBACK_THRESHOLD"), "0.44")
         self.assertEqual(env.get("DEDUP_STRONG_THRESHOLD"), "0.98")
-        for secret_name in ("AI_API_KEY", "EMBED_API_KEY", "RAG_API_KEY"):
+        for secret_name in (
+            "AI_API_KEY",
+            "EMBED_API_KEY",
+            "RAG_API_KEY",
+            "AI_JUDGE_API_KEY",
+            "AI_GEN_API_KEY",
+        ):
             self.assertNotIn(secret_name, env)
-        # 只查「本函数显式下传」的键，不受宿主环境里恰好存在的同名变量干扰；
-        # role 键不在本次下传范围（角色配置与父进程解析另有改动），提前夹带一个
-        # 半成品键会让子进程读到与父进程不一致的角色口径。
-        explicit = {key for key, value in env.items() if os.environ.get(key) != value}
+        # 角色十键：传**原始值**，不传主通道回退值（否则子进程会把「未配置」
+        # 读成「显式配置主值」并多出一层父进程没有的通道预算）。
+        self.assertEqual(env.get("AI_JUDGE_MODEL"), "judge-m")
+        self.assertEqual(env.get("AI_JUDGE_API_BASE"), "")
+        self.assertEqual(env.get("AI_JUDGE_JSON_MODE"), "")
+        self.assertEqual(env.get("AI_JUDGE_REASONING_EFFORT"), "")
+        self.assertEqual(env.get("AI_JUDGE_MAX_CONCURRENCY"), "2")
+        self.assertEqual(env.get("AI_GEN_MODEL"), "")
+        self.assertEqual(env.get("AI_GEN_MAX_CONCURRENCY"), "1")
+        # 生效档案与父进程解析同源：判官被原始模型激活，未显式给的 JSON/effort
+        # 记 inherit（子进程用同一套条件默认重算）；生成全部 unset。
+        profile = json.loads(env["BRIEFDESK_BENCH_AI_PROFILE"])
+        self.assertEqual(profile, expected_profile)
+        self.assertEqual(profile["judge"]["model"], {"state": "explicit", "value": "judge-m"})
+        self.assertEqual(profile["judge"]["json_mode"], {"state": "inherit"})
         self.assertEqual(
-            sorted(k for k in explicit if k.startswith(("AI_JUDGE_", "AI_GEN_"))),
-            [],
-            "不得提前下传 role 键",
+            profile["judge"]["max_concurrency"], {"state": "explicit", "value": 2}
         )
+        self.assertEqual(profile["gen"]["max_concurrency"], {"state": "unset"})
+        self.assertEqual(profile["gen"]["model"], {"state": "unset"})
+        self.assertNotIn("api_key", json.dumps(profile))
+
+    def test_child_profile_roundtrips_effective_roles(self) -> None:
+        """父进程冻结的档案在子进程重建出同一份生效角色状态。
+
+        失败模式：只靠十个环境变量的空串表达不了「未设置」——生成角色的缺省
+        预算 1 会被读成「显式空 = 继承主预算」，父子同一实验配置跑出不同峰值。
+        """
+        from briefdesk import ai_roles
+        from briefdesk.config import Settings, config
+
+        original_fields = set(config.model_fields_set)
+        overrides: dict[str, object] = {
+            "ai_model": "main-model",
+            "ai_api_base": "https://main.invalid/v1",
+            "ai_max_concurrency": 4,
+            "ai_judge_json_mode": "auto",
+            "ai_gen_api_base": "http://127.0.0.1:11434/v1",
+            "ai_gen_max_concurrency": 1,
+        }
+        with ExitStack() as stack:
+            for name, value in overrides.items():
+                stack.enter_context(patch.object(config, name, value))
+            stack.enter_context(
+                patch.object(config, "__pydantic_fields_set__", set())
+            )
+            env = supervisor._child_env()
+            parent_profile = ai_roles.build_profile(config)
+        config.__pydantic_fields_set__ = original_fields
+        role_env = {
+            key: value
+            for key, value in env.items()
+            if key.startswith(("AI_JUDGE_", "AI_GEN_"))
+        }
+        # 子进程视角：只把十个角色键 + 主通道键注入环境，再构造新 Settings，
+        # 然后应用父进程档案——与 runner 的真实顺序一致（先加载后应用）。
+        with patch.dict(os.environ, role_env):
+            child = Settings(_env_file=[])
+        ai_roles.apply_profile(child, json.loads(env["BRIEFDESK_BENCH_AI_PROFILE"]))
+        self.assertEqual(ai_roles.build_profile(child), parent_profile)
+        # 显式 auto 覆盖条件默认：judge JSON 保留 auto，不是 on
+        self.assertEqual(
+            ai_roles.resolve_role(child, "judge").json_mode,
+            "auto",
+        )
+        # 生成角色被本地端点激活，缺省并发 1 是显式值而不是 inherit。
+        gen = ai_roles.resolve_role(child, "gen")
+        self.assertTrue(gen.active)
+        self.assertEqual(gen.concurrency_state, "explicit")
+        self.assertEqual(gen.max_concurrency, 1)
+        self.assertTrue(gen.allow_local_json_auto)
 
     async def test_state_does_not_scan_disk_while_running(self) -> None:
         """运行期间 state() 不扫盘：这是 3s 轮询的热路径，而扫盘是同步 I/O。

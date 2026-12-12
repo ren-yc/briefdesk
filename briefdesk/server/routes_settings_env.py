@@ -20,9 +20,12 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from briefdesk.ai_roles import role_ui_snapshot
 from briefdesk.config import (
     PSEUDONYMIZE_NAMES_VALUES,
     REASONING_EFFORT_VALUES,
+    ROLE_JSON_MODE_VALUES,
+    ROLE_REASONING_EFFORT_VALUES,
     Settings,
     config,
 )
@@ -113,6 +116,58 @@ _CORE_UI: dict[str, dict[str, Any]] = {
         "hint": "auto=仅当 AI 端点在远端时启用（本地模型不改写输入）；"
                 "on=强制启用；off=强制关闭。只替换姓名/群名这类展示名，"
                 "不改正文与编号，也不是全字段匿名",
+        "emptyOptionLabel": "自动（auto）",
+    },
+    # 判官/生成通道：两组同构。中文文案必须齐（缺条目会回落英文标签），
+    # 空选项文案要说明「留空 = 继承主通道」，不能让下拉里只显示一个空行。
+    "AI_JUDGE_MODEL": {
+        "label": "判官通道模型",
+        "hint": "去重判票与合并判定使用；留空继承主通道的 AI 模型",
+    },
+    "AI_JUDGE_API_BASE": {
+        "label": "判官通道 API 地址",
+        "hint": "留空继承主通道的 API 地址",
+    },
+    "AI_JUDGE_API_KEY": {"label": "判官通道 API Key"},
+    "AI_JUDGE_JSON_MODE": {
+        "label": "判官通道 JSON 模式",
+        "hint": "留空时：判官模型或地址已单独配置则默认 on，否则继承主通道；"
+                "auto/on/off 显式覆盖这一默认",
+        "emptyOptionLabel": "继承主通道",
+    },
+    "AI_JUDGE_REASONING_EFFORT": {
+        "label": "判官通道推理强度",
+        "hint": "留空时：判官模型或地址已单独配置则默认 off（判官只回布尔，"
+                "思考增加锁内耗时），否则继承主通道",
+        "emptyOptionLabel": "继承主通道",
+    },
+    "AI_JUDGE_MAX_CONCURRENCY": {
+        "label": "判官通道并发上限",
+        "hint": "0 = 只受全局并发限制；留空 = 继承主通道并发；正数 = 该通道单独许可",
+    },
+    "AI_GEN_MODEL": {
+        "label": "生成通道模型",
+        "hint": "合并后重拟标题使用；留空继承主通道的 AI 模型",
+    },
+    "AI_GEN_API_BASE": {
+        "label": "生成通道 API 地址",
+        "hint": "留空继承主通道的 API 地址",
+    },
+    "AI_GEN_API_KEY": {"label": "生成通道 API Key"},
+    "AI_GEN_JSON_MODE": {
+        "label": "生成通道 JSON 模式",
+        "hint": "留空继承主通道；auto/on/off 覆盖主通道设置",
+        "emptyOptionLabel": "继承主通道",
+    },
+    "AI_GEN_REASONING_EFFORT": {
+        "label": "生成通道推理强度",
+        "hint": "留空继承主通道；auto/omit 不发送该参数",
+        "emptyOptionLabel": "继承主通道",
+    },
+    "AI_GEN_MAX_CONCURRENCY": {
+        "label": "生成通道并发上限",
+        "hint": "激活该通道后默认 1（慢生成不占满全局预算）；0 = 只受全局限制；"
+                "留空 = 继承主通道并发",
     },
     "MAX_CLASSIFY_TOKENS": {"label": "单次分类最大输出 token"},
     "BACKFILL_HOURS": {"label": "历史回填窗口（小时）", "hint": "-1 = 拉取全部历史（耗时且 AI 调用激增，慎用）"},
@@ -180,6 +235,12 @@ def _core_schema() -> list[dict[str, Any]]:
             # 消费。不登记空选项的话，用户把下拉清空会得到 422（该项保存失败），
             # 而启动期又明确接受空串——两条路径对同一份文件给出不同答案。
             "AI_PSEUDONYMIZE_NAMES": ["", *PSEUDONYMIZE_NAMES_VALUES],
+            # 角色通道枚举：空选项必须登记（留空 = 继承主通道），否则清空下拉
+            # 会 422，而启动期明确接受空串——两条路径对同一份文件给出不同答案。
+            "AI_JUDGE_JSON_MODE": list(ROLE_JSON_MODE_VALUES),
+            "AI_GEN_JSON_MODE": list(ROLE_JSON_MODE_VALUES),
+            "AI_JUDGE_REASONING_EFFORT": list(ROLE_REASONING_EFFORT_VALUES),
+            "AI_GEN_REASONING_EFFORT": list(ROLE_REASONING_EFFORT_VALUES),
         },
     )
     for item in items:
@@ -193,6 +254,8 @@ def _core_schema() -> list[dict[str, Any]]:
 #: == set(Settings.KEYRING_FIELDS.values())。
 _SECRET_LABELS = {
     "AI_API_KEY": "AI API Key",
+    "AI_JUDGE_API_KEY": "判官通道 API Key",
+    "AI_GEN_API_KEY": "生成通道 API Key",
     "EMBED_API_KEY": "嵌入 API Key",
     "WEFLOW_API_TOKEN": "weflow 访问令牌",
     "WEFLOW_IMG_AES_KEY": "weflow 图片 AES 解密密钥",
@@ -598,6 +661,10 @@ async def api_settings_env():
     return {
         "filePath": str(get_settings_file()),
         "items": items,
+        # 角色通道启动快照（纯数据、核心侧解析）：生效模型/脱敏端点/JSON/effort/
+        # 预算与继承状态，**不含 Key**。与基准报告的脱敏快照分开：这里为了核对
+        # 「判官发到哪」允许展示去掉凭据与 query 的端点，报告不允许外带主机拓扑。
+        "aiChannels": role_ui_snapshot(config),
         "pluginOptions": plugin_names,
         "plugins": plugins_data,
         # PLUGINS 的来源 = 真正压住该键的那一层（env/dotenv 时前端禁用开关）。

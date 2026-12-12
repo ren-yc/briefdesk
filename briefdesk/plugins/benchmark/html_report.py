@@ -1,8 +1,12 @@
 """自包含 HTML 图表报告 — 内联 CSS + SVG 图表，无外部资源，浏览器直接打开。
 
 输入与 JSON 导出共用同一 payload（engine._build_payload 产物）：
-{"run_id", "generated_at", "model", "concurrency", "config",
- "elapsed_sec", "features": {feature: {"dataset", "elapsed_sec", "summary": {...}, "cases": [逐用例 dict]}}}
+{"run_id", "generated_at", "model", "concurrency", "config", "egress_summary",
+ "ai_roles", "stub_role_counts", "elapsed_sec",
+ "features": {feature: {"dataset", "elapsed_sec", "summary": {...}, "cases": [逐用例 dict]}}}
+
+新字段按「缺字段显示 -」处理：历史报告没有角色快照与出境摘要，渲染层不得因为
+字段缺席而报错，也不得把缺席读成「零出境/未激活」。
 """
 
 from __future__ import annotations
@@ -87,6 +91,57 @@ def _provider_text(config: dict[str, Any], key: str) -> str:
     return label
 
 
+def _role_text(payload: dict[str, Any], role: str) -> str:
+    """角色通道快照的单行展示；旧报告没有该字段时显示「-」。
+
+    只消费脱敏字段（供应商枚举、模型、JSON/effort、预算），绝不拼接 URL——
+    报告会长期落盘、也可能被贴进 issue，主机名与端口属隐私面。
+    """
+    roles = payload.get("ai_roles")
+    if not isinstance(roles, dict):
+        return "-"
+    entry = roles.get(role)
+    if not isinstance(entry, dict):
+        return "-"
+    if not entry.get("active"):
+        return "未激活（回退主通道）"
+    state = entry.get("concurrency_state")
+    budget = entry.get("max_concurrency")
+    if state == "inherit":
+        budget_text = "继承主并发"
+    elif budget:
+        budget_text = f"并发 {budget}"
+    else:
+        budget_text = "仅受全局限制"
+    return (
+        f"{entry.get('provider') or '未配置'} / {entry.get('model', '')}"
+        f" · JSON {entry.get('json_mode', '')}"
+        f" · 推理 {entry.get('reasoning_effort', '')} · {budget_text}"
+    )
+
+
+def _egress_text(payload: dict[str, Any]) -> str:
+    """出境摘要的单行展示；遥测关闭/旧报告时明确写「未知」，不写成零。"""
+    summary = payload.get("egress_summary")
+    if not isinstance(summary, dict):
+        return "-"
+    text = (
+        f"远端尝试 {summary.get('attempt_total')} · "
+        f"SDK 重试 {summary.get('sdk_retry_total')}"
+    )
+    observed = summary.get("sdk_retry_observed")
+    if observed is True:
+        text += "（可信）"
+    elif observed is False:
+        text += "（未知：遥测关闭或钩子未生效）"
+    stub_counts = payload.get("stub_role_counts")
+    if isinstance(stub_counts, dict) and stub_counts:
+        text += " · 替身回执 " + "、".join(
+            f"{role} {count}" for role, count in sorted(stub_counts.items())
+        )
+    return text
+
+
 def _header(payload: dict[str, Any]) -> str:
     """报告头：运行状态与配置分两行，避免一行过长折成两截。
 
@@ -107,6 +162,9 @@ def _header(payload: dict[str, Any]) -> str:
     ]
     config_meta = [
         ("JSON 模式", config.get("json_mode", "")),
+        ("判官通道", _role_text(payload, "judge")),
+        ("生成通道", _role_text(payload, "gen")),
+        ("出境观测", _egress_text(payload)),
         ("分类最大输出", config.get("max_classify_tokens", "")),
         ("视觉分类", vision),
         ("视觉图片上限", config.get("vision_max_images", "")),

@@ -1,18 +1,30 @@
-"""OpenAI 兼容 AI 供应商引擎 — chat（共享客户端 / 推理强度与 JSON 开关 / 并发预算）与嵌入。
+"""OpenAI 兼容 AI 供应商引擎 — chat（共享客户端 / 推理强度与 JSON 开关 / 两级并发预算）与嵌入。
 
 由 ai_provider 插件持有本引擎；引擎模块（classify/dedup/merge）不直接
 import 本模块，统一经 core 的 briefdesk.ai_ports 端口函数调用。供应商无关的
 工具（JSON 修复解析、余弦相似度）定义在 briefdesk.ai_ports，本模块不 re-export
 ——需要它们的一方直接 import 端口模块，避免同一符号两处来源。
 
+角色路由的解析入口是 `_resolve_channel`：调用级参数 > role 级配置 > 主通道，
+逐字段回退；判官条件默认只看**原始** role 模型/端点是否非空。配置的纯数据
+解析在 `briefdesk.ai_roles`（设置页与基准子进程共用同一份），本模块只负责
+客户端选择、许可与 SDK 参数。
+
+并发预算分两级：`get_ai_semaphore` 的全局层 + 按角色/上限缓存的通道层。固定
+「先全局后通道」，排队共享同一个 monotonic deadline，第二级只拿剩余时间；请求
+本身仍使用完整 timeout。持有通道许可期间不得再嵌套获取其他角色，否则两级
+许可可能互相等待。
+
 出境观测也在这里接线：每次显式 create 之前计一次发送尝试（本地/远端分桶），
 并用 httpx 请求钩子把 SDK 内部重试单独计数；等并发许可（排队）阶段的超时与
 取消单独进 `ai.queue.*`，不占发送桶——口径说明见下方 `_sending`、
-`_queue_permit` 与 `_on_sdk_request`。
+`_budget_permit` 与 `_on_sdk_request`。
 """
 
 import asyncio
+import dataclasses
 import logging
+import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -29,7 +41,7 @@ from openai import (
 from openai.types import CreateEmbeddingResponse
 from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
 
-from briefdesk import ai_egress, announcements
+from briefdesk import ai_egress, ai_ports, ai_roles, announcements
 from briefdesk.config import config
 from briefdesk.plugin.base import AIProvider, ChatResponse
 
@@ -37,6 +49,9 @@ logger = logging.getLogger(__name__)
 
 _client: AsyncOpenAI | None = None
 _ai_semaphore: asyncio.Semaphore | None = None
+# 角色通道层的信号量缓存：键为 (role, limit)。limit 是通道层自己的上限（不是
+# 全局预算），同一角色配置改动后上限变化会换一个键，旧实例自然失效。
+_channel_sems: dict[tuple[str, int], asyncio.Semaphore] = {}
 _embed_client: AsyncOpenAI | None = None
 # 备用通道客户端缓存：键为 (base_url, api_key)。调用方（如 rag 插件）从自己的
 # 配置域传入 override，同一组合复用同一实例，避免逐次调用重建连接池。
@@ -162,7 +177,7 @@ async def _on_sdk_request(request: httpx.Request) -> None:
 
 
 @contextmanager
-def _sending(port: str, base: str) -> Iterator[None]:
+def _sending(port: str, base: str, role: str | None = None) -> Iterator[None]:
     """一次显式 create 的观测窗口：先记发送尝试，再装本地的重试观测状态。
 
     必须在「已拿到并发许可、即将 create」处进入。排队失败（超时/取消）、替身
@@ -174,64 +189,116 @@ def _sending(port: str, base: str) -> Iterator[None]:
     「有没有拿到 HTTP 响应」。若按后者划线，上游 4xx/5xx 与本地序列化错误都会
     从出境读数里消失，「发过但失败」看起来就成了「没发」。
 
-    角色由端口层写入的元数据决定（目前只有主通道，即 `main`）；直接调用引擎时
-    拿到安全默认值，不会因为没有元数据就丢计数。端口取调用点自己的，不由元数据
-    决定：端口是代码路径的属性，一次误设的元数据不该把 rag 的发送记进 chat 桶。
+    role：本次调用的角色标签。端口层会把它写进元数据（dedup/merge 的判官与
+    标题调用），通常传 None 让本层读元数据；直接调用引擎（测试、其它内部
+    调用点）时显式传入，才不会因为缺少元数据把角色化请求记进主通道桶。
+    端口取调用点自己的，不由元数据决定：端口是代码路径的属性，一次误设的元数据
+    不该把 rag 的发送记进 chat 桶。
 
     收尾时若本次 create 读到了重试序号头且计数从未失败，才记一次观测可用：
     该计数与发送尝试同口径（按 create 计），报告侧用它判断「SDK 重试读数」
     是可信的零还是未知——遥测开关替代不了这个判断，钩子没挂上或头不可读时
     一次重试都不会被记，把零当可信会静默丢掉全部内部重试。
     """
-    role = ai_egress.current_metadata().role
-    is_local = ai_egress.record_send_attempt(port, role, base)
-    tracker = _SdkRetryTracker(port, role, is_local=is_local)
+    effective_role = ai_egress.current_metadata().role if role is None else role
+    is_local = ai_egress.record_send_attempt(port, effective_role, base)
+    tracker = _SdkRetryTracker(port, effective_role, is_local=is_local)
     token = _RETRY_TRACKER.set(tracker)
     try:
         yield
     finally:
         _RETRY_TRACKER.reset(token)
         if tracker.header_seen and not tracker.record_failed:
-            ai_egress.record_retry_observed(port, role, is_local)
+            ai_egress.record_retry_observed(port, effective_role, is_local)
+
+
+def _queue_role(role: str | None) -> str:
+    """排队失败归属的角色：显式角色优先，否则用端口层写入的元数据。"""
+    return ai_egress.current_metadata().role if role is None else role
+
+
+async def _acquire_queued(
+    sem: asyncio.Semaphore | None, port: str, role: str, deadline: float | None
+) -> bool:
+    """等一个并发许可，只把**排队阶段**的失败记进排队桶。
+
+    deadline 是本次调用两级排队的共同期限（None = 不限时）：第二级只能用第一级
+    剩下的时间，不能重新给一份完整 timeout——否则「先全局后通道」两次等待各自
+    超时，判官在锁内的最坏持有时间会翻倍，短超时的本意就失效了。
+
+    sem 为 None 表示该层不限制：没有排队阶段，任何桶都不记，也跳过限期检查。
+    """
+    if sem is None:
+        return False
+    remaining = None if deadline is None else deadline - time.monotonic()
+    if remaining is not None and remaining <= 0:
+        # 上一级已经把排队期限耗完：本次请求根本没进过等待，与等待超时同口径。
+        ai_egress.record_queue_timeout(port, role)
+        raise TimeoutError("AI 并发许可排队超时")
+    try:
+        if remaining is None:
+            await sem.acquire()
+        else:
+            await asyncio.wait_for(sem.acquire(), remaining)
+        return True
+    except TimeoutError:
+        ai_egress.record_queue_timeout(port, role)
+        raise
+    except asyncio.CancelledError:
+        ai_egress.record_queue_cancelled(port, role)
+        raise
+
+
+@asynccontextmanager
+async def _budget_permit(
+    global_sem: asyncio.Semaphore | None,
+    channel_sem: asyncio.Semaphore | None,
+    port: str,
+    *,
+    role: str | None = None,
+    timeout: float | None = None,
+) -> AsyncIterator[None]:
+    """两级并发许可：固定先全局后通道，失败时归还已拿到的层。
+
+    为什么两级共享一个 deadline：判官/生成请求可选地多一层通道预算，如果把
+    timeout 分别给两级，一次调用最坏要等 2×timeout 才发出，而调用方（存储锁内
+    的判官）是按单次 timeout 设计最坏持有时间的。请求本身仍获得完整 timeout
+    ——排队和传输是两个阶段，缩短传输超时会改变既有语义。
+
+    释放顺序与获取相反（先通道后全局）；二级超时/取消、SDK 异常都走 finally，
+    取消继续向上抛，绝不吞成成功。
+    """
+    resolved_role = _queue_role(role)
+    deadline = None if timeout is None else time.monotonic() + timeout
+    global_acquired = False
+    channel_acquired = False
+    try:
+        global_acquired = await _acquire_queued(
+            global_sem, port, resolved_role, deadline
+        )
+        channel_acquired = await _acquire_queued(
+            channel_sem, port, resolved_role, deadline
+        )
+        yield
+    finally:
+        if channel_acquired and channel_sem is not None:
+            channel_sem.release()
+        if global_acquired and global_sem is not None:
+            global_sem.release()
 
 
 @asynccontextmanager
 async def _queue_permit(
     sem: asyncio.Semaphore | None, port: str
 ) -> AsyncIterator[None]:
-    """等一个并发许可；只把**排队阶段**的取消记进排队桶（不限流时什么都不记）。
+    """只有全局一层的许可窗口（rag_chat 与每个 embed chunk 用）。
 
-    为什么需要这个窗口：带 timeout 的 chat 用 `wait_for(sem.acquire(), ...)`，超时
-    与取消都落在显式 except 里；其余三处（chat 的不限时分支、rag_chat、embed 的
-    每批 chunk）都直接等许可，排队时被取消既不记发送尝试（正确）也不记排队桶
-    （漏了）——读数上「一直排队直到被取消」与「根本没有调用」完全一样，排查时
-    分不清是上游堵住了还是调用方没跑。
-
-    只认 acquire 的失败：`acquired` 为真之后的取消发生在发送阶段，那时 create 可能
-    已经发出，按排队失败记会把「发过」记成「没发」。release 同样只看这个标志——
-    没拿到许可就 release 会凭空放大信号量，并发预算静默变宽且不会报错。
-
-    sem 为 None 表示不限制并发（AI_MAX_CONCURRENCY<=0）：没有排队阶段，任何桶都
-    不记，否则「本就不限流」的配置会被读成一串排队失败。
+    保留这个薄封装而不是让调用方直接写 `async with sem`：排队失败要进
+    `ai.queue.*`，四个调用点各抄一份 except 逻辑迟早会漏（漏掉的表现是「一直
+    排队直到被取消」与「根本没调用」在读数上完全一样）。
     """
-    if sem is None:
+    async with _budget_permit(sem, None, port):
         yield
-        return
-    # 角色在入口读一次：排队失败时发送边界还没到，没有别处能给出这次的端口归属。
-    role = ai_egress.current_metadata().role
-    acquired = False
-    try:
-        try:
-            await sem.acquire()
-        except asyncio.CancelledError:
-            # 排队被取消：请求没发出去，只进排队桶（与带 timeout 分支的超时同口径）。
-            ai_egress.record_queue_cancelled(port, role)
-            raise
-        acquired = True
-        yield
-    finally:
-        if acquired:
-            sem.release()
 
 
 def _build_http_client(base: str) -> httpx.AsyncClient:
@@ -308,25 +375,35 @@ def get_ai_semaphore() -> asyncio.Semaphore | None:
     return _ai_semaphore
 
 
-def _use_json_object() -> bool:
-    """deepseek-v4-flash/pro 与 ollama 兼容端点启用严格 JSON 输出。
+def _use_json_object(
+    base: str, model: str, key: str, mode: str, *, allow_local_auto: bool
+) -> bool:
+    """按生效端点/模型/Key 与生效模式判定是否启用严格 JSON 输出（纯函数）。
 
     json_object 模式强制模型只输出合法 JSON——配合 classify/summarize/times
     的外壳（{"task":...} 对象根）与 dedup/merge/title 的裸对象输出，
     下游解析不再面对叙述性文本/裸数组等跑偏形态。
     模型名用包含匹配，兼容带前缀的 vendor 命名（如 deepseek/deepseek-v4-flash）。
 
-    显式开关 AI_JSON_MODE=on/off 优先于启发式：非默认 key 的 ollama 端点、
-    或其它支持 json_object 的模型可经 on 强制开启；需要关闭时用 off。
+    显式 on/off 优先于启发式：非默认 key 的 ollama 端点、或其它支持 json_object
+    的模型可经 on 强制开启；需要关闭时用 off。auto 保留既有主通道启发式
+    （key == ollama、模型含 deepseek-v4-flash/pro）。
+
+    allow_local_auto 只对**原始 role 模型/端点显式非空**的角色为真：显式配了
+    本地判官/生成端点时补开严格 JSON。主通道与「仅继承到 localhost」一律不因
+    端点本地而打开——主机名会随部署漂移，主通道 auto 的既有语义不能被悄悄扩大。
     """
-    mode = config.ai_json_mode
     if mode == "on":
         return True
     if mode == "off":
         return False
-    if config.ai_api_key.get_secret_value() == "ollama":
+    if key == "ollama":
         return True
-    return "deepseek-v4-flash" in config.ai_model or "deepseek-v4-pro" in config.ai_model
+    if "deepseek-v4-flash" in model or "deepseek-v4-pro" in model:
+        return True
+    if allow_local_auto:
+        return ai_egress.is_local_endpoint(base)
+    return False
 
 
 def _norm_base(base: str) -> str:
@@ -344,13 +421,18 @@ def _effort_key(base: str, model: str) -> tuple[str, str]:
     return (_norm_base(base or config.ai_api_base), (model or config.ai_model).strip())
 
 
-def _reasoning_kwargs(key: tuple[str, str]) -> dict[str, Any]:
-    """按 AI_REASONING_EFFORT 给出要发送的推理强度参数（{} = 不发送）。
+def _reasoning_kwargs(key: tuple[str, str], effort: str) -> dict[str, Any]:
+    """按**生效**推理强度给出要发送的参数（{} = 不发送）。
 
-    auto / omit：不发送；off：发送 "none" 尽力关闭思考——但**命中能力记忆**（该端点
-    曾明确拒收过该参数）时改为不发送，省略即交给服务端默认；其余取值固定发送该强度。
+    强度必须由调用方显式传入生效值（主通道取 config.ai_reasoning_effort，角色
+    通道取 `_resolve_channel` 的结果）：这里再读一次主配置会让 judge/gen 的
+    「继承主」与「显式 off」在发送时重新合并，角色级解析形同虚设。
+
+    auto / omit：不发送；off：发送 "none" 尽力关闭思考——但**命中能力记忆**（该
+    端点曾明确拒收过该参数）时改为不发送，省略即交给服务端默认；其余取值固定
+    发送该强度。
     """
-    mode = config.ai_reasoning_effort
+    mode = effort
     if mode in ("auto", "omit"):
         return {}
     if mode == "off":
@@ -385,7 +467,9 @@ def _names_reasoning_effort(exc: APIStatusError) -> bool:
     return "reasoning_effort" in str(exc).lower()
 
 
-async def _create_with_effort_fallback(key: tuple[str, str], call: Any) -> ChatCompletion:
+async def _create_with_effort_fallback(
+    key: tuple[str, str], effort: str, call: Any
+) -> ChatCompletion:
     """带一次能力降级的调用（**必须在已持有并发许可处调用**，内部不再取许可）。
 
     只对「端点明确拒收 reasoning_effort」降级：改为不发送该参数并记住，避免后续
@@ -394,18 +478,22 @@ async def _create_with_effort_fallback(key: tuple[str, str], call: Any) -> ChatC
     并发首撞时各请求都会各重试一次（可接受的启动成本），但记忆与告警只落一次：
     check 与 add 之间没有 await，事件循环内原子。
 
+    降级条件只看**生效强度**是否为 off：显式固定强度被端点拒收要响亮报错（用户
+    给出的契约），不能静默省略；「继承主」的生效值若是 off，同样允许一次 omit
+    重试——判定依据是实际发送的东西，不是配置层来自哪个字段。
+
     两次 `call` 都是**新的显式 create**（各经一次发送边界计数），但 SDK 内部重试
     仍只属于各自那一次 create 的重试桶：降级重发不是「同一个请求被重试」。
     """
-    effort = _reasoning_kwargs(key)
+    effort_kwargs = _reasoning_kwargs(key, effort)
     try:
-        return await call(effort)
+        return await call(effort_kwargs)
     except (BadRequestError, UnprocessableEntityError) as e:
         if (
             # 只有 off 是「尽力关思考」，可以降级；显式强度是用户给出的契约——端点拒收
             # 就让它响亮报错，既不静默省略，也不把该端点记进 off 的能力记忆
-            config.ai_reasoning_effort != "off"
-            or not effort
+            effort != "off"
+            or not effort_kwargs
             or not _names_reasoning_effort(e)
         ):
             raise
@@ -414,9 +502,119 @@ async def _create_with_effort_fallback(key: tuple[str, str], call: Any) -> ChatC
             logger.warning(
                 "端点 %s 不接受 reasoning_effort=%r（模型 %s）：本进程起省略该参数，"
                 "改由服务端默认；要固定取值请设 AI_REASONING_EFFORT。原始错误：%s",
-                key[0], effort["reasoning_effort"], key[1], e,
+                key[0], effort_kwargs["reasoning_effort"], key[1], e,
             )
         return await call({})
+
+
+@dataclasses.dataclass(frozen=True)
+class _Channel:
+    """一次调用解析出的生效通道：模型/端点/Key、JSON/effort、预算与客户端选择。"""
+
+    role: str
+    """调用级角色（空串 = 主通道）。"""
+    egress_role: str
+    """遥测/出境分桶用的角色标签（ai_egress 的 ROLES 之一）。"""
+    active: bool
+    """judge/gen 是否被配置激活；决定是否建通道层。主/classify 恒为 False。"""
+    model: str
+    api_base: str
+    api_key: str
+    json_mode: str
+    reasoning_effort: str
+    allow_local_json_auto: bool
+    max_concurrency: int | None
+    """通道层上限；None = 没有通道层（未激活/显式 0/继承到不限流的主预算）。"""
+    concurrency_state: str
+    use_main_client: bool
+    """生效端点与 Key 都等于主通道时为真：直接复用主客户端（含连接池与测试缝）。"""
+
+
+def _resolve_channel(
+    *, role: str = "", model: str = "", api_base: str = "", api_key: str = ""
+) -> _Channel:
+    """解析一次调用的生效通道（单点解析，chat 不再自行拼参数）。
+
+    逐字段优先级：调用级参数 > role 级配置 > 主通道，三项不当作一个原子包——
+    「只换模型」必须继续走主客户端，不能因为 role 端点继承主值就去构造备用客户端。
+    判官条件默认只由**原始** role 模型/端点触发（见 ai_roles.resolve_role），
+    调用级参数覆盖不触发它：参数是单次试验，不应改变该角色的默认策略。
+    """
+    role = ai_ports.validate_role(role)
+    main_base = config.ai_api_base
+    main_key = config.ai_api_key.get_secret_value()
+
+    if role == "" or role == ai_ports.ROLE_CLASSIFY:
+        # 空 role（全部旧调用点）与保留的 classify 角色都没有独立配置段也没有
+        # 通道层：生效参数回主通道，既有 SDK payload 逐键逐值不变。
+        effective_base = api_base or main_base
+        effective_key = api_key or main_key
+        return _Channel(
+            role=role,
+            egress_role=(
+                ai_egress.ROLE_MAIN if role == "" else ai_egress.ROLE_CLASSIFY
+            ),
+            active=False,
+            model=model or config.ai_model,
+            api_base=effective_base,
+            api_key=effective_key,
+            json_mode=config.ai_json_mode,
+            reasoning_effort=config.ai_reasoning_effort,
+            allow_local_json_auto=False,
+            max_concurrency=None,
+            concurrency_state="unset",
+            use_main_client=effective_base == main_base and effective_key == main_key,
+        )
+
+    resolved = ai_roles.resolve_role(config, role)
+    effective_model = model or resolved.model
+    effective_base = api_base or resolved.api_base
+    effective_key = api_key or resolved.api_key
+    # 调用级三元组非空也算激活：显式指定端点/Key 的判官调用需要自己的预算层，
+    # 否则同一个端点的并发会绕过该区域的配置意图。
+    active = resolved.active or bool(model or api_base or api_key)
+    if not active:
+        concurrency_state = "unset"
+        limit = None
+    elif resolved.concurrency_state == "inherit":
+        concurrency_state = "inherit"
+        limit = config.ai_max_concurrency if config.ai_max_concurrency > 0 else None
+    else:
+        raw_concurrency = resolved.raw_max_concurrency
+        if raw_concurrency is None:
+            # role 未激活、仅被调用级参数激活时，模型缺省值就是激活后的预算：
+            # 判官缺省 0（不另加限制）、生成缺省 1（慢生成串行）。
+            raw_concurrency = int(
+                getattr(config, ai_roles.ROLE_FIELDS[role]["max_concurrency"]) or 0
+            )
+        concurrency_state = "explicit"
+        limit = raw_concurrency if raw_concurrency > 0 else None
+    return _Channel(
+        role=role,
+        egress_role=role,
+        active=active,
+        model=effective_model,
+        api_base=effective_base,
+        api_key=effective_key,
+        json_mode=resolved.json_mode,
+        reasoning_effort=resolved.reasoning_effort,
+        allow_local_json_auto=resolved.allow_local_json_auto,
+        max_concurrency=limit,
+        concurrency_state=concurrency_state,
+        use_main_client=effective_base == main_base and effective_key == main_key,
+    )
+
+
+def _channel_semaphore(channel: _Channel) -> asyncio.Semaphore | None:
+    """按 (role, limit) 取通道层信号量；无上限/未激活时返回 None（不建层）。"""
+    if not channel.active or channel.max_concurrency is None:
+        return None
+    key = (channel.role, channel.max_concurrency)
+    semaphore = _channel_sems.get(key)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(channel.max_concurrency)
+        _channel_sems[key] = semaphore
+    return semaphore
 
 
 async def chat(
@@ -426,30 +624,53 @@ async def chat(
     max_tokens: int = 4096,
     timeout: float | None = None,
     max_retries: int | None = None,
+    role: str = "",
+    model: str = "",
+    api_base: str = "",
+    api_key: str = "",
 ) -> ChatCompletion:
-    """统一 AI 调用入口，模型名从 config.ai_model 读取。
+    """统一 AI 调用入口：按 role 解析生效通道，未配置角色时与旧行为逐字节一致。
 
-    timeout：单请求超时覆盖（秒），None 用客户端默认（_REQUEST_TIMEOUT）。
+    timeout：单请求超时覆盖（秒），None 用客户端默认（_REQUEST_TIMEOUT）。它同时
+    是两级许可排队的共同期限，但请求本身始终获得完整 timeout（排队与传输分开）。
     max_retries：重试次数覆盖（None 用客户端默认 _REQUEST_MAX_RETRIES）；
     判官类调用传 0——SDK 默认重试 2 次会把锁内单次判官的最坏耗时放大 3 倍。
+    role/model/api_base/api_key：调用级通道参数（默认空 = 主通道）；逐字段优先级
+    参数 > role 级配置 > 主通道，空值不参与回退判断。
     """
-    client = get_ai_client()
+    channel = _resolve_channel(
+        role=role, model=model, api_base=api_base, api_key=api_key
+    )
+    # 主通道与「只换模型」直接复用主客户端：备用缓存键是 (base, key)，把回退后的
+    # 完整主值盲传进去会绕开测试缝，也会为每个模型名复制连接池。
+    if channel.use_main_client:
+        client = get_ai_client()
+    else:
+        client = get_alt_client(channel.api_base, channel.api_key)
     if max_retries is not None:
         # 共享底层 http 连接池，仅覆盖该次调用的重试策略
         client = client.with_options(max_retries=max_retries)
     per_request: dict = {"timeout": timeout} if timeout is not None else {}
 
-    key = _effort_key(config.ai_api_base, config.ai_model)
+    key = _effort_key(channel.api_base, channel.model)
 
-    json_object = _use_json_object()
+    json_object = _use_json_object(
+        channel.api_base,
+        channel.model,
+        channel.api_key,
+        channel.json_mode,
+        allow_local_auto=channel.allow_local_json_auto,
+    )
     extra: dict = {"response_format": {"type": "json_object"}} if json_object else {}
 
     async def _send(effort: dict[str, Any]) -> ChatCompletion:
         # effort 降级的第二次发送也走这里：它是新的一次显式 create，应当各自计数，
         # 而 SDK 内部重试仍归到这次 create 的重试桶里。
-        with _sending(ai_egress.PORT_CHAT, config.ai_api_base):
+        with _sending(
+            ai_egress.PORT_CHAT, channel.api_base, role=channel.egress_role
+        ):
             return await client.chat.completions.create(
-                model=config.ai_model,
+                model=channel.model,
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -461,34 +682,22 @@ async def chat(
             )
 
     async def _create() -> ChatCompletion:
-        return await _create_with_effort_fallback(key, _send)
+        return await _create_with_effort_fallback(
+            key, channel.reasoning_effort, _send
+        )
 
-    sem = get_ai_semaphore()
-    if timeout is None:
-        # 不限时排队：取消只进排队桶、不记发送尝试（见 _queue_permit）；sem 为 None
-        # 时没有排队阶段，什么桶都不记。
-        async with _queue_permit(sem, ai_egress.PORT_CHAT):
-            return await _create()
-    if sem is None:
-        # 不限流 + 有 timeout：没有排队阶段可超时，timeout 只作用于请求本身。
+    global_sem = get_ai_semaphore()
+    channel_sem = _channel_semaphore(channel)
+    # 固定先全局后通道；两级共享同一个排队期限。未配置角色时 channel_sem 为
+    # None，行为与旧版只有全局层完全一致（含排队计数与取消语义）。
+    async with _budget_permit(
+        global_sem,
+        channel_sem,
+        ai_egress.PORT_CHAT,
+        role=channel.egress_role,
+        timeout=timeout,
+    ):
         return await _create()
-    # 判官类调用：许可等待也计入 timeout，锁内最坏持有 = timeout（请求）+ timeout（排队）。
-    # 此前 async with sem 的排队等待不在任何超时之内。
-    role = ai_egress.current_metadata().role
-    try:
-        await asyncio.wait_for(sem.acquire(), timeout)
-    except TimeoutError:
-        # 排队阶段超时：请求根本没发出去，只进排队桶，不动发送桶。
-        ai_egress.record_queue_timeout(ai_egress.PORT_CHAT, role)
-        raise
-    except asyncio.CancelledError:
-        # 取消同样只证明「没轮到我」，不能算一次出境尝试。
-        ai_egress.record_queue_cancelled(ai_egress.PORT_CHAT, role)
-        raise
-    try:
-        return await _create()
-    finally:
-        sem.release()
 
 
 async def close_clients() -> None:
@@ -497,6 +706,9 @@ async def close_clients() -> None:
     AsyncOpenAI 持有底层 http 连接池，进程内不复用却继续存活会让退出时残留
     连接；_alt_clients 按 (base_url, api_key) 去重，同一实例可能同时在主缓存
     与备用缓存里，按对象身份去重后再关。
+
+    两级许可缓存一并清空：信号量绑定创建它的事件循环，teardown 后重建插件会
+    起新的循环，留着旧实例会让新请求永远等在一个没人再释放的许可上。
     """
     global _client, _embed_client, _ai_semaphore
     targets = {
@@ -508,6 +720,7 @@ async def close_clients() -> None:
     _embed_client = None
     _alt_clients.clear()
     _ai_semaphore = None
+    _channel_sems.clear()
     for c in targets.values():
         try:
             await c.close()
@@ -550,7 +763,9 @@ async def rag_chat(
             )
 
     async def _create() -> ChatCompletion:
-        return await _create_with_effort_fallback(key, _send)
+        return await _create_with_effort_fallback(
+            key, config.ai_reasoning_effort, _send
+        )
 
     sem = get_ai_semaphore()
     # 不限时排队：取消只进排队桶、不记发送尝试（见 _queue_permit）；sem 为 None
@@ -708,6 +923,10 @@ class Provider(AIProvider):
         max_tokens: int,
         timeout: float | None = None,
         max_retries: int | None = None,
+        role: str = "",
+        model: str = "",
+        api_base: str = "",
+        api_key: str = "",
     ) -> ChatResponse:
         return cast(
             ChatResponse,
@@ -717,6 +936,10 @@ class Provider(AIProvider):
                 max_tokens=max_tokens,
                 timeout=timeout,
                 max_retries=max_retries,
+                role=role,
+                model=model,
+                api_base=api_base,
+                api_key=api_key,
             ),
         )
 

@@ -1,0 +1,402 @@
+"""两级并发预算：通道激活条件、上限组合、取得/释放次序与失败归还。
+
+为什么这些断言需要 spy/计数器而不是「没挂住」：许可泄漏的表现是后续请求偶发
+卡死，单次调用永远等不到症状；二级超时/取消若不归还一级许可，全局预算会静默
+变小、吞吐逐次下降。因此每个失败出口都要直接验证「许可已归还」。
+
+时间断言只用宽裕上界，不用 sleep 精确等待：慢机器上宽限会被拉长，但「两级各拿
+一份完整超时」会让总耗时翻倍，量级差异仍可分辨。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Iterable
+from contextlib import contextmanager
+from types import SimpleNamespace
+from typing import cast
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+from pydantic import SecretStr
+
+from briefdesk.config import config
+from briefdesk.plugins.ai_provider import engine
+
+_DEFAULTS: dict[str, object] = {
+    "ai_model": "main-model",
+    "ai_api_base": "https://main.invalid/v1",
+    "ai_api_key": SecretStr("main-key"),
+    "ai_json_mode": "auto",
+    "ai_reasoning_effort": "auto",
+    "ai_max_concurrency": 4,
+    "ai_judge_model": "",
+    "ai_judge_api_base": "",
+    "ai_judge_api_key": SecretStr(""),
+    "ai_judge_json_mode": "",
+    "ai_judge_reasoning_effort": "",
+    "ai_judge_max_concurrency": 0,
+    "ai_gen_model": "",
+    "ai_gen_api_base": "",
+    "ai_gen_api_key": SecretStr(""),
+    "ai_gen_json_mode": "",
+    "ai_gen_reasoning_effort": "",
+    "ai_gen_max_concurrency": 1,
+    "__pydantic_fields_set__": set(),
+}
+
+
+@contextmanager
+def _role_config(**overrides: object):
+    """隔离配置与「显式来源」标记；退出时把 pydantic 的 fields_set 一并还原。
+
+    setattr 会把字段记进 `model_fields_set`，不还原会让后续用例把临时覆盖读成
+    「用户显式配置」（显式并发来源是激活条件的一部分）。
+    """
+    original_fields = set(config.model_fields_set)
+    values = {**_DEFAULTS, **overrides}
+    provided_fields = cast(Iterable[str], values.pop("__pydantic_fields_set__", set()))
+    patchers = []
+    for name, value in values.items():
+        patchers.append(patch.object(config, name, value))
+    patchers.append(
+        patch.object(config, "__pydantic_fields_set__", set(provided_fields))
+    )
+    for patcher in patchers:
+        patcher.start()
+    try:
+        yield
+    finally:
+        for patcher in reversed(patchers):
+            patcher.stop()
+        config.__pydantic_fields_set__ = original_fields
+
+
+@pytest.fixture(autouse=True)
+def _clean_engine_state():
+    engine._channel_sems.clear()
+    engine._alt_clients.clear()
+    engine._effort_rejected.clear()
+    engine._ai_semaphore = None
+    yield
+    engine._channel_sems.clear()
+    engine._alt_clients.clear()
+    engine._effort_rejected.clear()
+    engine._ai_semaphore = None
+
+
+def _response() -> SimpleNamespace:
+    return SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(content="ok"), finish_reason="stop"
+            )
+        ]
+    )
+
+
+def _fake_client(
+    gate: asyncio.Event | None = None,
+) -> tuple[SimpleNamespace, dict[str, int]]:
+    """create 桩：可选 gate（None 立即返回；否则等事件）与调用/同时在场上限计数。
+
+    返回 (client, state)。state 记录 calls 与 peak（同时进入 create 的最大数量）。
+    """
+    state: dict[str, int] = {"active": 0, "peak": 0, "calls": 0}
+
+    async def create(**_kwargs):
+        state["active"] += 1
+        state["calls"] += 1
+        state["peak"] = max(state["peak"], state["active"])
+        try:
+            if gate is not None:
+                await gate.wait()
+        finally:
+            state["active"] -= 1
+        return _response()
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    client.with_options = lambda **_kwargs: client
+    return client, state
+
+
+class _SpySem(asyncio.Semaphore):
+    """记录 acquire/release 次序的信号量。"""
+
+    def __init__(self, value: int, name: str, log: list[tuple[str, str]]) -> None:
+        super().__init__(value)
+        self.name = name
+        self.log = log
+
+    # 记录后再走基类实现；typeshed 把基类返回值收窄成 Literal[True]
+    async def acquire(self) -> bool:  # type: ignore[override]
+        self.log.append(("acquire", self.name))
+        return await super().acquire()
+
+    def release(self) -> None:
+        self.log.append(("release", self.name))
+        super().release()
+
+
+class TestActivation:
+    def test_activated_gen_defaults_one(self) -> None:
+        with _role_config(ai_gen_api_base="http://127.0.0.1:9/v1"):
+            channel = engine._resolve_channel(role="gen")
+            assert channel.active is True
+            assert channel.concurrency_state == "explicit"
+            assert channel.max_concurrency == 1
+            semaphore = engine._channel_semaphore(channel)
+        assert semaphore is not None
+        assert semaphore._value == 1
+
+    def test_unconfigured_gen_has_no_channel_semaphore(self) -> None:
+        with _role_config():
+            channel = engine._resolve_channel(role="gen")
+            assert channel.active is False
+            assert channel.max_concurrency is None
+            assert engine._channel_semaphore(channel) is None
+
+    def test_explicit_blank_gen_concurrency_inherits_main(self) -> None:
+        """显式空并发 = 继承主预算，不等于激活后的缺省 1。"""
+        with _role_config(
+            ai_gen_api_base="http://127.0.0.1:9/v1",
+            ai_gen_max_concurrency=None,
+            __pydantic_fields_set__={"ai_gen_max_concurrency"},
+        ):
+            channel = engine._resolve_channel(role="gen")
+        assert channel.active is True
+        assert channel.concurrency_state == "inherit"
+        assert channel.max_concurrency == 4  # 主通道并发
+
+    def test_zero_concurrency_has_no_channel_layer(self) -> None:
+        with _role_config(
+            ai_gen_api_base="http://127.0.0.1:9/v1",
+            ai_gen_max_concurrency=0,
+        ):
+            channel = engine._resolve_channel(role="gen")
+            assert channel.active is True
+            assert channel.max_concurrency is None
+            assert engine._channel_semaphore(channel) is None
+
+
+class TestPeakConcurrency:
+    async def _peak(self, *, role: str, expected_peak: int, calls: int = 4) -> int:
+        """让 n 个并发调用在 create 里会合，返回实测同时在场峰值。"""
+        engine._ai_semaphore = None
+        gate = asyncio.Event()
+        client, state = _fake_client(gate)
+        alt = Mock(return_value=client)
+        with (
+            patch.object(engine, "get_ai_client", return_value=client),
+            patch.object(engine, "get_alt_client", alt),
+        ):
+            tasks = [
+                asyncio.create_task(
+                    engine.chat(
+                        [], role=role, temperature=0.1, max_tokens=8, timeout=10.0
+                    )
+                )
+                for _ in range(calls)
+            ]
+            # 等峰值的下限（最多 expected_peak 个被允许进入 create），再留出
+            # 余量让本应进入的那些也跑到 gate 前——不能用固定 sleep 赌调度。
+            for _ in range(400):
+                await asyncio.sleep(0.005)
+                if state["active"] >= expected_peak:
+                    break
+            await asyncio.sleep(0.05)
+            peak = state["peak"]
+            gate.set()
+            await asyncio.gather(*tasks)
+        assert state["calls"] == calls
+        return peak
+
+    async def test_global_and_role_caps_compose(self) -> None:
+        # 通道上限 1：全局 4 但生成通道同时只放 1 个
+        with _role_config(ai_gen_api_base="http://127.0.0.1:9/v1"):
+            peak = await self._peak(role="gen", expected_peak=1)
+        assert peak == 1
+
+        # 通道上限 2：全局 4 下同时 2 个
+        with _role_config(
+            ai_gen_api_base="http://127.0.0.1:9/v1",
+            ai_gen_max_concurrency=2,
+        ):
+            peak = await self._peak(role="gen", expected_peak=2)
+        assert peak == 2
+
+        # 通道无上限（0）：全局层兜底
+        with _role_config(
+            ai_gen_api_base="http://127.0.0.1:9/v1",
+            ai_gen_max_concurrency=0,
+            ai_max_concurrency=2,
+        ):
+            peak = await self._peak(role="gen", expected_peak=2)
+        assert peak == 2
+
+    async def test_judge_zero_limit_only_global(self) -> None:
+        with _role_config(
+            ai_judge_model="judge-model",
+            ai_max_concurrency=2,
+        ):
+            peak = await self._peak(role="judge", expected_peak=2)
+        assert peak == 2
+
+
+class TestAcquisitionOrder:
+    async def test_global_then_channel_acquisition_order(self) -> None:
+        log: list[tuple[str, str]] = []
+        global_sem = _SpySem(2, "global", log)
+        channel_sem = _SpySem(1, "channel", log)
+        client, _state = _fake_client()
+        with (
+            _role_config(ai_gen_api_base="http://127.0.0.1:9/v1"),
+            patch.object(engine, "get_ai_semaphore", return_value=global_sem),
+            patch.object(engine, "_channel_semaphore", return_value=channel_sem),
+            patch.object(engine, "get_alt_client", return_value=client),
+        ):
+            await engine.chat(
+                [], role="gen", temperature=0.1, max_tokens=8, timeout=10.0
+            )
+        assert log == [
+            ("acquire", "global"),
+            ("acquire", "channel"),
+            ("release", "channel"),
+            ("release", "global"),
+        ]
+
+    async def test_two_waits_share_one_deadline(self) -> None:
+        """两级排队用同一个 monotonic deadline，请求仍获完整 timeout。"""
+        recorded: list[float | None] = []
+        original = engine._acquire_queued
+
+        async def spy(sem, port, role, deadline):
+            recorded.append(deadline)
+            return await original(sem, port, role, deadline)
+
+        client, create_state = _fake_client()
+        global_sem = asyncio.Semaphore(4)
+        with (
+            _role_config(ai_gen_api_base="http://127.0.0.1:9/v1"),
+            patch.object(engine, "get_ai_semaphore", return_value=global_sem),
+            patch.object(engine, "_acquire_queued", side_effect=spy),
+            patch.object(engine, "get_alt_client", return_value=client),
+        ):
+            await engine.chat(
+                [], role="gen", temperature=0.1, max_tokens=8, timeout=5.0
+            )
+        assert len(recorded) == 2, "先全局后通道各一次"
+        assert recorded[0] is not None and recorded[0] == recorded[1]
+        assert create_state["calls"] == 1
+
+    async def test_repeated_calls_reuse_channel_semaphore(self) -> None:
+        with _role_config(ai_gen_api_base="http://127.0.0.1:9/v1"):
+            first = engine._channel_semaphore(engine._resolve_channel(role="gen"))
+            second = engine._channel_semaphore(engine._resolve_channel(role="gen"))
+        assert first is second
+
+
+class TestFailureReleases:
+    async def test_second_wait_timeout_releases_global(self) -> None:
+        global_sem = asyncio.Semaphore(1)
+        channel_sem = asyncio.Semaphore(1)
+        await channel_sem.acquire()  # 通道层被占满：这一级注定超时
+        client, state = _fake_client()
+        with (
+            _role_config(ai_judge_model="judge-model", ai_judge_max_concurrency=1),
+            patch.object(engine, "get_ai_semaphore", return_value=global_sem),
+            patch.object(engine, "_channel_semaphore", return_value=channel_sem),
+            patch.object(engine, "get_ai_client", return_value=client),
+            pytest.raises(TimeoutError),
+        ):
+            await engine.chat(
+                [], role="judge", temperature=0.1, max_tokens=8, timeout=0.05
+            )
+        # 请求根本没发出去（只有许可等待，没有 create）
+        assert state["calls"] == 0
+        # 一级许可已归还：另一个请求能立即拿到
+        assert await asyncio.wait_for(global_sem.acquire(), 0.2) is True
+        global_sem.release()
+        assert global_sem._value == 1
+
+    async def test_second_wait_cancel_releases_global(self) -> None:
+        global_sem = asyncio.Semaphore(1)
+        channel_sem = asyncio.Semaphore(1)
+        await channel_sem.acquire()
+        client, state = _fake_client()
+        with (
+            _role_config(ai_judge_model="judge-model", ai_judge_max_concurrency=1),
+            patch.object(engine, "get_ai_semaphore", return_value=global_sem),
+            patch.object(engine, "_channel_semaphore", return_value=channel_sem),
+            patch.object(engine, "get_ai_client", return_value=client),
+        ):
+            task = asyncio.create_task(
+                engine.chat([], role="judge", temperature=0.1, max_tokens=8)
+            )
+            await asyncio.sleep(0.02)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert state["calls"] == 0
+        assert await asyncio.wait_for(global_sem.acquire(), 0.2) is True
+        global_sem.release()
+
+    async def test_sdk_exception_releases_both(self) -> None:
+        async def create(**_kwargs):
+            raise RuntimeError("sdk boom")
+
+        client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+        )
+        with (
+            _role_config(ai_gen_api_base="http://127.0.0.1:9/v1"),
+            patch.object(engine, "get_alt_client", return_value=client),
+        ):
+            try:
+                await engine.chat(
+                    [], role="gen", temperature=0.1, max_tokens=8, timeout=10.0
+                )
+            except RuntimeError as exc:
+                assert "sdk boom" in str(exc)
+            else:  # pragma: no cover — 不抛异常说明 sdk 桩没被调用
+                raise AssertionError("SDK 异常未向上抛出")
+            channel_sem = engine._channel_semaphore(
+                engine._resolve_channel(role="gen")
+            )
+        assert channel_sem is not None and channel_sem._value == 1
+        global_sem = engine.get_ai_semaphore()
+        assert global_sem is not None and global_sem._value == 4
+
+    async def test_close_clients_resets_two_levels(self) -> None:
+        client, state = _fake_client()
+        with (
+            _role_config(ai_gen_api_base="http://127.0.0.1:9/v1"),
+            patch.object(engine, "get_alt_client", return_value=client),
+        ):
+            await engine.chat(
+                [],
+                role="gen",
+                temperature=0.1,
+                max_tokens=8,
+                timeout=10.0,
+                max_retries=0,
+            )
+        assert state["calls"] == 1
+        assert engine._channel_sems, "生成通道层应已建立"
+        old_channel_sem = next(iter(engine._channel_sems.values()))
+        engine._client = SimpleNamespace(close=AsyncMock())  # type: ignore[assignment]
+        engine._ai_semaphore = asyncio.Semaphore(1)
+
+        await engine.close_clients()
+
+        assert engine._client is None
+        assert engine._ai_semaphore is None
+        assert engine._channel_sems == {}
+        with _role_config(ai_gen_api_base="http://127.0.0.1:9/v1"):
+            new_channel_sem = engine._channel_semaphore(
+                engine._resolve_channel(role="gen")
+            )
+        assert new_channel_sem is not None
+        assert new_channel_sem is not old_channel_sem

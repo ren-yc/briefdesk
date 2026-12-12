@@ -11,8 +11,9 @@
 3. [生命周期与失败补偿](#生命周期与失败补偿)
 4. [发现方式与配置：entry points / PLUGINS / PLUGIN_PATH](#发现方式与配置)
 5. [事件订阅与端口获取](#事件订阅与端口获取)
-6. [配置与密钥](#配置与密钥)
-7. [测试建议](#测试建议)
+6. [AI 供应端口与角色通道](#ai-供应端口与角色通道)
+7. [配置与密钥](#配置与密钥)
+8. [测试建议](#测试建议)
 
 ---
 
@@ -168,6 +169,16 @@ def _on_items_deleted(self, item_ids: list[str]) -> None:
 - **`ctx.ai`**：`AIProvider` 端口（ai_provider 插件 setup 注册）——`chat`/`embed_texts` 等（`chat` 可选 `timeout`/`max_retries`）。
 - **不要直接 import 供应商插件**：`briefdesk.ai_ports` 提供函数式端口（`ai_ports.chat(...)` 等），插件未装配时结构化报错。
 - **依赖声明**：依赖 `ai_provider` 的插件应声明 `dependencies=("ai_provider",)`，setup 里 `ctx.ai is None` 即视为依赖未就绪（自禁用并提示）。
+
+## AI 供应端口与角色通道
+
+第三方 `AIProvider` 必须按新签名实现 `chat`，否则角色化调用会直接 TypeError。
+
+- **签名**：`chat(messages, *, temperature, max_tokens, timeout=None, max_retries=None, role="", model="", api_base="", api_key="")`。`role` 的合法值是空串（主通道）、`judge`、`gen`、`classify`（常量见 `briefdesk.ai_ports` 的 `ROLE_*`）；未知值在端口层与供应商引擎直接 `ValueError` 并列出合法值。
+- **迁移是显式破坏**：旧签名（没有四个新参数）不再被视为兼容。不要 catch TypeError 后删 role 重试——那会把「接错签名」伪装成「悄悄回主通道」，遥测与基准都会假绿。旧桩在默认调用下仍能工作，是因为端口层只在值非空时转发新键；**角色化调用**（去重/合并判官传 `judge`、标题生成传 `gen`）一定会传 `role`。
+- **不要自行读角色配置**：生效模型/端点/Key 与 JSON/推理强度由内置供应商按「调用级参数 > 角色级配置 > 主通道」解析后，以 `model`/`api_base`/`api_key` 传给你；第三方实现不要读 `AI_JUDGE_*` / `AI_GEN_*`，也不要假设只有主通道。
+- **空值过滤不是兼容承诺**：它只为「默认调用不破坏旧桩」服务，不承诺角色化调用也能命中旧实现；迁移失败必须响亮，不得静默回退。
+- **内部发送计数**：需要接入出境观测的供应商，在真正「发起请求」的边界调用 `briefdesk.ai_egress.record_send_attempt`，并把排队阶段的超时/取消记入 `ai.queue.*`，不要按端口调用次数计数；替身、短路与参数校验失败都不算发送尝试。核心不保证统计覆盖所有第三方插件。
 
 ## 配置与密钥
 

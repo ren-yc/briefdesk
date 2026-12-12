@@ -302,6 +302,18 @@ class SecretsCliTest(KeyringTestCase):
             self.assertIn(name, out)
         self.assertIn("AI_API_KEY: 已配置", out)
 
+    def test_role_keys_are_managed_names(self) -> None:
+        """两把角色 Key 只走既有白名单消费链：CLI 接受、未知名仍拒绝。"""
+        for name in ("AI_JUDGE_API_KEY", "AI_GEN_API_KEY"):
+            out, _, code = self._run(["set", name, "role-value"])
+            self.assertEqual(code, 0)
+            self.assertIn(name, out)
+            self.assertEqual(get_secret(name), "role-value")
+            self.assertIn(name, SECRET_NAMES)
+        self.assertNotIn("AI_CLASSIFY_API_KEY", SECRET_NAMES)
+        with self.assertRaises(SystemExit):
+            secrets_cli_main(["set", "AI_CLASSIFY_API_KEY", "v"])
+
     def test_unknown_name_rejected(self) -> None:
         with self.assertRaises(SystemExit):
             secrets_cli_main(["set", "OTHER_KEY", "v"])

@@ -14,7 +14,7 @@ import json
 import logging
 import re
 
-from briefdesk.ai_ports import chat, loads_json
+from briefdesk.ai_ports import ROLE_GEN, ROLE_JUDGE, chat, loads_json
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +127,9 @@ async def judge_merge(
                 max_tokens=64,
                 timeout=_JUDGE_TIMEOUT,
                 max_retries=0,  # SDK 重试会把锁内单次判官最坏耗时放大 3 倍
+                # 合并判定接判官通道：与去重判官共用同一角色预算/端点配置；
+                # 未配置时回退主通道，既有行为不变。
+                role=ROLE_JUDGE,
                 telemetry_kind="judge.merge",
                 telemetry_source=source,
             )
@@ -239,6 +242,9 @@ async def summarize_title(
             max_tokens=64,
             timeout=_JUDGE_TIMEOUT,
             max_retries=0,  # 标题重拟同样在锁内，禁用 SDK 重试
+            # 标题生成接生成通道：慢生成可单独限并发（激活后默认峰值 1），
+            # 但**本调用仍在存储锁内**——本批只接线路由，不搬锁（锁外迁移另批）。
+            role=ROLE_GEN,
             telemetry_kind="title.merge",
             telemetry_source=source,
         )

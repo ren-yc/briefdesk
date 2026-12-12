@@ -8,6 +8,9 @@
 
 ### 新增
 
+- 判官/生成两条 AI 角色通道：`AI_JUDGE_*` / `AI_GEN_*` 各六项（模型、端点、Key、JSON 模式、推理强度、并发上限，共 12 个配置项）逐字段留空继承主通道，填了才按「调用级参数 > 角色级配置 > 主通道」生效；判官端点/模型非空时留空的 JSON/推理强度按 `on`/`off` 条件默认，显式 `auto` 可覆盖。去重判票与合并判官接 `judge`、合并后重拟标题接 `gen`，未配置时 SDK payload 与既有行为逐键逐值一致。回归：`test_judge_defaults_use_raw_model_or_base_only`、`test_unconfigured_roles_preserve_exact_sdk_kwargs`、`test_role_effort_uses_effective_value`。
+- AI 并发预算增加通道层：保留全局 `AI_MAX_CONCURRENCY`，激活的角色再按自己的上限建第二级许可（生成激活后缺省 1）；固定先全局后通道、两级共享同一排队期限、失败归还已拿许可。回归：`test_activated_gen_defaults_one`、`test_global_then_channel_acquisition_order`、`test_second_wait_timeout_releases_global`。
+- 设置页新增角色通道配置的 13 项中文文案与四个枚举下拉（含「继承主通道」空选项），两个并发字段允许空值表示继承主预算；`GET /api/settings/env` 增 `aiChannels` 启动快照，展示生效模型、去掉凭据与 query 的端点、JSON/effort、预算与继承状态，不下发 Key。回归：`test_role_fields_have_curated_copy_and_options`、`test_blank_role_concurrency_stages_and_means_inherit`、`ui_env_panel_test.mjs` 的 `allowEmptyInherit`/badInput/快照用例。
 - RAG 索引写入意图持久化到隔离用户数据目录，全部 chunk 键在写入前记录，成功写向量的键才确认；后台批次在写回前发现某键已出域时，会先提交载荷清理再把这个键一并确认——它没有向量、也不再是待恢复项，不属于丢失的写入意图；启动与维护循环每轮按清单补齐 chunks、FTS 与向量，仍在索引范围内的待办键均重新嵌入，纯 FTS 缺口也通过重嵌修复，避免新正文配上无法证明同版本的旧向量。空清单不短暂关闭闸门，运行期遗留意图恢复成功即重新就绪；待嵌键在嵌入不可用时保留，恢复未就绪时问答与重建索引返回 503，状态接口保留 200 并报告恢复状态。旧库无清单、损坏或超限不触发全量重建。回归：`test_atomic_write_and_roundtrip`、`test_journal_recovers_missing_vectors_after_restart`、`test_journal_recovers_deleted_raw_content`、`test_journal_drops_keys_without_host`、`test_journal_retired_write_keeps_intent`、`test_recovery_reembeds_pending_key_with_matching_chunk`、`test_recovery_repairs_fts_via_reembed`、`test_persist_records_intent_without_vectors`、`test_maintenance_rechecks_journal_after_ready`、`test_journal_acks_only_vectorized_keys`、`test_recovery_gate_blocks_ask_and_reindex`、`test_status_reports_recovery_state`、`test_journal_write_failure_skips_index_write`、`test_rag_journal_sidecar_uses_injected_data_root`。
 - 出站展示名替换开关 `AI_PSEUDONYMIZE_NAMES`（`auto` / `on` / `off`，默认 `auto`，留空等同 `auto`）：`auto` 只在生效端点为远端时替换群名与发送者名，本地端点不改写输入；非法值启动期报错。回归：`test_remote_auto_replaces_names_and_keeps_pii_out`、`test_evidence_names_kept_for_local_endpoint`。
 - 安装级别名注册表 `briefdesk/pseudonym.py`：盐与「完整哈希 → 别名」同文件原子提交，文件里只有盐与哈希；需要读写注册表时，损坏、缺盐、加锁超时或写盘失败会拒绝出站，不自动换盐也不退回真名；还原只替换完整 token，失败保留原值并按字段计数。回归：`test_corrupt_salt_never_auto_rotates`、`test_replace_failure_keeps_old_map_and_prevents_send`、`test_restore_requires_whole_token`。
@@ -16,6 +19,11 @@
 - rag 派生索引新增 `rag_chunks.sender_id` 并从 `raw_messages` 回填：迁移先查表结构、缺列才 `ALTER`，回填只填空串，缺行或缺 ID 保持空串。回归：`test_sender_id_migration_is_idempotent`、`test_missing_raw_id_stays_empty`。
 
 ### 变更
+
+- 出境与排队指标的角色维度真正生效：判官/生成的发送尝试、排队超时与取消按 `judge`/`gen` 分桶（此前只发 `main`）；端口层只在参数非空时向供应商转发新键。回归：`test_dedup_judge_carries_item_source`、`test_second_wait_cancel_releases_global`。
+- 基准报告增脱敏角色快照 `ai_roles`（供应商枚举、模型、JSON/effort、预算、激活状态，不含 URL/host/port）与替身角色回执 `stub_role_counts`（纯计数，不计出境）；HTML 报告消费两者并对历史报告缺字段显示「-」。回归：`test_spawned_run_with_ai_stub`、`test_snapshot_has_no_endpoint_leak`。
+- 基准父子进程改为冻结「生效角色档案」：十个非密钥环境键 + `BRIEFDESK_BENCH_AI_PROFILE`（JSON、不含 Key），子进程加载配置后先应用档案再解析请求，避免空串把「未设置」读成「显式继承」、让父子生成通道预算不一致；两把角色 Key 不从父配置解密注入。回归：`test_child_env_carries_effective_benchmark_config`、`test_child_profile_roundtrips_effective_roles`。
+- 标题生成接生成通道后仍在存储锁内执行：本批只做模型/预算解耦，锁外迁移留待单独方案；`--model` / `--reasoning-effort` 仍只覆盖主通道，显式配置的角色不受影响。回归：`test_role_effort_uses_effective_value`、`test_title_rewrite_carries_source`。
 
 - RAG 向量缓存改为整包快照安装：条目、矩阵、键、会话、维度、模型与水位一起构造后单次替换。普通解析、读取与构造失败（含取消）只丢弃本次结果、已安装缓存不动；换模型、行数回退与增量维度漂移会先发布空快照再整表重读，漂移目标维度随重读保留、全表旧维度占多数时不会反删新向量，空表成功安装后该依据一并清除；刷新自身改读整表时同步登记全量重试，重读失败后下一次刷新仍按整表口径并清理遗留目标维度；安装基线只继承与决策维度一致的条目，删除阶段失败后重试不会把旧维度缓存混进新维度快照；结算按已确认删除的版本重建快照，重建失败保持原快照并由连接隔离兜底。检索在作用域读取后复查存储可用性。回归：`test_parse_failure_and_cancel_keep_previous_snapshot`、`test_model_switch_failure_clears_old_vectors`、`test_dimension_drift_reads_full_table_once_and_publishes_final`、`test_drift_to_new_dimension_survives_old_majority`、`test_full_refresh_drift_drops_incompatible_cached_entries`、`test_empty_full_snapshot_clears_drift_target`、`test_drift_retry_after_failed_full_read_keeps_full_obligation`、`test_drift_retry_does_not_inherit_incompatible_cached_entries`、`test_settlement_rebuild_failure_keeps_previous_snapshot`、`test_retrieve_refuses_quarantined_storage_before_snapshot`。
 - 检索命中改为按 key 回读当前已提交行：向量缓存只用于打分与作用域裁剪，证据正文、身份与排序时间来自 `rag_chunks` 当前行；缺行或载荷已清空的命中直接剔除；所有命中（含关键词腿）都按当前行复核作用域白名单，缓存路由与已提交会话不一致时丢弃该向量腿并整表重读缓存重试，三轮仍不一致则本轮拒答而不猜归属。路由世代只在真正改了会话的写入提交后推进（提交结果无法确认时按「确实改过会话或尚未比对路由」保守推进一次），刷新据此改走整表重读、检索在打分前再比一次，迁入新会话的消息不必等旧会话查询或维护预热才被答出；只改身份的写入不推进世代。回归：`test_hit_identity_and_order_come_from_current_row`、`test_deleted_row_cannot_be_answered_from_cached_vector`、`test_route_move_stops_answering_from_old_scope`、`test_fts_hit_moving_out_of_scope_mid_retry_is_not_answered`、`test_persistent_route_mismatch_refuses_after_bounded_readback`、`test_route_move_heals_new_scope_without_old_scope_query`、`test_route_move_after_refresh_is_caught_before_scoring`、`test_engine_route_write_advances_route_epoch`、`test_identity_only_write_keeps_route_epoch`。
@@ -30,6 +38,8 @@
 - `quote` 在字面漂移守卫之前还原：守卫按原文（真名）比对，带别名的引文不再被判成索引漂移；语义对齐裁判改用模型原始摘录，还原值只留在展示与本地字面比对。回归：`test_quote_and_key_alias_restored_at_parse`、`test_semantic_judge_embeds_raw_alias_quote`。
 
 ### 破坏性变更
+
+- `AIProvider.chat` 协议新增 keyword-only 的 `role` / `model` / `api_base` / `api_key` 参数（默认空 = 主通道）。旧签名的第三方供应商在角色化调用（去重/合并判官、标题生成）时会直接 `TypeError`，必须显式迁移；端口层只在参数非空时转发新键，这是为了「默认调用不破坏旧桩」，**不是**兼容承诺，也不允许用 catch TypeError 后删 role 重试的方式静默回主通道。回归：`test_registered_provider_and_delegate_accept_new_signature`、`test_unknown_role_raises_before_provider`。
 
 - macOS 上从较旧版本的 `platformdirs` 升级、已设置 `XDG_DATA_HOME` 且未设置 `BRIEFDESK_DATA_DIR`、`DB_PATH` 的安装，默认数据根改为 `$XDG_DATA_HOME/briefdesk`，可能打开空数据库；原 `~/Library/Application Support/briefdesk` 中的数据不受影响，将进程环境变量 `BRIEFDESK_DATA_DIR` 设为该旧根目录的绝对路径即可恢复访问。回归：`test_rag_journal_sidecar_uses_injected_data_root`、`test_journal_probe_verifies_subprocess_default_root`。
 - `build_answer_prompt` 的 `names` 改为必填：不再回退 chunk 上的显示名，调用方必须为每条证据准备展示名，长度与命中条数不符直接报错。回归：`test_evidence_pseudonymized_for_remote_endpoint`、`test_evidence_names_kept_for_local_endpoint`。

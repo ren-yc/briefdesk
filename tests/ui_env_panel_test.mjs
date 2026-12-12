@@ -1032,3 +1032,157 @@ sandbox.renderPluginToggles();
   secRoot.closest = () => null;
   secRoot.querySelectorAll = () => [];
 }
+
+// ── 13. 角色并发字段的空值语义：只有 allowEmptyInherit 允许真空值提交 ──
+// 生成/判官并发字段的「空」是显式继承主预算，必须真的进 payload；普通数字
+// 字段仍按旧规则跳过空值。number 输入的 badInput（输入到一半）不得被当成空值
+// 提交——那会把用户输入的残值静默清成继承。
+function makeNumberRow(key, value, { badInput = false } = {}) {
+  const control = { value, validity: { badInput } };
+  return makeRow(key, { control });
+}
+{
+  setEnvData({
+    filePath: "C:/tmp/settings.env",
+    pluginOptions: [],
+    items: [
+      {
+        key: "AI_GEN_MAX_CONCURRENCY",
+        type: "number",
+        allowEmptyInherit: true,
+        label: "生成通道并发上限",
+        plugin: "",
+        staged: null,
+        current: 1,
+      },
+      {
+        key: "AI_JUDGE_MAX_CONCURRENCY",
+        type: "number",
+        allowEmptyInherit: true,
+        label: "判官通道并发上限",
+        plugin: "",
+        staged: 2,
+        current: 0,
+      },
+      {
+        key: "SERVER_PORT",
+        type: "number",
+        label: "服务端口",
+        plugin: "",
+        staged: null,
+        current: 3000,
+      },
+    ],
+    secrets: [],
+  });
+  const genRow = makeNumberRow("AI_GEN_MAX_CONCURRENCY", "");
+  const judgeRow = makeNumberRow("AI_JUDGE_MAX_CONCURRENCY", "");
+  const portRow = makeNumberRow("SERVER_PORT", "");
+  getElement("env-items").querySelectorAll = () => [genRow, judgeRow, portRow];
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(sandbox._collectEnvChanges())),
+    { AI_GEN_MAX_CONCURRENCY: "", AI_JUDGE_MAX_CONCURRENCY: "" },
+    "只有 allowEmptyInherit 字段把空串当作「继承」提交",
+  );
+
+  // AI 输入到一半（badInput）返回空串：不得提交为继承
+  const badRow = makeNumberRow("AI_GEN_MAX_CONCURRENCY", "", { badInput: true });
+  getElement("env-items").querySelectorAll = () => [badRow];
+  assert.deepEqual(
+    Object.keys(sandbox._collectEnvChanges()),
+    [],
+    "validity.badInput 不是「空 = 继承」，不得提交",
+  );
+
+  // 与当前渲染值相同的空值不是改动（避免每次保存都重写暂存文件）
+  setEnvData({
+    filePath: "C:/tmp/settings.env",
+    pluginOptions: [],
+    items: [
+      {
+        key: "AI_GEN_MAX_CONCURRENCY",
+        type: "number",
+        allowEmptyInherit: true,
+        label: "生成通道并发上限",
+        plugin: "",
+        staged: null,
+        current: null,
+      },
+    ],
+    secrets: [],
+  });
+  const unchanged = makeNumberRow("AI_GEN_MAX_CONCURRENCY", "");
+  getElement("env-items").querySelectorAll = () => [unchanged];
+  assert.deepEqual(Object.keys(sandbox._collectEnvChanges()), []);
+}
+
+// ── 14. 下拉空选项文案 + 角色通道启动快照（不含 Key）──
+{
+  setEnvData({
+    filePath: "C:/tmp/settings.env",
+    pluginOptions: [],
+    items: [
+      {
+        key: "AI_JUDGE_JSON_MODE",
+        type: "select",
+        options: ["", "auto", "on", "off"],
+        emptyOptionLabel: "继承主通道",
+        label: "判官通道 JSON 模式",
+        plugin: "",
+        staged: null,
+        current: "",
+      },
+    ],
+    secrets: [],
+  });
+  sandbox.renderEnvConfig();
+  const itemsHtml = getElement("env-items").innerHTML;
+  assert.ok(
+    itemsHtml.includes(">继承主通道</option>") &&
+      itemsHtml.includes('<option value="" selected>'),
+    "下拉的空选项必须显示继承文案并选中当前空值",
+  );
+
+  setEnvData({
+    filePath: "C:/tmp/settings.env",
+    pluginOptions: [],
+    items: [],
+    aiChannels: {
+      judge: {
+        active: true,
+        model: "judge-model",
+        api_endpoint: "https://judge.invalid/v1",
+        model_inherited: false,
+        api_base_inherited: false,
+        json_mode: "on",
+        reasoning_effort: "off",
+        max_concurrency: 2,
+        concurrency_state: "explicit",
+        has_api_key: true,
+      },
+      gen: {
+        active: false,
+        model: "main-model",
+        api_endpoint: "https://main.invalid/v1",
+        model_inherited: true,
+        api_base_inherited: true,
+        json_mode: "auto",
+        reasoning_effort: "auto",
+        max_concurrency: null,
+        concurrency_state: "unset",
+        has_api_key: false,
+      },
+    },
+    secrets: [],
+  });
+  sandbox.renderEnvConfig();
+  const channelsHtml = getElement("env-ai-channels").innerHTML;
+  assert.ok(channelsHtml.includes("判官通道"), "快照应渲染判官通道");
+  assert.ok(channelsHtml.includes("生成通道"), "快照应渲染生成通道");
+  assert.ok(channelsHtml.includes("judge-model"), "快照应展示生效模型");
+  assert.ok(channelsHtml.includes("生效"), "激活角色应显示生效徽章");
+  assert.ok(channelsHtml.includes("未激活 · 回退主通道"), "未激活角色应显式说明回退");
+  assert.ok(channelsHtml.includes("并发：2"), "激活角色应展示通道预算");
+  assert.ok(!channelsHtml.includes("api_key"), "快照不得渲染 Key 字段名");
+  assert.ok(!channelsHtml.includes("judge-key"), "快照不得渲染 Key 值");
+}

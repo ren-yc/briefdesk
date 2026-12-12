@@ -31,6 +31,26 @@ from json_repair import loads as json_repair_loads
 from briefdesk import ai_egress
 from briefdesk.plugin.base import AIProvider, ChatResponse
 
+# 调用级角色标签：空串 = 主通道（既有调用点的默认值，保持零漂移）。
+# classify 是保留角色——分类链路当前仍用空 role，但合法值清单先把它登记进来，
+# 避免将来接线时出现「端口接受、引擎拒绝」的两套口径。
+ROLE_JUDGE = "judge"
+ROLE_GEN = "gen"
+ROLE_CLASSIFY = "classify"
+ROLE_VALUES: tuple[str, ...] = ("", ROLE_JUDGE, ROLE_GEN, ROLE_CLASSIFY)
+
+
+def validate_role(role: str) -> str:
+    """校验调用级角色，未知值直接 ValueError 并列出合法值。
+
+    拼错的角色不能静默回主通道：那会把「以为切了专用端点」的请求发到主端点，
+    读数上还显示一切正常。端口与供应商引擎共用这一份清单。
+    """
+    if role in ROLE_VALUES:
+        return role
+    legal = "、".join(repr(value) if value else "''（主通道）" for value in ROLE_VALUES)
+    raise ValueError(f"未知的 AI 角色: {role!r}（合法值: {legal}）")
+
 _ai: AIProvider | None = None
 
 
@@ -90,6 +110,10 @@ async def chat(
     max_retries: int | None = None,
     telemetry_kind: str = "",
     telemetry_source: str = "",
+    role: str = "",
+    model: str = "",
+    api_base: str = "",
+    api_key: str = "",
 ) -> ChatResponse:
     """统一 AI 调用端口（模型/供应商由已注册插件决定）。
 
@@ -100,6 +124,13 @@ async def chat(
     max_retries：SDK 重试次数覆盖；判官类调用传 0——SDK 默认重试 2 次会把
     单次判官最坏耗时放大到 3 倍锁内占用。None 时不传该参数（保持既有端口
     契约，只接受旧参数的测试桩不受影响）。
+
+    role/model/api_base/api_key：调用级通道参数（keyword-only，默认空）。
+    逐字段优先级「参数 > role 级配置 > 主通道」，由供应商实现解析；空值一律
+    **不放进**转发 kwargs——旧测试桩与第三方 provider 的 chat 签名没有这几个
+    参数，传空串也会 TypeError。之所以不在端口层 catch TypeError 重试无参调用：
+    那会把签名错接、角色丢失这类缺陷吞成「悄悄回主通道」，正是本契约要消除的
+    静默失败。
 
     telemetry_kind：遥测标注（如 "judge" / "classify" / "sysc" /
     "summarize" / "title"），端口层计时并计数，**不透传给供应商**——
@@ -114,6 +145,7 @@ async def chat(
     """
     from briefdesk import telemetry
 
+    validate_role(role)
     start = time.perf_counter()
     kwargs: dict[str, Any] = {
         "temperature": temperature,
@@ -122,13 +154,23 @@ async def chat(
     }
     if max_retries is not None:
         kwargs["max_retries"] = max_retries
+    # 空值不转发：这些键只描述「调用方显式指定了什么」，缺省语义由供应商解析
+    # 层负责（role 级配置 > 主通道），端口层不替它补齐。
+    for name, value in (
+        ("role", role),
+        ("model", model),
+        ("api_base", api_base),
+        ("api_key", api_key),
+    ):
+        if value:
+            kwargs[name] = value
     # 端口层只设元数据、不计数：真正的出境计数在供应商引擎「即将 create」处。
     # 在这里计数会把排队失败、替身短路、参数校验失败一并算成发送尝试。用 with
     # 而不是手动 set/reset：这两步之间隔着 await，入口处抛异常也必须恢复，
     # 否则同一个任务后续的调用会沿用错误的端口/源标签。
     with ai_egress.use_metadata(
         port=ai_egress.PORT_CHAT,
-        role=ai_egress.ROLE_MAIN,
+        role=role or ai_egress.ROLE_MAIN,
         kind=telemetry_kind,
         source=telemetry_source,
     ):

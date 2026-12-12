@@ -20,6 +20,7 @@ from dataclasses import dataclass
 
 from briefdesk import announcements, telemetry
 from briefdesk.ai_ports import (
+    ROLE_JUDGE,
     chat,
     embed_model_name,
     embed_texts,
@@ -607,6 +608,9 @@ class DedupEngine(DedupService):
                     max_tokens=128,
                     timeout=_JUDGE_TIMEOUT,
                     max_retries=0,  # SDK 重试会把锁内单次判官最坏耗时放大 3 倍
+                    # 判官角色：走 judge 通道的模型/端点/预算，与分类主通道解耦；
+                    # 未配置该角色时逐字段回退主通道，行为与只有主通道时一致。
+                    role=ROLE_JUDGE,
                     telemetry_kind="judge.dedup",
                     # 源维度取候选条目自带值（CachedItem.source，装载 SQL 已含该列）：
                     # 混合源部署下才分得清哪一路的去重判官在拖耗时
