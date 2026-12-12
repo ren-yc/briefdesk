@@ -1,0 +1,278 @@
+"""merge 预筛阈值标定脚本单测（全部合成余弦-真值明细，不碰真实遥测目录）。
+
+失败模式：标定脚本若按样本随手报一个阈值，生产开启预筛后真合并会被静默拦掉
+（拉低合并判定质量且无从察觉）。这里钉的是安全下限的判定口径——TPR ≥ 目标
+约束下取**最高可行阈值**、样本不足拒绝拍值、`(boot, seq)` 去重与非法真值忽略。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from scripts.calibrate_merge_prefilter import (
+    load_truth_rows,
+    main,
+    metrics_at_threshold,
+    percentile,
+    select_threshold,
+)
+
+
+def _write_truth(
+    directory: Path,
+    rows: list[dict[str, object]],
+    *,
+    name: str = "cosine_truth-20260101.jsonl",
+) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    path.write_text(
+        "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _row(
+    seq: int,
+    cosine: object,
+    verdict: object,
+    *,
+    boot: str = "boot0001",
+) -> dict[str, object]:
+    return {"boot": boot, "seq": seq, "source": "bench", "cosine": cosine, "verdict": verdict}
+
+
+# ── 纯函数：分位 / 指标 / 选阈值 ──
+
+
+def test_percentile_linear_interpolation() -> None:
+    assert percentile([0.0, 1.0], 50) == pytest.approx(0.5)
+    assert percentile([0.0, 10.0], 25) == pytest.approx(2.5)
+    assert percentile([0.2], 99) == pytest.approx(0.2)
+    # 空列表只为可组合返回 0.0（报告层对空分位写「—」，不调用此函数）
+    assert percentile([], 50) == 0.0
+
+
+def test_metrics_at_threshold_boundary() -> None:
+    positives = [0.9, 0.5]
+    negatives = [0.7, 0.1]
+    # 放行 = 余弦 ≥ 阈值：与阈值相等的样本算放行（生产门是 cos < 阈值 才拦）
+    metrics = metrics_at_threshold(positives, negatives, 0.7)
+    assert metrics["tp"] == 1
+    assert metrics["fp"] == 1
+    assert metrics["tpr"] == pytest.approx(0.5)
+    assert metrics["fpr"] == pytest.approx(0.5)
+    assert metrics["precision"] == pytest.approx(0.5)
+    assert metrics["pass_rate"] == pytest.approx(0.5)
+    # 高到无人放行：精确率无定义（None，不写 0），放行占比是合法的 0
+    empty = metrics_at_threshold(positives, negatives, 0.95)
+    assert empty["precision"] is None
+    assert empty["pass_rate"] == pytest.approx(0.0)
+
+
+def test_select_threshold_highest_under_target() -> None:
+    positives = [0.9, 0.8, 0.7, 0.6]
+    negatives = [0.5, 0.3]
+    # 目标 0.5 → 放行真阳性至少 2 条 → 阈值取正样本降序第 2 个
+    chosen = select_threshold(positives, negatives, 0.5)
+    assert chosen is not None
+    assert chosen["threshold"] == pytest.approx(0.8)
+    assert chosen["tpr"] == pytest.approx(0.5)
+    # 目标 0.75 → 至少 3 条 → 0.7
+    mid = select_threshold(positives, negatives, 0.75)
+    assert mid is not None
+    assert mid["threshold"] == pytest.approx(0.7)
+    # 目标 1.0 → 全部正样本都必须放行 → 正样本最小值
+    strict = select_threshold(positives, negatives, 1.0)
+    assert strict is not None
+    assert strict["threshold"] == pytest.approx(0.6)
+    # 更高阈值必然不满足目标（安全下限的意义：不能再提高）
+    for candidate in (0.9, 0.8):
+        if candidate > chosen["threshold"]:
+            assert metrics_at_threshold(positives, negatives, candidate)["tpr"] < 0.5
+
+
+def test_select_threshold_handles_empty_positives() -> None:
+    assert select_threshold([], [0.5], 0.995) is None
+
+
+# ── 读取：去重 / 忽略非法真值 ──
+
+
+def test_load_truth_rows_dedupes_boot_seq(tmp_path: Path) -> None:
+    first = _write_truth(
+        tmp_path,
+        [_row(1, 0.9, True), _row(2, 0.4, False)],
+    )
+    second = _write_truth(
+        tmp_path,
+        [
+            _row(1, 0.9, True),  # 同 boot/seq：跨文件重复
+            _row(3, 0.8, True, boot="boot0002"),  # 不同 boot：另一批次，保留
+        ],
+        name="cosine_truth-20260102.jsonl",
+    )
+    info = load_truth_rows([first, second])
+    assert info["files"] == 2
+    assert len(info["rows"]) == 3
+    assert info["duplicate_rows"] == 1
+
+
+def test_load_truth_rows_ignores_non_bool_verdict(tmp_path: Path) -> None:
+    path = _write_truth(
+        tmp_path,
+        [
+            _row(1, 0.9, True),
+            _row(2, 0.8, "true"),  # 判定未知/序列化异常：非 bool 一律不进 ROC
+            _row(3, 0.7, 1),
+            _row(4, 0.6, None),
+        ],
+    )
+    info = load_truth_rows([path])
+    assert len(info["rows"]) == 1
+    assert info["skipped_non_bool_verdict"] == 3
+
+
+def test_load_truth_rows_counts_bad_lines(tmp_path: Path) -> None:
+    path = tmp_path / "cosine_truth-20260101.jsonl"
+    path.write_text(
+        'not json\n'
+        '[1, 2]\n'
+        '{"boot": "b", "seq": 1, "cosine": "x", "verdict": true}\n'
+        '{"boot": "b", "seq": 2, "cosine": null, "verdict": false}\n'
+        '{"boot": "b", "seq": 3, "cosine": 0.5, "verdict": true}\n',
+        encoding="utf-8",
+    )
+    info = load_truth_rows([path])
+    assert len(info["rows"]) == 1
+    assert info["bad_lines"] == 4
+
+
+def test_load_truth_rows_clamps_out_of_range_cosine(tmp_path: Path) -> None:
+    # 余弦相似度理论范围 [-1, 1]：浮点误差造成的越界按边界收敛，避免推荐阈值
+    # 落到配置校验拒绝的区间
+    path = _write_truth(tmp_path, [_row(1, 1.0005, True), _row(2, -1.2, False)])
+    info = load_truth_rows([path])
+    assert [round(cosine, 4) for cosine, _verdict in info["rows"]] == [1.0, -1.0]
+
+
+# ── CLI：样本纪律与 JSON ──
+
+
+def test_main_missing_dir_exit_two(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code = main(["--telemetry-dir", str(tmp_path / "missing")])
+    assert code == 2
+    assert "遥测目录不存在" in capsys.readouterr().err
+
+
+def test_main_no_files_exit_two(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    empty = tmp_path / "telemetry"
+    empty.mkdir()
+    code = main(["--telemetry-dir", str(empty)])
+    assert code == 2
+    assert "没有 cosine_truth" in capsys.readouterr().err
+
+
+def test_main_no_valid_truth_exit_two(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write_truth(tmp_path, [_row(1, 0.9, None), _row(2, 0.4, "x")])
+    code = main(["--telemetry-dir", str(tmp_path)])
+    assert code == 2
+    assert "无有效真值" in capsys.readouterr().err
+
+
+def test_main_small_sample_exit_two(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write_truth(tmp_path, [_row(1, 0.9, True), _row(2, 0.4, False)])
+    # 默认要求每类 ≥ 200 条：两条样本必须拒绝拍阈值
+    code = main(["--telemetry-dir", str(tmp_path)])
+    assert code == 2
+    assert "样本不足" in capsys.readouterr().err
+
+
+def test_main_allow_small_sample_marks_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write_truth(
+        tmp_path,
+        [
+            _row(1, 0.9, True),
+            _row(2, 0.85, True),
+            _row(3, 0.3, False),
+            _row(4, 0.2, False),
+        ],
+    )
+    code = main(["--telemetry-dir", str(tmp_path), "--allow-small-sample", "--json"])
+    captured = capsys.readouterr()
+    assert code == 0
+    report = json.loads(captured.out)
+    assert report["samples"]["small_sample"] is True
+    assert report["samples"]["allow_small_sample"] is True
+    # 显著警告进 stderr（JSON 通道保持纯净，标记留在 small_sample 字段）
+    assert "小样本警告" in captured.err
+    # 不写任何文件：目录里仍只有输入 jsonl
+    assert {path.name for path in tmp_path.iterdir()} == {"cosine_truth-20260101.jsonl"}
+
+
+def _write_large_truth(tmp_path: Path) -> None:
+    """构造满足默认样本量（每类 ≥200）的合成明细。"""
+    rows: list[dict[str, object]] = []
+    for i in range(260):
+        # 正样本余弦偏高（0.60–0.99），负样本偏低（0.10–0.70），两类有重叠区
+        rows.append(_row(i + 1, 0.60 + (i % 40) * 0.01, True))
+    for i in range(260):
+        rows.append(_row(1000 + i, 0.10 + (i % 61) * 0.01, False))
+    _write_truth(tmp_path, rows)
+
+
+def test_main_json_recommendation_satisfies_tpr(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write_large_truth(tmp_path)
+    code = main(["--telemetry-dir", str(tmp_path), "--json"])
+    assert code == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["samples"]["same_true"] == 260
+    assert report["samples"]["diff_true"] == 260
+    assert report["samples"]["small_sample"] is False
+    recommended = report["recommended"]
+    assert recommended is not None
+    assert recommended["tpr"] >= 0.995
+    # JSON 里的替代目标三档齐全
+    assert [item["target_tpr"] for item in report["alternatives"]] == [
+        0.99,
+        0.995,
+        0.999,
+    ]
+    # 阈值表与分位表字段齐全，且不产生 NaN（含未定义精确率）
+    assert report["quantiles"][0]["percentile"] == 0.0
+    assert report["threshold_table"][0]["threshold"] == pytest.approx(-1.0)
+    assert report["threshold_table"][-1]["threshold"] == pytest.approx(1.0)
+    assert report["threshold_table"][-1]["precision"] is None
+    assert len(report["roc"]) == 201
+    assert "NaN" not in json.dumps(report)
+    # 推荐阈值等于纯函数在同一数据上的选择
+    positives = sorted(0.60 + (i % 40) * 0.01 for i in range(260))
+    negatives = sorted(0.10 + (i % 61) * 0.01 for i in range(260))
+    expected = select_threshold(positives, negatives, 0.995)
+    assert expected is not None
+    assert recommended["threshold"] == pytest.approx(expected["threshold"])
+
+
+def test_main_human_report_mentions_no_config_write(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write_large_truth(tmp_path)
+    code = main(["--telemetry-dir", str(tmp_path), "--min-positives", "1", "--min-negatives", "1"])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "推荐阈值" in captured.out
+    # 安全承诺写进报告本身：不写配置、阈值需人工确认
+    assert "不写配置" in captured.out
+    assert "MERGE_PREFILTER_THRESHOLD" in captured.out

@@ -1,0 +1,476 @@
+"""merge 预筛阈值标定 — 余弦-真值明细的 ROC/分位与安全下限候选（只读）。
+
+数据来源：用户数据目录 `telemetry/` 下由遥测 flush 落盘的 `cosine_truth-*.jsonl`
+（行格式 `{"boot","seq","source","cosine","verdict"}`；内存态重启即丢，只有落盘
+文件能跨重启标定）。每行是一次「预筛放行后由判官给出真值」的候选对：余弦为候选
+对的相似度，`verdict=true/false` 为「应合并 / 不应合并」的真值，判定未知的行
+（`verdict` 非 bool）不参与 ROC 但单独计数。
+
+为什么只给候选值：生产预筛语义是「余弦低于阈值直接判不合并、不经 AI」
+（`MERGE_PREFILTER_THRESHOLD`，默认 -1 关闭），漏掉真合并会直接拉低合并判定
+质量。因此阈值取向是**安全下限**——在保 TPR ≥ 目标（默认 99.5%）的约束下取
+最高可行阈值，用尽量少的判官调用换取尽量小的真阳性漏检；本脚本只输出候选与
+对照数据，**绝不写配置、不自动改 `MERGE_PREFILTER_THRESHOLD`**，确认后由人手工
+写入启动配置。样本不足时拒绝给建议（小样本的分位不稳定，阈值会随补齐样本漂移）。
+
+去重：按行内 `(boot, seq)` 二元组去重（boot 是进程启动批次号、seq 进程内自增，
+重启后 seq 复用，只有两者联合才唯一）。缺其中一者的历史行无法对账，按独立行
+计入而不是丢弃——真值样本本来就稀缺，静默丢样本比少去重更伤标定。
+
+用法：
+    python scripts/calibrate_merge_prefilter.py
+    python scripts/calibrate_merge_prefilter.py --json
+    python scripts/calibrate_merge_prefilter.py --allow-small-sample
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from pathlib import Path
+from typing import Any
+
+# 使脚本可直接运行（python scripts/calibrate_merge_prefilter.py）
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# 分位对照表：低分位看负样本尾部、高分位看正样本头部，两表并排才能判断两类的
+# 可分性；极端分位（0/100）就是最小/最大值。
+_PERCENTILES: tuple[int, ...] = (0, 1, 5, 10, 25, 50, 75, 90, 95, 99, 100)
+# 阈值网格覆盖配置允许的完整区间 [-1, 1]（余弦相似度理论范围，生产阈值
+# `ge=-1.0, le=1.0`）：负余弦在嵌入相似度里是真实存在的，只表 0–1 会把
+# 「低分位负样本都可行」的区间藏起来。人读表步长 0.1（21 行），JSON ROC
+# 用 0.01 细网格。
+_TABLE_MIN = -1.0
+_TABLE_STEP = 0.1
+_ROC_MIN = -1.0
+_ROC_STEP = 0.01
+# 目标 TPR 的对照三档：同时给出 99%/99.5%/99.9% 的可行阈值，让「收紧到 99.9%
+# 要多放多少候选过门」有数据可看，而不是只信一个默认值。
+_REFERENCE_TARGETS: tuple[float, ...] = (0.99, 0.995, 0.999)
+
+
+def percentile(sorted_values: list[float], pct: float) -> float:
+    """线性内插分位数（sorted_values 升序；空列表返回 0.0）。
+
+    与遥测模块同一插值口径：下标 = (n-1) * pct / 100，不足一格按比例混合。
+    空列表返回 0.0 只为函数可组合，调用方应先判空（报告里空分位写「—」）。
+    """
+    if not sorted_values:
+        return 0.0
+    if len(sorted_values) == 1:
+        return sorted_values[0]
+    rank = (len(sorted_values) - 1) * pct / 100.0
+    low = int(rank)
+    high = min(low + 1, len(sorted_values) - 1)
+    frac = rank - low
+    return sorted_values[low] * (1 - frac) + sorted_values[high] * frac
+
+
+def quantile_row(positives: list[float], negatives: list[float], pct: float) -> dict[str, float]:
+    """单个分位下两类余弦的对照值（列表需已升序、非空）。"""
+    return {
+        "percentile": float(pct),
+        "same": percentile(positives, pct),
+        "diff": percentile(negatives, pct),
+    }
+
+
+def metrics_at_threshold(
+    positives: list[float], negatives: list[float], threshold: float
+) -> dict[str, Any]:
+    """阈值 t 下的混淆矩阵与派生指标；放行 = 余弦 ≥ t。
+
+    与生产预筛互补：生产在 `cos < threshold` 时直接判不合并，故「放行」即
+    `cos >= threshold`——等级相同也算放行（门是 `<` 一侧关）。
+    precision / pass_rate 的分母可能为 0（阈值高到无人放行），此时返回 None，
+    由报告层写「—」：0 会伪装成「精确率 0」，None 才是「无定义」。
+    """
+    tp = sum(1 for value in positives if value >= threshold)
+    fp = sum(1 for value in negatives if value >= threshold)
+    n_pos = len(positives)
+    n_neg = len(negatives)
+    passed = tp + fp
+    return {
+        "threshold": threshold,
+        "tp": tp,
+        "fp": fp,
+        "fn": n_pos - tp,
+        "tn": n_neg - fp,
+        "tpr": tp / n_pos if n_pos else None,
+        "fpr": fp / n_neg if n_neg else None,
+        "precision": tp / passed if passed else None,
+        "pass_rate": passed / (n_pos + n_neg) if (n_pos + n_neg) else None,
+    }
+
+
+def select_threshold(
+    positives: list[float], negatives: list[float], target_tpr: float
+) -> dict[str, Any] | None:
+    """TPR ≥ target_tpr 约束下取最高阈值（安全下限）；无可行阈值返回 None。
+
+    推导：放行判定是「余弦 ≥ t」，TPR(t) = #{pos ≥ t} / n。要让 t 最高而又
+    满足 TPR ≥ target，放行真阳性的条数最少要 `ceil(target * n)`
+    （取整后仍满足约束的最小放行数），对应阈值就是正样本降序的第 need 个值。
+    同分并列时实际 TPR 可能略高于目标——这是数据本身的粒度，不是算错；无法
+    用更高阈值再满足约束了，故取到的是精确的安全下限。
+
+    target_tpr 限定在 (0, 1]：0 会让「最高阈值」失去意义（任意阈值都满足
+    TPR ≥ 0），由 CLI 层校验拒绝。
+    """
+    n_pos = len(positives)
+    if n_pos == 0:
+        return None
+    need = max(1, math.ceil(target_tpr * n_pos - 1e-12))
+    if need > n_pos:
+        return None
+    ordered = sorted(positives, reverse=True)
+    threshold = ordered[need - 1]
+    result = metrics_at_threshold(positives, negatives, threshold)
+    result["target_tpr"] = target_tpr
+    return result
+
+
+def load_truth_rows(paths: list[Path]) -> dict[str, Any]:
+    """读取并清洗余弦-真值明细。
+
+    返回 {"rows": [(cosine, verdict)], "files", "bad_lines", "duplicate_rows",
+    "skipped_non_bool_verdict"}。坏行 = JSON 解析失败 / 非对象 / cosine 缺失或
+    非有限数；`verdict` 非 bool 的行单列计数（这是「判定未知」的合法记录，不是
+    坏行）。`(boot, seq)` 齐全的行参与跨重启去重，缺任一者的行按独立样本计入。
+    """
+    rows: list[tuple[float, bool]] = []
+    seen: set[tuple[str, int]] = set()
+    scanned_files = 0
+    bad_lines = 0
+    duplicate_rows = 0
+    skipped_non_bool = 0
+    for path in paths:
+        scanned_files += 1
+        try:
+            handle = path.open(encoding="utf-8")
+        except OSError:
+            bad_lines += 1
+            continue
+        with handle:
+            for raw_line in handle:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    bad_lines += 1
+                    continue
+                if not isinstance(entry, dict):
+                    bad_lines += 1
+                    continue
+                verdict = entry.get("verdict")
+                if not isinstance(verdict, bool):
+                    skipped_non_bool += 1
+                    continue
+                cosine_raw = entry.get("cosine")
+                if isinstance(cosine_raw, bool):
+                    bad_lines += 1
+                    continue
+                try:
+                    cosine = float(cosine_raw)
+                except (TypeError, ValueError):
+                    bad_lines += 1
+                    continue
+                if not math.isfinite(cosine):
+                    bad_lines += 1
+                    continue
+                # 余弦相似度理论范围是 [-1, 1]；超界只可能是浮点误差，按边界
+                # 收敛——否则推荐阈值会落到配置校验（le=1.0）拒绝的区间。
+                cosine = max(-1.0, min(1.0, cosine))
+                boot = entry.get("boot")
+                seq = entry.get("seq")
+                if (
+                    isinstance(boot, str)
+                    and boot
+                    and isinstance(seq, int)
+                    and not isinstance(seq, bool)
+                ):
+                    key = (boot, seq)
+                    if key in seen:
+                        duplicate_rows += 1
+                        continue
+                    seen.add(key)
+                rows.append((cosine, verdict))
+    return {
+        "rows": rows,
+        "files": scanned_files,
+        "bad_lines": bad_lines,
+        "duplicate_rows": duplicate_rows,
+        "skipped_non_bool_verdict": skipped_non_bool,
+    }
+
+
+def _threshold_table(positives: list[float], negatives: list[float]) -> list[dict[str, Any]]:
+    """固定步长网格上的阈值-指标表（人读用；覆盖 [-1, 1] 全区间）。"""
+    steps = round((1.0 - _TABLE_MIN) / _TABLE_STEP)
+    return [
+        metrics_at_threshold(
+            positives, negatives, round(_TABLE_MIN + i * _TABLE_STEP, 2)
+        )
+        for i in range(steps + 1)
+    ]
+
+
+def _roc_curve(positives: list[float], negatives: list[float]) -> list[dict[str, Any]]:
+    """JSON 输出用的细网格 ROC（步长 0.01；真实阈值可从推荐结果里取精确值）。"""
+    steps = round((1.0 - _ROC_MIN) / _ROC_STEP)
+    return [
+        metrics_at_threshold(positives, negatives, round(_ROC_MIN + i * _ROC_STEP, 2))
+        for i in range(steps + 1)
+    ]
+
+
+def build_report(
+    rows_info: dict[str, Any],
+    *,
+    telemetry_dir: Path,
+    target_tpr: float,
+    min_positives: int,
+    min_negatives: int,
+    allow_small_sample: bool,
+) -> dict[str, Any]:
+    """把清洗后的明细汇总成可序列化报告（不打印、不写盘）。"""
+    rows: list[tuple[float, bool]] = rows_info["rows"]
+    positives = sorted(cosine for cosine, verdict in rows if verdict)
+    negatives = sorted(cosine for cosine, verdict in rows if not verdict)
+    small_sample = len(positives) < min_positives or len(negatives) < min_negatives
+    report: dict[str, Any] = {
+        "telemetry_dir": str(telemetry_dir),
+        "files": rows_info["files"],
+        "rows": {
+            "valid": len(rows),
+            "bad_lines": rows_info["bad_lines"],
+            "duplicate_rows": rows_info["duplicate_rows"],
+            "skipped_non_bool_verdict": rows_info["skipped_non_bool_verdict"],
+        },
+        "samples": {
+            "same_true": len(positives),
+            "diff_true": len(negatives),
+            "min_positives": min_positives,
+            "min_negatives": min_negatives,
+            "target_tpr": target_tpr,
+            "small_sample": small_sample,
+            "allow_small_sample": allow_small_sample,
+        },
+        "quantiles": [
+            quantile_row(positives, negatives, pct) for pct in _PERCENTILES
+        ],
+        "threshold_table": _threshold_table(positives, negatives),
+        "roc": _roc_curve(positives, negatives),
+        "recommended": None,
+        "alternatives": [],
+        "notes": [
+            "只读：本脚本不写配置、不自动改 MERGE_PREFILTER_THRESHOLD，确认后手工写入启动配置。",
+            "放行语义 = 余弦 ≥ 阈值（生产在 cos < 阈值 时直接判不合并、不经 AI）。",
+            "推荐值是安全下限：在 TPR ≥ 目标 的约束下取最高阈值；同分并列时实际 TPR 可略高于目标。",
+        ],
+    }
+    recommended = select_threshold(positives, negatives, target_tpr)
+    report["recommended"] = recommended
+    for target in _REFERENCE_TARGETS:
+        report["alternatives"].append(
+            {
+                "target_tpr": target,
+                "threshold": (
+                    (select_threshold(positives, negatives, target) or {}).get("threshold")
+                ),
+            }
+        )
+    return report
+
+
+def _fmt(value: float | None, digits: int = 3) -> str:
+    """比率格式化：无定义（None）写「—」，不写 0 或 NaN。"""
+    if value is None:
+        return "—"
+    return f"{value:.{digits}f}"
+
+
+def format_report(report: dict[str, Any]) -> str:
+    """人读报告（表格 + 推荐值 + 三档对照）。"""
+    samples = report["samples"]
+    rows = report["rows"]
+    lines: list[str] = [
+        "merge 预筛阈值标定（只读；不写配置）",
+        f"遥测目录: {report['telemetry_dir']}",
+        (
+            f"扫描文件: {report['files']} 个；有效行 {rows['valid']} 条"
+            f"（坏行 {rows['bad_lines']}，重复行 {rows['duplicate_rows']}，"
+            f"verdict 非 bool 跳过 {rows['skipped_non_bool_verdict']}）"
+        ),
+        f"真值样本: SAME {samples['same_true']} 条 / DIFF {samples['diff_true']} 条",
+    ]
+    if samples["small_sample"]:
+        lines.append(
+            "⚠ 样本不足（要求 SAME ≥ "
+            f"{samples['min_positives']}、DIFF ≥ {samples['min_negatives']}）："
+            "以下推荐值仅供观察，不能据此拍阈值。"
+        )
+    lines.append("")
+    lines.append("余弦分位")
+    lines.append(f"  {'分位':<6}{'SAME':>10}{'DIFF':>10}")
+    for row in report["quantiles"]:
+        lines.append(
+            f"  p{int(row['percentile']):<5}{row['same']:>10.4f}{row['diff']:>10.4f}"
+        )
+    lines.append("")
+    lines.append("阈值-指标（放行 = 余弦 ≥ 阈值）")
+    lines.append(f"  {'阈值':<6}{'TPR':>8}{'FPR':>8}{'精确率':>9}{'放行占比':>10}")
+    for row in report["threshold_table"]:
+        lines.append(
+            f"  {row['threshold']:<6.2f}{_fmt(row['tpr']):>8}{_fmt(row['fpr']):>8}"
+            f"{_fmt(row['precision']):>9}{_fmt(row['pass_rate']):>10}"
+        )
+    lines.append("")
+    recommended = report["recommended"]
+    if recommended is None:
+        lines.append(
+            "无法给出推荐阈值：正样本不足或目标 TPR 不可达（需要更多 SAME 真值）。"
+        )
+    else:
+        lines.append(
+            "推荐阈值（TPR ≥ "
+            f"{recommended['target_tpr']:.3%} 约束下取最高，安全下限）: "
+            f"{recommended['threshold']:.4f}"
+        )
+        lines.append(
+            f"  实际 TPR={_fmt(recommended['tpr'])}"
+            f"（SAME 放行 {recommended['tp']}/{samples['same_true']}）；"
+            f"FPR={_fmt(recommended['fpr'])}；"
+            f"精确率={_fmt(recommended['precision'])}；"
+            f"放行占比={_fmt(recommended['pass_rate'])}"
+        )
+        lines.append("三档目标对照: " + "；".join(
+            f"TPR≥{item['target_tpr']:.3%} → 阈值 "
+            + ("—" if item["threshold"] is None else f"{item['threshold']:.4f}")
+            for item in report["alternatives"]
+        ))
+    lines.append("")
+    lines.append("注意：本脚本不写配置；确认后手工设置 MERGE_PREFILTER_THRESHOLD。")
+    return "\n".join(lines)
+
+
+def _truth_files(telemetry_dir: Path) -> list[Path]:
+    """目录下全部 cosine_truth-*.jsonl（严格命名，按文件名排序）。"""
+    return sorted(telemetry_dir.glob("cosine_truth-*.jsonl"))
+
+
+def main(argv: list[str] | None = None) -> int:
+    from briefdesk import telemetry
+
+    parser = argparse.ArgumentParser(
+        description="merge 预筛阈值 ROC 标定（读遥测落盘的余弦-真值明细；只读）",
+    )
+    parser.add_argument(
+        "--telemetry-dir",
+        type=Path,
+        default=None,
+        help="遥测落盘目录（缺省：用户数据目录 telemetry/）",
+    )
+    parser.add_argument(
+        "--target-tpr",
+        type=float,
+        default=0.995,
+        help="安全下限约束：TPR 至少达到该比例（默认 0.995）",
+    )
+    parser.add_argument(
+        "--min-positives",
+        type=int,
+        default=200,
+        help="SAME 真值最少条数（默认 200；不足时退出码 2）",
+    )
+    parser.add_argument(
+        "--min-negatives",
+        type=int,
+        default=200,
+        help="DIFF 真值最少条数（默认 200；不足时退出码 2）",
+    )
+    parser.add_argument(
+        "--allow-small-sample",
+        action="store_true",
+        help="样本不足也输出（显式承担小样本风险；JSON 标 small_sample=true）",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="输出 JSON（替代人读表）",
+    )
+    args = parser.parse_args(argv)
+
+    if not 0.0 < args.target_tpr <= 1.0:
+        print(f"错误：--target-tpr 必须在 (0, 1] 内：{args.target_tpr}", file=sys.stderr)
+        return 2
+    if args.min_positives < 0 or args.min_negatives < 0:
+        print("错误：--min-positives / --min-negatives 不能为负", file=sys.stderr)
+        return 2
+
+    telemetry_dir = args.telemetry_dir or telemetry.telemetry_dir()
+    if not telemetry_dir.is_dir():
+        print(
+            f"错误：遥测目录不存在：{telemetry_dir}——"
+            "先开启 TELEMETRY_ENABLED 并产生合并判定流量，再运行标定",
+            file=sys.stderr,
+        )
+        return 2
+    files = _truth_files(telemetry_dir)
+    if not files:
+        print(
+            f"错误：{telemetry_dir} 下没有 cosine_truth-*.jsonl——"
+            "余弦-真值明细尚未落盘（遥测关闭、或还没有判官放行的合并候选）",
+            file=sys.stderr,
+        )
+        return 2
+
+    rows_info = load_truth_rows(files)
+    rows: list[tuple[float, bool]] = rows_info["rows"]
+    n_pos = sum(1 for _cosine, verdict in rows if verdict)
+    n_neg = len(rows) - n_pos
+    if not rows or n_pos == 0 or n_neg == 0:
+        print(
+            f"错误：无有效真值（有效行 {len(rows)}：SAME {n_pos} / DIFF {n_neg}）——"
+            "ROC 需要正负样本各至少 1 条；verdict 非 bool 的行是「判定未知」，不计入",
+            file=sys.stderr,
+        )
+        return 2
+
+    small_sample = n_pos < args.min_positives or n_neg < args.min_negatives
+    if small_sample and not args.allow_small_sample:
+        print(
+            f"错误：样本不足，不能拍阈值（SAME {n_pos} < {args.min_positives} "
+            f"或 DIFF {n_neg} < {args.min_negatives}）。"
+            "继续积累判官放行的合并候选，或加 --allow-small-sample 强制输出观察值",
+            file=sys.stderr,
+        )
+        return 2
+
+    report = build_report(
+        rows_info,
+        telemetry_dir=telemetry_dir,
+        target_tpr=args.target_tpr,
+        min_positives=args.min_positives,
+        min_negatives=args.min_negatives,
+        allow_small_sample=args.allow_small_sample,
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+    else:
+        print(format_report(report))
+    # 显著警告两个通道都打：--json 消费方拿机器读数，人仍要在终端看见风险提示
+    if report["samples"]["small_sample"]:
+        print(
+            "⚠ 小样本警告：以上推荐值不可用于生产配置，仅用于观察数据形态。",
+            file=sys.stderr,
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
