@@ -121,14 +121,16 @@ def _role_text(payload: dict[str, Any], role: str) -> str:
 
 
 def _egress_text(payload: dict[str, Any]) -> str:
-    """发送尝试与 SDK 重试的单行展示；未知状态绝不用数字零表达。
+    """发送尝试与 SDK 重试的单行展示；未知与不完整观测绝不用确定数字表达。
 
-    三个必须区分的事实：
+    四个必须区分的事实：
 
     - `attempt_total` 是**本地 + 远端**的合计，标签不能写成「远端尝试」；
     - 遥测关闭时计数为空，显示「未知」而不是「0」；
-    - `sdk_retry_observed=false` 时重试次数未完成观测，不能把 0 当成已确认的
-      零重试；只有在观测完整时数字才可信。
+    - `sdk_retry_observed=true` 只表示**至少一次**发送的观测可用，不表示全部；
+      只有 `observed_total >= attempt_total` 才敢说「全部发送均被观测」，否则
+      重试数字只是已观测部分、可能偏小；
+    - 未观测到重试头时，不能把 0 当成已确认的零重试。
     """
     summary = payload.get("egress_summary")
     if not isinstance(summary, dict):
@@ -140,15 +142,40 @@ def _egress_text(payload: dict[str, Any]) -> str:
     if telemetry_enabled is False:
         return "未知（遥测关闭：未记录发送尝试与 SDK 重试）"
     attempts = summary.get("attempt_total")
-    attempts_text = (
-        f"总发送尝试 {attempts}（含本地与远端）"
-        if isinstance(attempts, int)
-        else "总发送尝试未知"
-    )
+    remote_attempts = summary.get("remote_attempt_total")
+    local_attempts = summary.get("local_attempt_total")
+    if (
+        isinstance(attempts, int)
+        and isinstance(remote_attempts, int)
+        and isinstance(local_attempts, int)
+    ):
+        attempts_text = (
+            f"总发送尝试 {attempts}（本地 {local_attempts}、远端 {remote_attempts}）"
+        )
+    elif isinstance(attempts, int):
+        attempts_text = f"总发送尝试 {attempts}（含本地与远端）"
+    else:
+        attempts_text = "总发送尝试未知"
     retries = summary.get("sdk_retry_total")
     observed = summary.get("sdk_retry_observed")
-    if observed is True and isinstance(retries, int):
-        retry_text = f"SDK 重试 {retries}（观测完整）"
+    observed_total = summary.get("observed_total")
+    if isinstance(attempts, int) and attempts == 0:
+        retry_text = "SDK 重试未发生（无发送尝试）"
+    elif (
+        observed is True
+        and isinstance(observed_total, int)
+        and isinstance(attempts, int)
+        and observed_total >= attempts
+    ):
+        retry_text = f"SDK 重试 {retries}（全部发送均被观测）"
+    elif observed is True and isinstance(observed_total, int):
+        retry_text = (
+            f"已观测 SDK 重试 {retries}"
+            f"（可能偏小：仅 {observed_total}/{attempts} 次发送完成观测）"
+        )
+    elif observed is True:
+        # 旧报告没有 observed_total：只能确认观测链路通过，不能确认覆盖完整
+        retry_text = f"已观测 SDK 重试 {retries}（覆盖不全，可能偏小）"
     else:
         # 未观测到重试头或钩子未生效：重试次数未知，不能显示数字
         retry_text = "SDK 重试未知（未观测到重试头）"

@@ -338,8 +338,11 @@ def _payload_with_egress(**overrides) -> dict:
     payload = _payload()
     payload["egress_summary"] = {
         "attempt_total": 1,
+        "remote_attempt_total": 0,
+        "local_attempt_total": 1,
         "sdk_retry_total": 0,
         "sdk_retry_observed": True,
+        "observed_total": 1,
     }
     payload["config"]["telemetry_enabled"] = True
     for key, value in overrides.items():
@@ -363,11 +366,65 @@ def test_egress_header_labels_local_and_remote_together() -> None:
 
     payload = _payload_with_egress()
     html_text = build_html_report(payload)
-    assert "总发送尝试 1" in html_text
-    assert "含本地与远端" in html_text
+    assert "总发送尝试 1（本地 1、远端 0）" in html_text
     assert "远端尝试 1" not in html_text
-    # 观测完整时数字才可信
-    assert "SDK 重试 0（观测完整）" in html_text
+    # 全部发送均被观测时，零重试才是已确认读数
+    assert "SDK 重试 0（全部发送均被观测）" in html_text
+
+
+def test_egress_header_marks_partial_observation_as_possibly_undercounted() -> None:
+    """只观测到部分发送：布尔仍为 true，但不能声称数字完整。"""
+    from briefdesk.plugins.benchmark.html_report import build_html_report
+
+    payload = _payload_with_egress(
+        egress_summary={
+            "attempt_total": 2,
+            "remote_attempt_total": 2,
+            "local_attempt_total": 0,
+            "sdk_retry_total": 0,
+            "sdk_retry_observed": True,
+            "observed_total": 1,
+        }
+    )
+    html_text = build_html_report(payload)
+    assert "可能偏小" in html_text
+    assert "仅 1/2 次发送完成观测" in html_text
+    assert "全部发送均被观测" not in html_text
+
+
+def test_egress_header_claims_complete_only_when_all_attempts_observed() -> None:
+    """全部发送都完成观测时才允许写「全部发送均被观测」。"""
+    from briefdesk.plugins.benchmark.html_report import build_html_report
+
+    payload = _payload_with_egress(
+        egress_summary={
+            "attempt_total": 2,
+            "remote_attempt_total": 2,
+            "local_attempt_total": 0,
+            "sdk_retry_total": 0,
+            "sdk_retry_observed": True,
+            "observed_total": 2,
+        }
+    )
+    html_text = build_html_report(payload)
+    assert "SDK 重试 0（全部发送均被观测）" in html_text
+    assert "可能偏小" not in html_text
+
+
+def test_egress_header_keeps_retry_unknown_for_legacy_partial_report() -> None:
+    """旧报告没有 observed_total：即使布尔为 true 也只能说覆盖不全。"""
+    from briefdesk.plugins.benchmark.html_report import build_html_report
+
+    payload = _payload_with_egress(
+        egress_summary={
+            "attempt_total": 1,
+            "sdk_retry_total": 0,
+            "sdk_retry_observed": True,
+        }
+    )
+    html_text = build_html_report(payload)
+    assert "覆盖不全，可能偏小" in html_text
+    assert "全部发送均被观测" not in html_text
 
 
 def test_egress_header_reports_unknown_when_telemetry_disabled() -> None:

@@ -76,18 +76,26 @@ def _egress_summary(baseline: dict[str, int]) -> dict[str, Any]:
     """出境观测摘要（脱敏）：只落汇总数字与可用性状态位。
 
     各桶逐键减去运行开始时的基线，避免历史调用混进本轮报告；不清空共享遥测。
-    `sdk_retry_observed` 表示本轮至少一次 create 的重试观测完整可用；为 false 时
-    重试次数未知——遥测关闭、钩子没挂上、头不可读或每次读到头时计数都失败，都会
-    落到这个状态，消费方不得把总数读成零。它为 true 只说明「观测链路至少转通过
-    一次」，不保证每个 create 都完整：另有 create 计数失败时，其重试未计入总数，
-    状态位仍为 true，读总数时按「可能偏小」理解。遥测关闭时其余数字为空同样按
-    未知理解。
+    `sdk_retry_observed` 表示本轮**至少一次** create 的重试观测完整可用（既有语义，
+    不改为「全部观测完成」）：为 false 时重试次数未知——遥测关闭、钩子没挂上、
+    头不可读或每次读到头时计数都失败，都会落到这个状态，消费方不得把总数读成零。
+    它为 true 只说明「观测链路至少转通过一次」，不保证每个 create 都完整。
+
+    观测完备性由 `observed_total` 单独表达：它与 `attempt_total` 同为「按显式
+    create 计数」，`observed_total >= attempt_total` 才说明全部发送的重试情况
+    都已观测；否则 `sdk_retry_total` 只是已观测部分，可能偏小。摘要同时拆出
+    本地/远端发送合计——只落汇总数字，不带端点、密钥或身份值。
     """
     counters = telemetry.snapshot().get("counters") or {}
-    attempts = sum(
+    remote_attempts = sum(
         value - baseline.get(key, 0)
         for key, value in counters.items()
-        if key.startswith(("ai.egress.remote_attempt.", "ai.local.attempt."))
+        if key.startswith("ai.egress.remote_attempt.")
+    )
+    local_attempts = sum(
+        value - baseline.get(key, 0)
+        for key, value in counters.items()
+        if key.startswith("ai.local.attempt.")
     )
     retries = sum(
         value - baseline.get(key, 0)
@@ -100,9 +108,12 @@ def _egress_summary(baseline: dict[str, int]) -> dict[str, Any]:
         if key.startswith(("ai.egress.retry_observed.", "ai.local.retry_observed."))
     )
     return {
-        "attempt_total": attempts,
+        "attempt_total": remote_attempts + local_attempts,
+        "remote_attempt_total": remote_attempts,
+        "local_attempt_total": local_attempts,
         "sdk_retry_total": retries,
         "sdk_retry_observed": observed > 0,
+        "observed_total": observed,
     }
 
 
