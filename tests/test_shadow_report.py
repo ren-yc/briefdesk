@@ -345,7 +345,7 @@ def test_main_mixed_failed_files_listed_separately(
     code = main(["--dir", str(tmp_path)])
     out = capsys.readouterr().out
     assert code == 0
-    assert "失败文件（读取/结构校验未过，已跳过）: 2 个" in out
+    assert "失败文件（读取/结构校验/空日志，已跳过）: 2 个" in out
 
 
 def test_main_all_structurally_bad_exit_two(
@@ -354,7 +354,54 @@ def test_main_all_structurally_bad_exit_two(
     (tmp_path / "shadow-20260101.jsonl").write_text("not json\n", encoding="utf-8")
     code = main(["--dir", str(tmp_path)])
     assert code == 2
-    assert "全部不可读或结构非法" in capsys.readouterr().err
+    assert "全部不可读" in capsys.readouterr().err
+
+
+def test_blank_log_is_failed_not_success(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 全空白日志没有任何有效记录：不能当成功文件（否则 exit 0 假绿）
+    path = tmp_path / "shadow-20260101.jsonl"
+    path.write_text("\n\n", encoding="utf-8")
+    report = aggregate_files([path])
+    assert report["files"] == []
+    assert "没有任何有效记录" in report["failed_files"][0]["error"]
+    code = main(["--dir", str(tmp_path)])
+    assert code == 2
+    assert "没有有效记录" in capsys.readouterr().err
+
+
+def test_valid_both_empty_message_distinct_from_empty_log(tmp_path: Path) -> None:
+    # 有效的「两侧皆空」消息是 1 条记录，和空日志（0 条）必须区分
+    path = _write_shadow(tmp_path / "shadow-20260101.jsonl", [_row()])
+    report = aggregate_files([path])
+    assert report["records"] == 1
+    assert report["totals"]["messages"]["total"] == 1
+    assert report["totals"]["messages"]["both_empty"] == 1
+    assert report["failed_files"] == []
+    code = main(["--dir", str(tmp_path)])
+    assert code == 0
+
+
+def test_mixed_blank_log_and_valid_file(tmp_path: Path) -> None:
+    blank = tmp_path / "shadow-20260101.jsonl"
+    blank.write_text("\n", encoding="utf-8")
+    _write_shadow(tmp_path / "shadow-20260102.jsonl", [_row()])
+    report = aggregate_files([blank, tmp_path / "shadow-20260102.jsonl"])
+    assert [item["file"] for item in report["failed_files"]] == [
+        "shadow-20260101.jsonl"
+    ]
+    assert report["files"][0]["messages"]["total"] == 1
+    assert report["records"] == 1
+
+
+def test_ts_type_validated(tmp_path: Path) -> None:
+    bad = _row()
+    bad["ts"] = []  # 时间字段类型不对：不能被当成合法记录
+    path = _write_shadow(tmp_path / "shadow-20260101.jsonl", [bad])
+    report = aggregate_files([path])
+    assert report["files"] == []
+    assert "字段 ts 应为字符串" in report["failed_files"][0]["error"]
 
 
 def test_main_human_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -368,20 +415,36 @@ def test_main_human_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -
     assert "消息级" in out and "线索级" in out and "值级粒度分布" in out
 
 
-def test_entry_streams_reconfigured_to_utf8(monkeypatch: pytest.MonkeyPatch) -> None:
-    """入口入口必须把 stdout/stderr 重配为 UTF-8（CI cp1252 下打印中文不崩）。"""
+def test_main_entry_reconfigures_stdout_stderr(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """入口必须重配 stdout/stderr 为 UTF-8：严格 cp1252 流下打印中文不得崩。
+
+    直接调用 `main` 入口而不是 helper——删掉 main 里的重配调用，本用例就会因
+    UnicodeEncodeError 变红（CI 的 Windows runner 控制台就是 cp1252）。
+    """
     import scripts.shadow_report as module
 
-    class _Stream:
+    class _Cp1252Stream:
         def __init__(self) -> None:
-            self.calls: list[dict[str, str]] = []
+            self.reconfigured = False
+            self.text = ""
 
         def reconfigure(self, **kwargs: str) -> None:
-            self.calls.append(kwargs)
+            self.reconfigured = True
 
-    out, err = _Stream(), _Stream()
+        def write(self, value: str) -> int:
+            if not self.reconfigured:
+                value.encode("cp1252")  # 未重配时中文/符号会抛 UnicodeEncodeError
+            self.text += value
+            return len(value)
+
+        def flush(self) -> None:
+            pass
+
+    out, err = _Cp1252Stream(), _Cp1252Stream()
     monkeypatch.setattr(module.sys, "stdout", out)
     monkeypatch.setattr(module.sys, "stderr", err)
-    module._reconfigure_streams()
-    assert out.calls == [{"encoding": "utf-8", "errors": "replace"}]
-    assert err.calls == [{"encoding": "utf-8", "errors": "replace"}]
+    code = module.main(["--dir", str(tmp_path / "missing")])
+    assert code == 2
+    assert "影子目录" in err.text

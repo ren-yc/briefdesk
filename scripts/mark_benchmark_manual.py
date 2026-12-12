@@ -535,40 +535,47 @@ def _restore_file(path: Path, previous: bytes | None) -> None:
     os.replace(tmp, path)
 
 
-def _persist_recovery_material(
-    staged: list[tuple[Path, Path, bytes | None]], parent: Path
-) -> Path:
-    """替换前把旧内容与恢复清单持久化到用户数据目录（`.rollback-<随机>/`）。
-
-    回滚发生在进程内存里并不可靠：进程被终止、二次恢复失败或 finally 清掉
-    暂存文件后，旧内容就只存在于已消失的内存里。替换前先落一份恢复包，回滚
-    未完成时保留并让调用方把路径报给操作者，是「不谎称已回滚」的前提。
-    """
-    recovery_dir = Path(tempfile.mkdtemp(prefix=".rollback-", dir=parent))
-    manifest: list[dict[str, Any]] = []
-    for index, (path, tmp, previous) in enumerate(staged):
-        entry: dict[str, Any] = {
-            "target": str(path),
-            "backup": None,
-            "pending": None,
-        }
-        if previous is not None:
-            backup_name = f"{index:02d}-old-{path.name}"
-            (recovery_dir / backup_name).write_bytes(previous)
-            entry["backup"] = backup_name
-        # 待提交的新内容也留一份：替换失败时 finally 会删掉暂存文件，恢复包里
-        # 只有旧内容的话，操作者就看不到「本来要写什么」。
-        try:
-            pending_name = f"{index:02d}-new-{path.name}"
-            shutil.copyfile(tmp, recovery_dir / pending_name)
-            entry["pending"] = pending_name
-        except OSError:
-            pass  # 新内容复制失败不阻断旧内容恢复
-        manifest.append(entry)
+def _write_manifest(recovery_dir: Path, manifest: list[dict[str, Any]]) -> None:
     (recovery_dir / "manifest.json").write_text(
         json.dumps({"targets": manifest}, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+
+
+def _persist_recovery_material(
+    staged: list[tuple[Path, Path, bytes | None]], parent: Path
+) -> Path:
+    """替换前把旧内容、待提交新内容与恢复清单持久化到用户数据目录。
+
+    回滚发生在进程内存里并不可靠：进程被终止、二次恢复失败或 finally 清掉
+    暂存文件后，旧内容/待提交内容就只存在于已消失的内存里。替换前先落恢复包，
+    回滚未完成时保留并让调用方把路径报给操作者，是「不谎称已回滚」的前提。
+    复制/写清单失败时清理半成品包并把异常抛给调用方（尚未替换任何目标）。
+    """
+    recovery_dir = Path(tempfile.mkdtemp(prefix=".rollback-", dir=parent))
+    try:
+        manifest: list[dict[str, Any]] = []
+        for index, (path, tmp, previous) in enumerate(staged):
+            entry: dict[str, Any] = {
+                "target": str(path),
+                "backup": None,
+                "pending": None,
+            }
+            if previous is not None:
+                backup_name = f"{index:02d}-old-{path.name}"
+                (recovery_dir / backup_name).write_bytes(previous)
+                entry["backup"] = backup_name
+            # 待提交的新内容也留一份：替换失败时 finally 会删掉暂存文件，恢复包
+            # 里只有旧内容的话，操作者就看不到「本来要写什么」。复制失败必须
+            # 在替换前拒绝整批——吞掉它会让恢复包与 CHANGELOG 承诺不一致。
+            pending_name = f"{index:02d}-new-{path.name}"
+            shutil.copyfile(tmp, recovery_dir / pending_name)
+            entry["pending"] = pending_name
+            manifest.append(entry)
+        _write_manifest(recovery_dir, manifest)
+    except OSError:
+        shutil.rmtree(recovery_dir, ignore_errors=True)
+        raise
     return recovery_dir
 
 
@@ -577,12 +584,18 @@ def _commit_writes(
 ) -> None:
     """逐个替换目标；任一替换失败回滚已替换文件，避免「写了一半」的状态。
 
-    替换前先把旧内容与恢复清单持久化；回滚成功才清理恢复包。回滚本身也可能
-    失败（磁盘故障、目标被占用）：此时保留恢复包、收集未恢复目标并抛
-    `WriteBatchError`，由调用方如实报告「回滚未完成」并给出恢复材料路径——不能
-    无条件宣称已回滚。
+    替换前先把旧内容、待提交内容与恢复清单持久化（失败则整体拒绝并清理）；
+    回滚成功才清理恢复包。回滚本身也可能失败（磁盘故障、目标被占用）：此时
+    保留恢复包、收集未恢复目标并抛 `WriteBatchError`，由调用方如实报告
+    「回滚未完成」并给出恢复材料路径——不能无条件宣称已回滚。
     """
-    recovery_dir = _persist_recovery_material(staged, recovery_parent)
+    try:
+        recovery_dir = _persist_recovery_material(staged, recovery_parent)
+    except OSError:
+        # 恢复包半成品已由 _persist_recovery_material 清理；这里清暂存文件，
+        # 保证「替换前拒绝」不留下任何中间产物。
+        _discard_staged(staged)
+        raise
     committed: list[tuple[Path, bytes | None]] = []
     try:
         for path, tmp, previous in staged:
@@ -617,18 +630,28 @@ def _ensure_review_sheet_safe(
     review_path: Path,
     cases_dir: Path,
     manual_dir: Path,
-    sources: dict[str, dict[str, Any]],
 ) -> None:
-    """核对清单目标不能覆盖源 fromweb 文件/既有核对集/审计日志。"""
+    """核对清单目标不能覆盖任何源用例文件/既有核对集/审计日志。
+
+    源文件集合取 `_source_paths(cases_dir)`（目录下全部 `<feature>.fromweb.json`，
+    含不可读/坏文件），而不是解析成功的 `sources`——坏源文件同样可能是指向清单
+    目标的符号链接/硬链接，只保护成功解析的那几份会漏掉「写清单改变坏源文件
+    读到的字节」这条路径。
+    """
     _ensure_safe_write_path(review_path, "核对清单")
     if is_within(review_path, cases_dir):
         raise SafetyError(
             f"核对清单不能写进候选目录（可能截断/覆盖源用例文件）：{review_path}"
         )
     _ensure_within_data_root(review_path, "核对清单")
+    for source in _source_paths(cases_dir):
+        if _same_entity(review_path, source):
+            raise SafetyError(
+                "核对清单路径与源用例文件是同一实体（符号链接/硬链接/路径别名），"
+                f"拒绝写入：{review_path} ↔ {source}"
+            )
     protected = [manual_path(manual_dir, feature) for feature in _FEATURES]
     protected.append(manual_dir / _AUDIT_LOG_NAME)
-    protected.extend(meta["path"] for meta in sources.values())
     for item in protected:
         if _same_entity(review_path, item):
             raise SafetyError(f"核对清单路径与受保护文件重合，拒绝写入：{item}")
@@ -670,7 +693,7 @@ def _print_inventory(
         return 0
     review_path = Path(review_sheet)
     try:
-        _ensure_review_sheet_safe(review_path, cases_dir, manual_dir, sources)
+        _ensure_review_sheet_safe(review_path, cases_dir, manual_dir)
     except SafetyError as e:
         print(f"错误：{e}", file=sys.stderr)
         return 2
@@ -916,7 +939,10 @@ def main(argv: list[str] | None = None) -> int:
             )
         return 2
     except OSError as e:  # 暂存/恢复包阶段（尚未替换任何目标）
-        print(f"错误：写入人工核对集失败，未写入任何目标：{e}", file=sys.stderr)
+        print(
+            f"错误：写入人工核对集失败，未写入任何目标（暂存与恢复包已清理）：{e}",
+            file=sys.stderr,
+        )
         return 2
 
     print(f"已标注 {len(ids)} 条用例：")

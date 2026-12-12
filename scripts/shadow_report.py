@@ -101,7 +101,7 @@ def _derived(totals: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-_STRING_FIELDS: tuple[str, ...] = ("source", "msg_id_hash", "sysc_failed")
+_STRING_FIELDS: tuple[str, ...] = ("source", "msg_id_hash", "sysc_failed", "ts")
 _STRING_LIST_FIELDS: tuple[str, ...] = (
     "sysc",
     "parser",
@@ -189,12 +189,17 @@ def validate_shadow_entry(entry: Any) -> str | None:
     return None
 
 
-def _validate_shadow_file(path: Path) -> None:
-    """逐行校验影子日志；任何坏行/非法结构都让整份文件计失败。"""
+def _validate_shadow_file(path: Path) -> int:
+    """逐行校验影子日志；返回有效记录行数（空日志/全空白行返回 0）。
+
+    任何坏行/非法结构都让整份文件计失败；返回行数用于区分「空日志」（没有任何
+    记录，不能算成功统计）与「有效记录但两侧皆空」的消息。
+    """
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
         raise ShadowDataError(f"文件不可读：{e}") from e
+    records = 0
     for lineno, raw_line in enumerate(text.splitlines(), 1):
         line = raw_line.strip()
         if not line:
@@ -206,13 +211,16 @@ def _validate_shadow_file(path: Path) -> None:
         error = validate_shadow_entry(entry)
         if error is not None:
             raise ShadowDataError(f"第 {lineno} 行：{error}")
+        records += 1
+    return records
 
 
 def aggregate_files(paths: list[Path]) -> dict[str, Any]:
     """逐文件校验 + 汇总再聚合（跨文件计数相加；漏检按 pattern_id 合并）。
 
-    单文件不可读或结构非法只计入 failed_files 并继续——一个坏日志不该让其余
-    日期的影子数据失明；成功文件数为 0 时由调用方按「无可用输入」退出 2。
+    单文件不可读、结构非法或没有任何有效记录时只计入 failed_files 并继续——
+    一个坏日志不该让其余日期的影子数据失明；成功文件数为 0 时由调用方按
+    「无可用输入」退出 2。
     """
     from briefdesk.temporal.shadow import summarize_shadow_file
 
@@ -220,9 +228,14 @@ def aggregate_files(paths: list[Path]) -> dict[str, Any]:
     failed_files: list[dict[str, Any]] = []
     totals = _empty_totals()
     missed_by_pattern: dict[str, int] = {}
+    records = 0
     for path in paths:
         try:
-            _validate_shadow_file(path)
+            file_records = _validate_shadow_file(path)
+            if file_records == 0:
+                raise ShadowDataError(
+                    "文件没有任何有效记录（空日志或全空白行）"
+                )
             summary = summarize_shadow_file(path)
         except Exception as e:  # noqa: BLE001 — 单份报告故障不拖垮整轮汇总
             # 结构校验已覆盖「合法 JSON 但字段类型不对」；这里兜底汇总器的
@@ -236,6 +249,7 @@ def aggregate_files(paths: list[Path]) -> dict[str, Any]:
                 }
             )
             continue
+        records += file_records
         per_file.append({"file": path.name, "path": str(path), **summary})
         for key in _MESSAGE_KEYS:
             totals["messages"][key] += summary["messages"][key]
@@ -254,6 +268,7 @@ def aggregate_files(paths: list[Path]) -> dict[str, Any]:
         "dir": "",
         "files": per_file,
         "failed_files": failed_files,
+        "records": records,
         "totals": totals,
         "derived": _derived(totals),
         "missed_rank": [
@@ -280,12 +295,12 @@ def format_report(report: dict[str, Any]) -> str:
     lines: list[str] = [
         "影子运行汇总（只读；解析器只记录不生效）",
         f"目录: {report['dir']}",
-        f"文件: {len(report['files'])} 个",
+        f"文件: {len(report['files'])} 个（有效记录 {report.get('records', 0)} 条）",
     ]
     if report.get("failed_files"):
         failed = report["failed_files"]
         lines.append(
-            f"失败文件（读取/结构校验未过，已跳过）: {len(failed)} 个（"
+            f"失败文件（读取/结构校验/空日志，已跳过）: {len(failed)} 个（"
             + "、".join(item["file"] for item in failed)
             + "）"
         )
@@ -397,13 +412,15 @@ def main(argv: list[str] | None = None) -> int:
     report["dir"] = str(directory)
     for failed in report["failed_files"]:
         print(
-            f"警告：影子日志不可读或结构非法，已跳过：{failed['path']}（{failed['error']}）",
+            "警告：影子日志不可读、结构非法或没有有效记录，已跳过："
+            f"{failed['path']}（{failed['error']}）",
             file=sys.stderr,
         )
-    if not report["files"]:
+    if not report["files"] or report["records"] == 0:
         print(
-            f"错误：{len(report['failed_files'])} 个 shadow-*.jsonl 全部不可读或结构非法——"
-            "请检查文件编码/内容（报告层不会把坏行静默折算成统计值）",
+            f"错误：{len(report['failed_files'])} 个 shadow-*.jsonl 全部不可读、结构非法"
+            "或没有有效记录——请检查文件编码/内容（报告层不会把坏行或空日志"
+            "静默折算成统计值）",
             file=sys.stderr,
         )
         return 2

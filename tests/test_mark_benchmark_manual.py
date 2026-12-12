@@ -821,6 +821,120 @@ def test_manual_target_aliases_source_symlink(
     assert _sha256(target) == before
 
 
+def test_review_sheet_aliases_bad_source_hardlink(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """核对清单也要防「坏源文件」的实体别名。
+
+    反例：classify 源有效、`cases/dedup.fromweb.json` 与清单目标文件是同一实体
+    （内容 not json）——dedup 源解析失败不进 sources，只保护成功解析的源会漏掉
+    它，写清单会改变 dedup 源读到的字节。
+    """
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])  # 有效候选
+    review_dir = tmp_path / "data" / "review"
+    review_dir.mkdir(parents=True)
+    sheet = review_dir / "sheet.md"
+    sheet.write_text("not json", encoding="utf-8")
+    bad_source = cases / "dedup.fromweb.json"
+    try:
+        os.link(sheet, bad_source)  # 坏源文件与清单目标是同一实体
+    except OSError:  # pragma: no cover — 跨卷等受限环境
+        pytest.skip("当前环境不允许创建硬链接")
+    sheet_before = _sha256(sheet)
+    source_before = _sha256(bad_source)
+    code = main(["--cases-dir", str(cases), "--review-sheet", str(sheet)])
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "同一实体" in err
+    assert _sha256(sheet) == sheet_before
+    assert _sha256(bad_source) == source_before
+
+
+def test_review_sheet_aliases_bad_source_symlink(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """坏源文件是指向清单目标（内容 not json）的符号链接。"""
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])
+    review_dir = tmp_path / "data" / "review"
+    review_dir.mkdir(parents=True)
+    sheet = review_dir / "sheet.md"
+    sheet.write_text("not json", encoding="utf-8")
+    bad_source = cases / "dedup.fromweb.json"
+    try:
+        os.symlink(sheet, bad_source)
+    except (OSError, NotImplementedError):  # pragma: no cover — 权限受限平台
+        pytest.skip("当前平台不允许创建符号链接")
+    before = _sha256(sheet)
+    code = main(["--cases-dir", str(cases), "--review-sheet", str(sheet)])
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "同一实体" in err
+    assert _sha256(sheet) == before
+
+
+# ── 恢复包创建失败 ──
+
+
+def _assert_nothing_written(manual_dir: Path) -> None:
+    assert not (manual_dir / "classify.json").exists()
+    assert not (manual_dir / "annotations.log").exists()
+    assert not list(manual_dir.glob(".rollback-*"))
+    if manual_dir.exists():
+        assert list(manual_dir.iterdir()) == []
+
+
+def test_recovery_pending_copy_failure_rejects_before_replace(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """待提交内容复制失败必须在替换前整批拒绝（不能生成 pending 为空的包）。"""
+    import scripts.mark_benchmark_manual as module
+
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])
+    manual_dir = tmp_path / "data" / "manual"
+
+    def failing_copy(src: object, dst: object) -> None:
+        raise OSError("模拟待提交内容复制失败")
+
+    monkeypatch.setattr(module.shutil, "copyfile", failing_copy)
+    code = main(
+        _approve_argv(cases, manual_dir, _ids_file(tmp_path, ["case-cls-1"]))
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "未写入任何目标" in err
+    _assert_nothing_written(manual_dir)
+
+
+def test_recovery_manifest_failure_rejects_before_replace(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """恢复清单写失败时目标未改变，且半成品包/暂存文件必须清理干净。"""
+    import scripts.mark_benchmark_manual as module
+
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])
+    manual_dir = tmp_path / "data" / "manual"
+
+    def failing_manifest(recovery_dir: Path, manifest: list[dict[str, Any]]) -> None:
+        raise OSError("模拟清单写失败")
+
+    monkeypatch.setattr(module, "_write_manifest", failing_manifest)
+    code = main(
+        _approve_argv(cases, manual_dir, _ids_file(tmp_path, ["case-cls-1"]))
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "未写入任何目标" in err
+    _assert_nothing_written(manual_dir)
+
+
 # ── dry-run 内容 ──
 
 
@@ -1052,20 +1166,36 @@ def test_successful_commit_removes_recovery_material(
     assert not list(manual_dir.glob(".rollback-*"))
 
 
-def test_entry_streams_reconfigured_to_utf8(monkeypatch: pytest.MonkeyPatch) -> None:
-    """入口入口必须把 stdout/stderr 重配为 UTF-8（CI cp1252 下打印中文不崩）。"""
+def test_main_entry_reconfigures_stdout_stderr(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """入口必须重配 stdout/stderr 为 UTF-8：严格 cp1252 流下打印中文不得崩。
+
+    直接调用 `main` 入口而不是 helper——删掉 main 里的重配调用，本用例就会因
+    UnicodeEncodeError 变红（CI 的 Windows runner 控制台就是 cp1252）。
+    """
     import scripts.mark_benchmark_manual as module
 
-    class _Stream:
+    class _Cp1252Stream:
         def __init__(self) -> None:
-            self.calls: list[dict[str, str]] = []
+            self.reconfigured = False
+            self.text = ""
 
         def reconfigure(self, **kwargs: str) -> None:
-            self.calls.append(kwargs)
+            self.reconfigured = True
 
-    out, err = _Stream(), _Stream()
+        def write(self, value: str) -> int:
+            if not self.reconfigured:
+                value.encode("cp1252")  # 未重配时中文/符号会抛 UnicodeEncodeError
+            self.text += value
+            return len(value)
+
+        def flush(self) -> None:
+            pass
+
+    out, err = _Cp1252Stream(), _Cp1252Stream()
     monkeypatch.setattr(module.sys, "stdout", out)
     monkeypatch.setattr(module.sys, "stderr", err)
-    module._reconfigure_streams()
-    assert out.calls == [{"encoding": "utf-8", "errors": "replace"}]
-    assert err.calls == [{"encoding": "utf-8", "errors": "replace"}]
+    code = module.main(["--cases-dir", str(tmp_path / "cases")])
+    assert code == 2
+    assert "没有可核对的候选" in err.text

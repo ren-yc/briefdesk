@@ -401,20 +401,36 @@ def test_main_human_report_mentions_no_config_write(
     assert "MERGE_PREFILTER_THRESHOLD" in captured.out
 
 
-def test_entry_streams_reconfigured_to_utf8(monkeypatch: pytest.MonkeyPatch) -> None:
-    """入口入口必须把 stdout/stderr 重配为 UTF-8（CI cp1252 下打印中文不崩）。"""
+def test_main_entry_reconfigures_stdout_stderr(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """入口必须重配 stdout/stderr 为 UTF-8：严格 cp1252 流下打印中文不得崩。
+
+    直接调用 `main` 入口而不是 helper——删掉 main 里的重配调用，本用例就会因
+    UnicodeEncodeError 变红（CI 的 Windows runner 控制台就是 cp1252）。
+    """
     import scripts.calibrate_merge_prefilter as module
 
-    class _Stream:
+    class _Cp1252Stream:
         def __init__(self) -> None:
-            self.calls: list[dict[str, str]] = []
+            self.reconfigured = False
+            self.text = ""
 
         def reconfigure(self, **kwargs: str) -> None:
-            self.calls.append(kwargs)
+            self.reconfigured = True
 
-    out, err = _Stream(), _Stream()
+        def write(self, value: str) -> int:
+            if not self.reconfigured:
+                value.encode("cp1252")  # 未重配时中文/符号会抛 UnicodeEncodeError
+            self.text += value
+            return len(value)
+
+        def flush(self) -> None:
+            pass
+
+    out, err = _Cp1252Stream(), _Cp1252Stream()
     monkeypatch.setattr(module.sys, "stdout", out)
     monkeypatch.setattr(module.sys, "stderr", err)
-    module._reconfigure_streams()
-    assert out.calls == [{"encoding": "utf-8", "errors": "replace"}]
-    assert err.calls == [{"encoding": "utf-8", "errors": "replace"}]
+    code = module.main(["--telemetry-dir", str(tmp_path / "missing")])
+    assert code == 2
+    assert "错误" in err.text
