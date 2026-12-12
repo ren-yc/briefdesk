@@ -371,7 +371,8 @@ async def test_stub_provider_accepts_role_without_type_error() -> None:
     # 以乱码角色为名的回执计数（否则报告里会出现一个不存在的角色桶）。
     from briefdesk import telemetry
 
-    try:        await stub.chat(
+    try:
+        await stub.chat(
             [{"role": "system", "content": "信息去重助手"}],
             temperature=0.1,
             max_tokens=128,

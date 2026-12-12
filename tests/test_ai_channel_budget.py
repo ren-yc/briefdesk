@@ -349,12 +349,43 @@ class _CountingSem(asyncio.Semaphore):
 
 class TestSharedGlobalBudget:
     async def test_all_ports_share_global_budget(self) -> None:
-        """chat 主/判官/生成、RAG 与嵌入都先经过同一个全局层。"""
-        sem = _CountingSem(4)
-        client, _state = _fake_client()
+        """chat 主/判官/生成、RAG 与嵌入**同时**竞争同一个全局层。"""
+        from briefdesk.plugins.ai_provider import engine
+
+        engine._channel_sems.clear()
+        engine._ai_semaphore = None
+        sem = _CountingSem(2)
+        gate = asyncio.Event()
+        state: dict[str, Any] = {"active": 0, "peak": 0}
+        in_flight: dict[str, int] = {}
+        peaks: dict[str, int] = {}
+
+        def _enter(label: str) -> None:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+            in_flight[label] = in_flight.get(label, 0) + 1
+            peaks[label] = max(peaks.get(label, 0), in_flight[label])
+
+        def _leave(label: str) -> None:
+            state["active"] -= 1
+            in_flight[label] -= 1
+
+        async def create(**kwargs: Any) -> SimpleNamespace:
+            label = str(kwargs.get("model") or "main-model")
+            _enter(label)
+            try:
+                await gate.wait()
+            finally:
+                _leave(label)
+            return _response()
 
         async def embed_create(**kwargs: Any) -> SimpleNamespace:
             inputs = kwargs.get("input") or []
+            _enter("embed")
+            try:
+                await gate.wait()
+            finally:
+                _leave("embed")
             return SimpleNamespace(
                 data=[
                     SimpleNamespace(index=index, embedding=[0.25])
@@ -362,26 +393,68 @@ class TestSharedGlobalBudget:
                 ]
             )
 
+        client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+        )
+        client.with_options = lambda **_kwargs: client
         embed_client = SimpleNamespace(
             embeddings=SimpleNamespace(create=embed_create)
         )
         with (
-            _role_config(ai_judge_model="judge-model", ai_gen_model="gen-model"),
+            _role_config(
+                ai_judge_model="judge-model", ai_gen_model="gen-model"
+            ),
             patch.object(engine, "get_ai_semaphore", return_value=sem),
             patch.object(engine, "get_ai_client", return_value=client),
             patch.object(engine, "get_alt_client", return_value=client),
             patch.object(engine, "get_embed_client", return_value=embed_client),
         ):
-            await engine.chat([], temperature=0.1, max_tokens=8)
-            await engine.chat(
-                [], role="judge", temperature=0.1, max_tokens=8
-            )
-            await engine.chat([], role="gen", temperature=0.1, max_tokens=8)
-            await engine.rag_chat([], temperature=0.2, max_tokens=8)
-            await engine.embed_texts(["甲", "乙"])
-        assert sem.acquires == 5, "五个端口调用各过一次全局层"
-        assert sem.releases == 5
-        assert sem._value == 4, "全部归还后全局预算恢复原值"
+            tasks = [
+                *[
+                    asyncio.create_task(
+                        engine.chat([], temperature=0.1, max_tokens=8)
+                    )
+                    for _ in range(3)
+                ],
+                *[
+                    asyncio.create_task(
+                        engine.chat(
+                            [], role="judge", temperature=0.1, max_tokens=8
+                        )
+                    )
+                    for _ in range(3)
+                ],
+                *[
+                    asyncio.create_task(
+                        engine.chat(
+                            [], role="gen", temperature=0.1, max_tokens=8
+                        )
+                    )
+                    for _ in range(3)
+                ],
+                *[
+                    asyncio.create_task(
+                        engine.rag_chat([], temperature=0.2, max_tokens=8)
+                    )
+                    for _ in range(2)
+                ],
+                asyncio.create_task(engine.embed_texts(["甲", "乙"])),
+            ]
+            for _ in range(400):
+                await asyncio.sleep(0.005)
+                if state["active"] >= 2:
+                    break
+            await asyncio.sleep(0.05)
+            overall_peak = state["peak"]
+            gate.set()
+            await asyncio.gather(*tasks)
+        # 全局层上限 2：12 个请求同时竞争，任何时刻最多 2 个 create 在场
+        assert overall_peak == 2, overall_peak
+        # 生成通道上限 1 在全局层之下继续生效
+        assert peaks.get("gen-model") == 1, peaks
+        assert sem.acquires == 12
+        assert sem.releases == 12
+        assert sem._value == 2
 
 
 class TestRoleMetricBuckets:

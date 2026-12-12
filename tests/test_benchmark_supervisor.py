@@ -195,6 +195,70 @@ def _call_level_channel(role: str, model: str) -> dict[str, object]:
     }
 
 
+async def _peak_with_current_config(
+    *, role: str = "", model: str = "", calls: int = 4, expected_peak: int
+) -> int:
+    """在**当前全局配置**下并发发 calls 次 chat，返回同时进入 create 的峰值。
+
+    只看解析结果不够：许可层若漏接调用级激活，解析仍可能一致而实际峰值不同。
+    因此每个场景都真的跑一遍并发（SDK 用会合 gate 挡住，不联网）。
+    """
+    from briefdesk.plugins.ai_provider import engine
+
+    engine._channel_sems.clear()
+    engine._ai_semaphore = None
+    gate = asyncio.Event()
+    state = {"active": 0, "peak": 0}
+
+    async def create(**_kwargs: object) -> SimpleNamespace:
+        state["active"] += 1
+        state["peak"] = max(state["peak"], state["active"])
+        try:
+            await gate.wait()
+        finally:
+            state["active"] -= 1
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="ok"), finish_reason="stop"
+                )
+            ]
+        )
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    client.with_options = lambda **_kwargs: client
+    with (
+        patch.object(engine, "get_ai_client", return_value=client),
+        patch.object(engine, "get_alt_client", return_value=client),
+    ):
+        tasks = [
+            asyncio.create_task(
+                engine.chat(
+                    [],
+                    role=role,
+                    model=model,
+                    temperature=0.1,
+                    max_tokens=8,
+                    timeout=10.0,
+                )
+            )
+            for _ in range(calls)
+        ]
+        for _ in range(400):
+            await asyncio.sleep(0.005)
+            if state["active"] >= expected_peak:
+                break
+        await asyncio.sleep(0.05)
+        peak = state["peak"]
+        gate.set()
+        await asyncio.gather(*tasks)
+    engine._channel_sems.clear()
+    engine._ai_semaphore = None
+    return peak
+
+
 async def test_supervisor_cleanup_timeout_still_restores_state(tmp_path, monkeypatch):
     from tests import conftest as test_config
 
@@ -599,6 +663,71 @@ class SupervisorTest(unittest.IsolatedAsyncioTestCase):
             (parent_call["concurrency_state"], parent_call["max_concurrency"]),
             ("inherit", 4),
         )
+
+    async def test_child_and_parent_peak_match_for_budget_matrix(self) -> None:
+        """四个预算场景下父子**实际并发峰值**一致，不只对拍解析结果。
+
+        只看解析对拍不足以防住「调用级激活漏接许可层」：解析可以一致而实际峰值
+        不同。每个场景都真跑一遍并发（SDK 桩用 gate 会合，不联网）。
+        """
+        from briefdesk import ai_roles
+        from briefdesk.config import config
+
+        cases: tuple[tuple[str, dict[str, object], set[str], str, int], ...] = (
+            # 全未设置 + 调用级模型：两侧都按生成缺省预算 1
+            ("unset", {}, set(), "call-model", 1),
+            # 显式空并发 + 调用级模型：两侧都继承主预算 4
+            (
+                "explicit_blank",
+                {"ai_gen_max_concurrency": None},
+                {"ai_gen_max_concurrency"},
+                "call-model",
+                4,
+            ),
+            # 显式 0：只受全局限制
+            (
+                "explicit_zero",
+                {"ai_gen_max_concurrency": 0},
+                {"ai_gen_max_concurrency"},
+                "",
+                4,
+            ),
+            # 配置激活（只配模型）：缺省预算 1
+            ("configured_default", {"ai_gen_model": "gen-model"}, set(), "", 1),
+        )
+        main_config: dict[str, object] = {
+            "ai_model": "main-model",
+            "ai_api_base": "https://main.invalid/v1",
+            "ai_api_key": SecretStr("main-key"),
+            "ai_json_mode": "auto",
+            "ai_reasoning_effort": "auto",
+            "ai_max_concurrency": 4,
+        }
+        for name, role_overrides, provided, call_model, expected in cases:
+            original_fields = set(config.model_fields_set)
+            with ExitStack() as stack:
+                for key, value in {**main_config, **role_overrides}.items():
+                    stack.enter_context(patch.object(config, key, value))
+                stack.enter_context(
+                    patch.object(config, "__pydantic_fields_set__", provided)
+                )
+                env = supervisor._child_env()
+                parent_profile = ai_roles.build_profile(config)
+                parent_peak = await _peak_with_current_config(
+                    role="gen", model=call_model, expected_peak=expected
+                )
+            config.__pydantic_fields_set__ = original_fields
+            child = _settings_from_child_env(env)
+            ai_roles.apply_profile(
+                child, json.loads(env["BRIEFDESK_BENCH_AI_PROFILE"])
+            )
+            self.assertEqual(ai_roles.build_profile(child), parent_profile, name)
+            with _config_from_settings(child):
+                child_peak = await _peak_with_current_config(
+                    role="gen", model=call_model, expected_peak=expected
+                )
+            self.assertEqual(parent_peak, expected, name)
+            self.assertEqual(child_peak, expected, name)
 
     def test_child_env_role_keys_inherit_from_parent_env_only(self) -> None:
         """两把角色 Key 不从父 config 解密注入；父环境原有的同名 Key 自然继承。"""
