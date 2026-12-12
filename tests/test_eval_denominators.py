@@ -297,6 +297,40 @@ def test_load_training_ids_variants(tmp_path: Path) -> None:
     assert load_training_ids("x,y") == {"x", "y"}
 
 
+def test_load_training_ids_keeps_json_scalar_lines(tmp_path: Path) -> None:
+    # 回归位：纯 ID 行若恰好是合法 JSON 标量（true/false/null/数字），
+    # json.loads 得到非 str/非 dict 值——曾被静默丢弃。这些字符串本身符合
+    # 受支持的手写 ID 形状（逗号参数也保留它们），同一入训 ID 改用 @文件
+    # 提供时不得重新进入对照分母。
+    id_file = tmp_path / "ids.txt"
+    id_file.write_text(
+        "true\nfalse\nnull\n12345\ncase-b\n", encoding="utf-8"
+    )
+    assert load_training_ids(f"@{id_file}") == {
+        "true",
+        "false",
+        "null",
+        "12345",
+        "case-b",
+    }
+
+
+def test_load_training_ids_u2028_keeps_record_boundary(tmp_path: Path) -> None:
+    # 回归位：训练记录正文含 U+2028 时，splitlines 会把一条完整 JSONL 记录
+    # 切成碎片，provenance.case_id 不在任何碎片里——该 ID 静默漏出排除集合，
+    # 同源评测用例重新进入对照分母。
+    record = {
+        "task": "filter",
+        "input": {"content": "第一行\u2028第二行"},
+        "provenance": {"case_id": "case-a"},
+    }
+    id_file = tmp_path / "training.jsonl"
+    id_file.write_text(
+        json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    assert load_training_ids(f"@{id_file}") == {"case-a"}
+
+
 def test_main_comparison_only_exports_jsonl(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

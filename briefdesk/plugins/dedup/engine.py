@@ -689,7 +689,9 @@ class DedupEngine(DedupService):
         )
 
     @staticmethod
-    def _miss(compared: CachedItem, note: str) -> DedupResult:
+    def _miss(
+        compared: CachedItem, note: str, *, judgment_known: bool = True
+    ) -> DedupResult:
         """判不重复但「确实比较过」的出口：带候选快照，供 benchmark 记录负例。
 
         与 _hit 配对，包括日志：两者各打恰好一行 INFO，note 说明判定依据。
@@ -701,11 +703,17 @@ class DedupEngine(DedupService):
         强候选判 DIFFERENT 后候选清空的路径为该强候选本身），不是固定的
         candidates[0] —— 快照错了不会报错，只会让基准用例记成另一条的负例。
         无候选（未发生比较）的路径不走这里，由 check_dedup 返回裸 False。
+
+        judgment_known=False 表示判官票全部失败/无法解析、只能保守判不重复：
+        这不是「确定不同」，观察/训练侧不能把它当成负例期望（回归见
+        tests/test_dedup.py 的 TestAskAiFailureIsolation 与
+        tests/test_benchmark_plugin.py 的 test_unknown_dedup_judgment_not_exported）。
         """
         logger.info("%s → 判不重复", note)
         return DedupResult(
             is_duplicate=False,
             candidate=DedupEngine._snapshot(compared),
+            judgment_known=judgment_known,
         )
 
     @staticmethod
@@ -1041,6 +1049,8 @@ class DedupEngine(DedupService):
             candidates[0][0],
             f'[weak] "{title}" 存在 DIFFERENT 票，保守处理'
             f"（{len(candidates)} 弱候选: {digest}）",
+            # 弱复核把失败票当反对票；只有「没有任何失败票」时才是确定的 DIFF。
+            judgment_known=not any(verdict is None for verdict in verdicts),
         )
 
     async def _judge_normal(
@@ -1152,6 +1162,9 @@ class DedupEngine(DedupService):
             f"{vote_desc} ≤ 半数 {total_weight / 2:.2f}"
             if total_weight
             else f"{prefix}\"{title}\" 全部候选判定失败（{digest}），保守处理",
+            # total_weight=0 表示没有任何有效票（全部失败/无法解析）：保守判
+            # 不重复，但这是「未知」，不能当确定负例（回归见 _miss docstring）。
+            judgment_known=bool(total_weight),
         )
 
 

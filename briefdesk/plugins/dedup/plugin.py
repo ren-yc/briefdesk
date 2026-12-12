@@ -125,6 +125,7 @@ class DedupPlugin(StagePlugin):
                         title=title,
                         is_duplicate=dedup_result.is_duplicate,
                         candidate=candidate,
+                        judgment_known=dedup_result.judgment_known,
                     )
                 )
             if dedup_result.is_duplicate:

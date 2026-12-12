@@ -8,8 +8,9 @@
 
 输入口径与基准运行器（`plugins/benchmark/engine.py`）一致，用 `card_fields`
 取卡片标题/正文；recorder 导出的 merge 用例 content 即生产判官实际看到的
-desc，因此这两类数据上的导出消息与生产发送逐字节相同。merge 描述先过生产
-`_clip_desc` 的 400 字截断，dedup 多候选正例因逐候选真值未声明而跳过计数。
+desc，因此这两类数据上的导出消息与生产发送逐字节相同。merge 描述先对完整
+文本脱敏、再走生产 `_clip_desc` 的 400 字截断（顺序反了会让跨截断线的密钥
+留下无法识别的残片），dedup 多候选正例因逐候选真值未声明而跳过计数。
 
 标题重拟（title）用例**不导出**：标题生成不按红线做窄域微调，只保留评测。
 输出记录不含原文完整敏感信息前会过共享脱敏单点（掩码 + PII 自检），因此
@@ -130,6 +131,21 @@ def _verify_fingerprint(fingerprint: str) -> tuple[str | None, str | None]:
     return None, "unsafe_fingerprint"
 
 
+def _item_fingerprint(item: LoadedCase) -> tuple[str | None, str | None]:
+    """取用例指纹并过形状闸门：用例自带戳记优先，缺失时用加载器派生值。
+
+    包内示例与手写用例没有 `export_fromweb` 的戳记（`case.batch_fingerprint`
+    为空串）；只读原始字段会把整批示例当成 `unsafe_fingerprint` 拒绝，默认
+    导出与 `--dry-run` 直接返回 2。加载器已按来源文件合法用例 id 集派生稳定
+    指纹（见 `LoadedCase.batch_fingerprint`），缺失时用它，最终值仍要过闸门。
+    非空但形状不安全的原始指纹不回退：冒充值必须被拒绝，不能被派生值掩盖。
+    回归：`tests/test_export_judge_training.py` 的
+    `test_unstamped_cases_use_loader_derived_fingerprint` 与
+    `test_package_examples_export`。
+    """
+    return _verify_fingerprint(item.batch_fingerprint)
+
+
 def _empty_card(title: str, content: str) -> bool:
     """卡片两侧都没有可判文本：生产判官没有输入可判，样本无意义。"""
     return not (title.strip() or content.strip())
@@ -155,7 +171,7 @@ def build_dedup_record(
     if reason is not None:
         return None, reason, None
     assert case_id is not None
-    fingerprint, reason = _verify_fingerprint(case.batch_fingerprint)
+    fingerprint, reason = _item_fingerprint(item)
     if reason is not None or fingerprint is None:
         return None, reason or "unsafe_fingerprint", None
     if len(case.items) > 1 and case.expected.same:
@@ -184,9 +200,16 @@ def build_merge_record(
     """MergeCase → (训练记录, 跳过原因, 已核验标识)。
 
     case id 必须与按 `[head.msg_id, tail.msg_id]` 重算的 `stable_case_id`
-    逐字节一致（或受控手写 id）；描述先过生产同一条 `_clip_desc` 截断：生产
-    `judge_merge` 对超长描述截到 400 字，导出若送全文，训练样本的 user 消息
-    就与生产实际发送不一致。
+    逐字节一致（或受控手写 id）；描述先对完整文本脱敏、再走生产同一条
+    `_clip_desc` 截断：生产 `judge_merge` 对超长描述截到 400 字，导出若送
+    全文，训练样本的 user 消息就与生产实际发送不一致。
+
+    脱敏必须在截断**之前**对完整描述执行：无前缀高熵密钥横跨第 400 个字符
+    时，先截断会把密钥切成不足 32 字符的残片，残片既不再触发高熵规则、也
+    没有 `[TOKEN]` 占位符可供自检识别；随后按「生产 400 字截断」再限长。
+    未命中脱敏规则的长描述，结果与生产截断逐字节相同。
+    回归：`tests/test_export_judge_training.py` 的
+    `test_merge_secret_crossing_clip_boundary_scrubbed_before_clip`。
     """
     case = item.case
     assert isinstance(case, MergeCase)
@@ -197,7 +220,7 @@ def build_merge_record(
     if reason is not None:
         return None, reason, None
     assert case_id is not None
-    fingerprint, reason = _verify_fingerprint(case.batch_fingerprint)
+    fingerprint, reason = _item_fingerprint(item)
     if reason is not None or fingerprint is None:
         return None, reason or "unsafe_fingerprint", None
     title_a, desc_a = card_fields(case.head)
@@ -206,9 +229,9 @@ def build_merge_record(
         return None, "empty_content", None
     user = _build_merge_user_message(
         scrub_text(title_a),
-        scrub_text(_clip_desc(desc_a)),
+        _clip_desc(scrub_text(desc_a)),
         scrub_text(title_b),
-        scrub_text(_clip_desc(desc_b)),
+        _clip_desc(scrub_text(desc_b)),
     )
     record = {
         "task": "merge",
@@ -341,7 +364,7 @@ def main(argv: list[str] | None = None) -> int:
             case_errors=library.case_errors,
         )
         _data_written, manifest_written = write_export_pair(
-            output, records, manifest
+            output, records, manifest, inputs=library.read_files
         )
     except TrainingExportError as error:
         print(f"导出失败：{error}")

@@ -20,6 +20,7 @@ from briefdesk.plugins import merge as merge_pkg
 from briefdesk.plugins.benchmark.schema import card_fields
 from briefdesk.plugins.benchmark.store import stable_case_id
 from scripts import export_judge_training as judge_export
+from scripts.export_training_common import PIILeakError
 
 DEDUP_ENGINE = dedup_pkg.engine
 MERGE_ENGINE = merge_pkg.engine
@@ -265,15 +266,31 @@ class TestPromptSingleSource:
     def test_targets_parse_with_production_parsers(self, tmp_path: Path) -> None:
         cases_dir = tmp_path / "cases"
         _write_cases(cases_dir)
+        # 用源用例的 expected.same 作对照：断言右侧若从导出记录自身的 target
+        # 反推，导出器把所有 dedup 标签都写成 true 时测试仍会通过
+        source_expected: dict[str, bool] = {}
+        for filename in ("dedup.json", "merge.json"):
+            payload = json.loads(
+                (cases_dir / filename).read_text(encoding="utf-8")
+            )
+            for case in payload["cases"]:
+                expected = case["expected"]
+                source_expected[case["id"]] = bool(
+                    expected.get("same", expected.get("merge"))
+                )
         records, counts, _skipped, _fps = judge_export.build_records(
             _load_library(cases_dir)
         )
         assert counts == {"dedup": 2, "merge": 1}
         for record in records:
+            case_id = record["provenance"]["case_id"]
             if record["task"] == "dedup":
-                assert DEDUP_ENGINE.DedupEngine._parse_same(
-                    record["target"], repair=False
-                ) == (record["target"] == '{"same": true}')
+                assert (
+                    DEDUP_ENGINE.DedupEngine._parse_same(
+                        record["target"], repair=False
+                    )
+                    is source_expected[case_id]
+                )
             else:
                 assert MERGE_ENGINE._parse_merge(record["target"], repair=False) is True
 
@@ -402,7 +419,12 @@ class TestRecords:
         assert rc == 0
         printed = capsys.readouterr().out
         assert "非法用例 1 条" in printed
-        assert "missing-expected" in printed
+        # 诊断只带文件名/下标/字段路径/错误类型，不回显未校验的用例 id
+        assert "dedup.broken.json" in printed
+        assert "用例下标 0" in printed
+        assert "字段 items" in printed
+        assert "missing" in printed
+        assert "missing-expected" not in printed
 
     def test_pii_self_check_aborts(self, tmp_path: Path) -> None:
         cases_dir = tmp_path / "cases"
@@ -433,22 +455,29 @@ class TestRecords:
         assert rc == 2
         assert not (out / "judge_training.jsonl").exists()
 
-    def test_case_id_with_pii_shape_aborts(self, tmp_path: Path) -> None:
-        # 回归位：数据集里的 case id 即使进了「已加载用例集」白名单，只要形状
-        # 不是受控标识（这里用手机号冒充）也会被自检扫出并中止——白名单不
-        # 等于免检通行证
+    def test_unsafe_case_id_gate_rejects_and_counts(self, tmp_path: Path) -> None:
+        # 回归位：手机号冒充的 case id 在标识闸门被拒并计数，同文件的有效用例
+        # 正常导出——证明拒绝发生在闸门，而不是「没有可导出记录」提前返回 2
+        valid_id = _dedup_id("i", "q")
         cases_dir = tmp_path / "cases"
         cases_dir.mkdir()
         payload = {
             "feature": "dedup",
             "cases": [
                 {
-                    "id": "13800138000",
+                    "id": valid_id,
                     "batch_fingerprint": "a1b2c3d4e5f60718",
-                    "items": [{"msg_id": "a", "content": "甲内容"}],
-                    "query": {"msg_id": "b", "content": "乙内容"},
+                    "items": [{"msg_id": "i", "content": "甲内容"}],
+                    "query": {"msg_id": "q", "content": "乙内容"},
                     "expected": {"same": False},
-                }
+                },
+                {
+                    "id": "13800138000",  # 不受控标识：整例拒绝并计数
+                    "batch_fingerprint": "a1b2c3d4e5f60718",
+                    "items": [{"msg_id": "a", "content": "丙内容"}],
+                    "query": {"msg_id": "b", "content": "丁内容"},
+                    "expected": {"same": False},
+                },
             ],
         }
         (cases_dir / "dedup.json").write_text(
@@ -456,8 +485,35 @@ class TestRecords:
         )
         out = tmp_path / "out"
         rc = judge_export.main(["--out", str(out), "--cases-dir", str(cases_dir)])
-        assert rc == 2
-        assert not (out / "judge_training.jsonl").exists()
+        assert rc == 0
+        written = (out / "judge_training.jsonl").read_text(encoding="utf-8")
+        assert "13800138000" not in written
+        assert valid_id in written
+        manifest = json.loads(
+            (out / "judge_training.jsonl.manifest.json").read_text(encoding="utf-8")
+        )
+        assert manifest["skipped"]["unsafe_case_id"] == 1
+
+    def test_final_pii_audit_rejects_unsafe_identifier(self) -> None:
+        # 回归位：最终 PII 自检独立于标识闸门——含不安全标识符的完整记录直接
+        # 送 assert_no_pii 必须抛 PIILeakError。不能靠 CLI 返回 2 间接覆盖：
+        # 没有可导出记录时 CLI 在自检之前就已返回。
+        record = {
+            "task": "dedup",
+            "messages": [
+                {"role": "system", "content": "系统提示"},
+                {"role": "user", "content": "消息A"},
+            ],
+            "target": '{"same": false}',
+            "provenance": {
+                "case_id": "13800138000",
+                "origin": "manual",
+                "batch_fingerprint": "a1b2c3d4e5f60718",
+                "feature": "dedup",
+            },
+        }
+        with pytest.raises(PIILeakError, match="PII 自检"):
+            judge_export.assert_no_pii(record)
 
     def test_foreign_valid_shaped_id_not_trusted(self, tmp_path: Path) -> None:
         # 回归位：形状合法但非重算值的外来 id（合成号码补 hex）不得授信——
@@ -717,3 +773,144 @@ def test_multi_item_negative_case_exports_first_candidate(tmp_path: Path) -> Non
     user = records[0]["messages"][1]["content"]  # type: ignore[index]
     assert "甲内容" in user
     assert "乙内容" not in user
+
+
+def test_unstamped_cases_use_loader_derived_fingerprint(tmp_path: Path) -> None:
+    # 回归位：手写/示例用例没有 batch_fingerprint 戳记；只读原始字段会把整批
+    # 计成 unsafe_fingerprint 并让命令返回 2。缺失时用加载器按来源文件派生的
+    # 稳定指纹，非空但不安全的显式指纹仍拒绝（另一用例覆盖）。
+    cases_dir = tmp_path / "cases"
+    cases_dir.mkdir()
+    dedup_payload = {
+        "feature": "dedup",
+        "cases": [
+            {
+                "id": _dedup_id("i", "q"),
+                "items": [{"msg_id": "i", "content": "甲内容"}],
+                "query": {"msg_id": "q", "content": "乙内容"},
+                "expected": {"same": False},
+            }
+        ],
+    }
+    merge_payload = {
+        "feature": "merge",
+        "cases": [
+            {
+                "id": _merge_id("h", "t"),
+                "head": {"msg_id": "h", "content": "头内容"},
+                "tail": {"msg_id": "t", "content": "尾内容"},
+                "expected": {"merge": True},
+            }
+        ],
+    }
+    (cases_dir / "dedup.json").write_text(
+        json.dumps(dedup_payload, ensure_ascii=False), encoding="utf-8"
+    )
+    (cases_dir / "merge.json").write_text(
+        json.dumps(merge_payload, ensure_ascii=False), encoding="utf-8"
+    )
+    library = _load_library(cases_dir)
+    records, counts, skipped, fingerprints = judge_export.build_records(library)
+    assert counts == {"dedup": 1, "merge": 1}
+    assert skipped == {}
+    by_id = {item.case.id: item for item in library.cases}
+    for record in records:
+        provenance = record["provenance"]
+        source = by_id[provenance["case_id"]]
+        assert provenance["batch_fingerprint"] == source.batch_fingerprint
+        assert source.batch_fingerprint
+    assert sorted(fingerprints.batch_fingerprints) == sorted(
+        item.batch_fingerprint for item in library.cases
+    )
+
+
+def test_package_examples_export(tmp_path: Path) -> None:
+    # 回归位：用户用例目录为空时默认扫描落到包内示例；示例没有
+    # batch_fingerprint，修复前默认导出与 --dry-run 都把 6 条全跳过并返回 2
+    from briefdesk.plugins.benchmark.store import PACKAGE_CASES_DIR
+
+    out = tmp_path / "out"
+    rc = judge_export.main(
+        ["--out", str(out), "--cases-dir", str(PACKAGE_CASES_DIR)]
+    )
+    assert rc == 0
+    path = out / "judge_training.jsonl"
+    rows = [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").split("\n")
+        if line
+    ]
+    assert len(rows) == 6
+    assert {row["provenance"]["feature"] for row in rows} == {"dedup", "merge"}
+    manifest = json.loads(
+        (out / "judge_training.jsonl.manifest.json").read_text(encoding="utf-8")
+    )
+    assert "unsafe_fingerprint" not in manifest["skipped"]
+    assert all(row["provenance"]["batch_fingerprint"] for row in rows)
+
+
+def test_merge_secret_crossing_clip_boundary_scrubbed_before_clip(
+    tmp_path: Path,
+) -> None:
+    # 回归位：无前缀高熵密钥横跨生产 400 字截断线时，必须先对完整描述脱敏、
+    # 再截断；先截断会把密钥切成 <32 字符残片，既不再触发高熵规则也没有
+    # [TOKEN] 占位符可供识别。
+    token = "9fK2mQ7xR4tY8pL1zN6wB3vC5dH0jS2gA7eU4iO9kM"
+    cases_dir = tmp_path / "cases"
+    cases_dir.mkdir()
+    payload = {
+        "feature": "merge",
+        "cases": [
+            {
+                "id": _merge_id("h", "t"),
+                "batch_fingerprint": "a1b2c3d4e5f60718",
+                "head": {
+                    "msg_id": "h",
+                    "title": "头卡",
+                    "content": "长" * 390 + token + "尾",
+                },
+                "tail": {"msg_id": "t", "title": "尾卡", "content": "短尾"},
+                "expected": {"merge": False},
+            }
+        ],
+    }
+    (cases_dir / "merge.json").write_text(
+        json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+    )
+    records, counts, _skipped, _fps = judge_export.build_records(
+        _load_library(cases_dir)
+    )
+    assert counts == {"dedup": 0, "merge": 1}
+    user = records[0]["messages"][1]["content"]  # type: ignore[index]
+    assert "[TOKEN]" in user
+    assert token[:10] not in user  # 截断残片不得漏出
+    # 未命中脱敏规则的长描述仍按生产 400 字截断（本用例只剩占位符与前后文）
+    assert len(user) < 1000
+
+
+def test_out_must_not_overwrite_source_case(tmp_path: Path) -> None:
+    # 回归位：--out 指向本次扫描的用例文件时会先读后覆盖，命令仍返回 0——
+    # 下一次扫描已读不到原始用例。暂存前按数据/manifest 目标与输入文件比对拒绝。
+    cases_dir = tmp_path / "cases"
+    cases_dir.mkdir()
+    payload = {
+        "feature": "dedup",
+        "cases": [
+            {
+                "id": _dedup_id("i", "q"),
+                "batch_fingerprint": "a1b2c3d4e5f60718",
+                "items": [{"msg_id": "i", "content": "甲内容"}],
+                "query": {"msg_id": "q", "content": "乙内容"},
+                "expected": {"same": False},
+            }
+        ],
+    }
+    source = cases_dir / "dedup.json"
+    source.write_text(
+        json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+    )
+    original = source.read_bytes()
+    rc = judge_export.main(["--out", str(source), "--cases-dir", str(cases_dir)])
+    assert rc == 2
+    assert source.read_bytes() == original
+    assert not (cases_dir / "dedup.json.manifest.json").exists()

@@ -116,8 +116,45 @@ class TestStagePluginSetup:
         fake_engine.ensure_cache.assert_awaited_once()
         assert ctx.dedup is fake_engine  # 服务端口注册
 
+    async def test_dedup_run_propagates_unknown_judgment_to_observation(self):
+        """判官结论未知（judgment_known=False）必须带进 DedupCheck 供观察侧跳过。"""
+        from briefdesk.types import (
+            BatchContext,
+            DedupCandidate,
+            DedupResult,
+            InternalMessage,
+        )
+
+        ctx, _ = _ctx()
+        plugin = DedupPlugin()
+        cand = DedupCandidate(
+            item_id="db1", title="标题", source_quote="内容", source="s", image_urls=[]
+        )
+        plugin._engine = Mock()
+        plugin._engine.check_dedup = AsyncMock(
+            return_value=DedupResult(
+                is_duplicate=True,
+                similar_to_id="db1",
+                candidate=cand,
+                judgment_known=False,
+            )
+        )
+        msg = InternalMessage(
+            msg_id="m1", content="内容", sender_name="张三", sender_id="u1",
+            session_id="s1", group_name="群1", timestamp=1000,
+            source="weflow-legacy",
+        )
+        batch = BatchContext(messages=[msg], client=Mock())
+        batch.rows = [(msg, Mock(), "标题", [0.1, 0.2])]
+        with patch(
+            "briefdesk.plugins.dedup.plugin.mark_message_processed",
+            new=AsyncMock(return_value=True),
+        ):
+            await plugin.run(batch, ctx)
+        assert len(batch.dedup_checks) == 1
+        assert batch.dedup_checks[0].judgment_known is False
+
     async def test_dedup_teardown_clears_ctx_dedup_port(self):
-        """teardown 幂等回收自己注册的 ctx.dedup 服务端口。"""
         ctx, _ = _ctx()
         fake_engine = Mock(remove_items=Mock())
         fake_engine.ensure_cache = AsyncMock()

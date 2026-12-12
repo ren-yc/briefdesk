@@ -58,6 +58,13 @@ _MAX_CASES_PER_FEATURE = 5000
 _MAX_OBSERVATIONS = 5000
 _OBSERVATION_FILE_PREFIX = "classify_observations-"
 _OBSERVATION_DIR_NAME = "training"
+# 观察结局的「确定态」：include/exclude 是判定器的最终结论；uncertain/error
+# 是失败/未知（重试可能改判）。幂等去重必须区分两者：同一
+# (batch_fingerprint, source, msg_id) 先以 error 落盘、backfill 重试成功后
+# 换成 include 时，只按物理键去重会把成功结局永久丢弃（导出侧只能跳过 error
+# 行，成功观察再也进不了训练）。导出侧同一语义的常量见
+# scripts/export_filter_training.py 的 `_TRAINING_OUTCOME_KEEP`。
+_FINAL_OBSERVATION_OUTCOMES = frozenset({"include", "exclude"})
 
 _enabled = False
 _cases: dict[str, list[dict[str, Any]]] = {f: [] for f in FEATURES}
@@ -176,8 +183,15 @@ def build_dedup_case(check: DedupCheck) -> dict[str, Any] | None:
 
     items = 判定时点的对照候选（命中 = 被并入条目；未命中 = 最高分候选），
     query = 被判定的新消息，expected = 判定结论（期望 = 管道判定本身）。
+    judgment_known=False（判官票全部失败/无法解析、管道只能保守判不重复）同样
+    返回 None：这不是「确定不同」，导出成 `expected.same=false` 会把未知结果
+    当成训练负例真值（回归见
+    tests/test_benchmark_plugin.py::test_unknown_dedup_judgment_not_exported）。
     """
     if check.candidate is None:
+        return None
+    if not check.judgment_known:
+        telemetry.record("dedup.obs.unknown")
         return None
     cand = check.candidate
     msg = check.msg
@@ -374,7 +388,9 @@ def build_classify_cases(batch: BatchContext) -> int:
 #
 # 写入时机与既有节律导出一致（`export_recorded` / `scheduled_export` 批量
 # 追加）；失败只告警不连坐管道。重复导出不产生重复行：以
-# (batch_fingerprint, source, msg_id) 为幂等键，先读当日文件已有键再跳过。
+# (batch_fingerprint, source, msg_id) 为幂等键，先读当日文件已有键再跳过；
+# 同一键的失败结局（error/uncertain）可被后来的确定结局（include/exclude）
+# 覆盖，反之不降级——重试成功不能被先前的 error 观察永久占位。
 # 记录开关关闭时不写、不建目录（缓冲保留到重新开启后随下一次导出落盘）。
 
 
@@ -394,14 +410,27 @@ def _observation_key(record: dict[str, Any]) -> tuple[str, str, str]:
     )
 
 
-def _existing_observation_keys(path: Path) -> set[tuple[str, str, str]]:
-    """读已有观察文件的幂等键（坏行跳过：历史行损坏不该阻断新行追加）。"""
-    keys: set[tuple[str, str, str]] = set()
+def _existing_observation_outcomes(
+    path: Path,
+) -> dict[tuple[str, str, str], str]:
+    """读已有观察文件的幂等键 → 结局（坏行跳过：历史行损坏不该阻断新行追加）。
+
+    只记键不够：同一 `(batch_fingerprint, source, msg_id)` 可能先以
+    error/uncertain 落盘、重试成功后再以 include/exclude 追加；值里带结局，
+    `_flush_observations` 才能用确定结局覆盖失败尝试、且不重复追加同结局行。
+    按 LF 拆行（不用 `str.splitlines()`）：正文里的 U+2028/U+2029/U+0085 不是
+    记录分隔符，按它们拆开会把一条完整 JSON 记录切成坏行，幂等键随之丢失，
+    重复导出会追加重复行。
+    回归：`tests/test_recorder_observation_export.py` 的
+    `test_retry_success_replaces_error_observation` 与
+    `test_u2028_in_quote_does_not_split_observation_record`。
+    """
+    outcomes: dict[tuple[str, str, str], str] = {}
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return keys
-    for line in text.splitlines():
+        return outcomes
+    for line in text.split("\n"):
         line = line.strip()
         if not line:
             continue
@@ -410,8 +439,19 @@ def _existing_observation_keys(path: Path) -> set[tuple[str, str, str]]:
         except json.JSONDecodeError:
             continue
         if isinstance(raw, dict):
-            keys.add(_observation_key(raw))
-    return keys
+            key = _observation_key(raw)
+            outcome = str(raw.get("outcome") or "")
+            # 已落盘的确定结局优先：较晚的失败行不能把成功结局降级
+            if _is_final_observation_outcome(outcome):
+                outcomes[key] = outcome
+            else:
+                outcomes.setdefault(key, outcome)
+    return outcomes
+
+
+def _is_final_observation_outcome(outcome: object) -> bool:
+    """观察结局是否为判定器的最终结论（include/exclude）。"""
+    return str(outcome or "") in _FINAL_OBSERVATION_OUTCOMES
 
 
 def _record_classify_observations(batch: BatchContext) -> None:
@@ -508,22 +548,44 @@ def _flush_observations() -> int:
     （见 `export_recorded`）：写盘失败或记录开关关闭时缓冲保留，因此重试也
     不会退回单批指纹。
 
-    只追加不覆盖；已存在的 (batch_fingerprint, source, msg_id) 行跳过——同一
-    批重复触发导出（手动导出后紧接着节律导出）不会产生重复行。写成功才清空
-    缓冲：写失败时记录留在内存，下个节律重试。记录开关关闭时不写、不建目录，
-    缓冲保留到重新开启后随下一次导出落盘。
+    只追加不覆盖；同 `(batch_fingerprint, source, msg_id)` 的重复行去重，但
+    去重必须保留「确定结局」：同一消息先被记成 error/uncertain、backfill
+    重试成功后记成 include/exclude，两条观察物理键相同——缓冲内先合并成
+    确定结局，落盘比较时也允许确定结局覆盖盘上已有的失败结局。否则成功观察
+    在 `_observations.clear()` 后永久丢失，只导出观察的训练数据拿不到它。
+    已落盘的确定结局不会被较晚的失败行降级；同结局重复导出不追加。
+    写成功才清空缓冲：写失败时记录留在内存，下个节律重试。记录开关关闭时
+    不写、不建目录，缓冲保留到重新开启后随下一次导出落盘。
+    回归：`tests/test_recorder_observation_export.py` 的
+    `test_retry_success_replaces_error_observation` 与
+    `test_retry_success_appended_after_error_already_persisted`。
     """
     if not _observations or not _enabled:
         return 0
     path = _observation_path()
     _repair_incomplete_tail(path)
-    existing = _existing_observation_keys(path)
-    fresh: list[dict[str, Any]] = []
+    known = _existing_observation_outcomes(path)
+    # 缓冲内先按幂等键合并：确定结局优先于失败/未知结局，同结局保留先到的
+    merged: dict[tuple[str, str, str], dict[str, Any]] = {}
     for record in _observations:
         key = _observation_key(record)
-        if key in existing:
+        current = merged.get(key)
+        if current is None:
+            merged[key] = record
             continue
-        existing.add(key)
+        if _is_final_observation_outcome(
+            record.get("outcome")
+        ) and not _is_final_observation_outcome(current.get("outcome")):
+            merged[key] = record
+    fresh: list[dict[str, Any]] = []
+    for key, record in merged.items():
+        prior = known.get(key)
+        if prior is not None and not (
+            _is_final_observation_outcome(record.get("outcome"))
+            and not _is_final_observation_outcome(prior)
+        ):
+            continue
+        known[key] = str(record.get("outcome") or "")
         fresh.append(record)
     if fresh:
         _append_observation_rows(path, fresh)

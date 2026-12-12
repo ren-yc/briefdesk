@@ -389,3 +389,80 @@ async def test_partial_append_failure_retried_without_losing_rows(
     assert second["observations"] == 1  # 首行已在盘上，去重后只补剩余
     rows = _rows(_observation_files(env["data"])[0])
     assert [row["msg_id"] for row in rows] == ["m0", "m1"]
+
+
+def _retry_batch(outcome: str, *, category: str = "") -> BatchContext:
+    """同一条消息的两次判定（error → include）批次：消息身份与用例 id 相同。"""
+    return _batch(
+        observations=[
+            ClassifyObservation(
+                msg_index=0, outcome=outcome, category=category
+            )
+        ],
+        contents=["同一条消息"],
+    )
+
+
+async def test_retry_success_replaces_error_observation(
+    env: dict[str, Path],
+) -> None:
+    # 回归位：同一消息先记 error、backfill 重试成功记 include，两条观察物理键
+    # 相同。只按 (batch_fingerprint, source, msg_id) 去重会保留先到的 error、
+    # 丢掉成功结局，随后 clear 让成功观察永久消失。缓冲内合并必须确定结局优先。
+    bench_recorder.set_enabled(True)
+    bench_recorder.record_batch(_retry_batch("error"))
+    bench_recorder.record_batch(_retry_batch("include", category="活动通知"))
+    result = await bench_recorder.export_recorded()
+    assert result["observations"] == 1
+    rows = _rows(_observation_files(env["data"])[0])
+    assert [row["outcome"] for row in rows] == ["include"]
+    assert rows[0]["category"] == "活动通知"
+
+
+async def test_retry_success_appended_after_error_already_persisted(
+    env: dict[str, Path],
+) -> None:
+    # 回归位：error 结局已落盘后，重试成功的同键观察必须能追加（覆盖失败
+    # 尝试）；同结局重复导出仍不追加，确定结局不会被较晚的失败行降级。
+    bench_recorder.set_enabled(True)
+    bench_recorder.record_batch(_retry_batch("error"))
+    first = await bench_recorder.export_recorded()
+    assert first["observations"] == 1
+    path = _observation_files(env["data"])[0]
+    assert [row["outcome"] for row in _rows(path)] == ["error"]
+    bench_recorder.record_batch(_retry_batch("include", category="活动通知"))
+    second = await bench_recorder.export_recorded()
+    assert second["observations"] == 1  # 成功结局覆盖盘上的失败结局
+    rows = [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").split("\n")
+        if line
+    ]
+    assert [row["outcome"] for row in rows] == ["error", "include"]
+    # 同结局重复导出：不追加重复行
+    bench_recorder.record_batch(_retry_batch("include", category="活动通知"))
+    third = await bench_recorder.export_recorded()
+    assert third["observations"] == 0
+    assert len(path.read_text(encoding="utf-8").split("\n")) == 3
+
+
+async def test_u2028_in_quote_does_not_split_observation_record(
+    env: dict[str, Path],
+) -> None:
+    # 回归位：正文里的 U+2028 不是 JSONL 记录分隔符；按 splitlines 读幂等键会
+    # 把一条完整记录切成坏行，键丢失后重复导出追加重复行。
+    bench_recorder.set_enabled(True)
+    bench_recorder.record_batch(_standard_batch())
+    first = await bench_recorder.export_recorded()
+    assert first["observations"] == 2
+    path = _observation_files(env["data"])[0]
+    rows = _rows(path)
+    rows[0]["quote"] = "第一行\u2028第二行"
+    path.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    bench_recorder.record_batch(_standard_batch())
+    second = await bench_recorder.export_recorded()
+    assert second["observations"] == 0  # 幂等键仍可读，不重复追加
+    assert len(path.read_text(encoding="utf-8").split("\n")) == 3

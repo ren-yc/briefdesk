@@ -594,6 +594,114 @@ class TestCaseSource:
         manifest = _read_manifest(out)
         assert manifest["skipped"]["unsafe_case_id"] == 1
 
+    def test_unstamped_case_uses_loader_derived_fingerprint(
+        self, tmp_path: Path
+    ) -> None:
+        # 回归位：示例/手写 classify 用例没有 batch_fingerprint；只读原始字段会
+        # 把整批计成 unsafe_fingerprint 并返回 2。缺失时用加载器按来源文件派生
+        # 的稳定指纹，已有戳记仍优先。
+        cases_dir = tmp_path / "cases"
+        cases_dir.mkdir()
+        case_id = _classify_id(["m1"])
+        payload = {
+            "feature": "classify",
+            "cases": [
+                {
+                    "id": case_id,
+                    # 不提供 batch_fingerprint
+                    "messages": [
+                        {
+                            "msg_id": "m1",
+                            "content": "周六摄影社招新",
+                            "source": "weflow-legacy",
+                        }
+                    ],
+                    "expected": [{"index": 0, "category": "活动通知"}],
+                }
+            ],
+        }
+        (cases_dir / "classify.json").write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+        )
+        out = tmp_path / "out"
+        rc = filter_export.main(
+            [
+                "--out",
+                str(out),
+                "--cases-dir",
+                str(cases_dir),
+                "--source",
+                "cases",
+            ]
+        )
+        assert rc == 0
+        library = filter_export.load_cases(
+            [cases_dir], features=("classify",)
+        )
+        expected_fingerprint = library.for_feature("classify")[
+            0
+        ].batch_fingerprint
+        assert expected_fingerprint
+        records = _read_records(out)
+        assert {record["provenance"]["batch_fingerprint"] for record in records} == {
+            expected_fingerprint
+        }
+        assert _read_manifest(out)["fingerprints"] == [expected_fingerprint]
+
+    def test_duplicate_expected_index_rejected_and_counted(
+        self, tmp_path: Path
+    ) -> None:
+        # 回归位：同一 index 出现两条分类期望时字典化会保留最后一条，交换
+        # entries 顺序就改变训练真值；这类用例整例拒绝并计数，同文件其他
+        # 用例照常导出。
+        cases_dir = tmp_path / "cases"
+        cases_dir.mkdir()
+        bad_id = _classify_id(["m1", "m2"])
+        good_id = _classify_id(["m3"])
+        payload = {
+            "feature": "classify",
+            "cases": [
+                {
+                    "id": bad_id,
+                    "batch_fingerprint": "a1b2c3d4e5f60718",
+                    "messages": [
+                        {"msg_id": "m1", "content": "甲", "source": "weflow-legacy"},
+                        {"msg_id": "m2", "content": "乙", "source": "weflow-legacy"},
+                    ],
+                    "expected": [
+                        {"index": 0, "category": "交易"},
+                        {"index": 0, "category": "学术"},
+                    ],
+                },
+                {
+                    "id": good_id,
+                    "batch_fingerprint": "a1b2c3d4e5f60718",
+                    "messages": [
+                        {"msg_id": "m3", "content": "丙", "source": "weflow-legacy"}
+                    ],
+                    "expected": [{"index": 0, "category": "活动通知"}],
+                },
+            ],
+        }
+        (cases_dir / "classify.json").write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+        )
+        out = tmp_path / "out"
+        rc = filter_export.main(
+            [
+                "--out",
+                str(out),
+                "--cases-dir",
+                str(cases_dir),
+                "--source",
+                "cases",
+            ]
+        )
+        assert rc == 0
+        records = _read_records(out)
+        assert [record["provenance"]["case_id"] for record in records] == [good_id]
+        assert _read_manifest(out)["skipped"]["duplicate_expected_index"] == 1
+
 
 class TestObservationSource:
     """观察落盘 join 原文库：uncertain/error 排除、缺失计数、脱敏。"""
@@ -978,8 +1086,32 @@ class TestObservationSource:
             == 0
         )
         records = _read_records(out)
+        assert records[0]["provenance"]["case_id"] == case_id
         assert records[0]["provenance"]["batch_fingerprint"] == fingerprint
-        comparison_out = tmp_path / "comparison"
+        # 前置对照：不传任何排除条件时该 recorder 用例必须进入对照分母清单。
+        # 否则「评测器提前丢弃 expected 为空用例」与「按指纹剔除成功」都会
+        # 得到空清单 + exit 2，无法区分两种原因。
+        control_out = tmp_path / "comparison-control"
+        rc = eval_main(
+            [
+                "--cases-dir",
+                str(cases_dir),
+                "--comparison-only",
+                "--out",
+                str(control_out),
+            ]
+        )
+        assert rc == 0
+        control_rows = [
+            json.loads(line)
+            for line in (control_out / "comparison_denominator.jsonl")
+            .read_text(encoding="utf-8")
+            .split("\n")
+            if line
+        ]
+        assert [row["id"] for row in control_rows] == [case_id]
+        # 用训练记录中的指纹 + 新输出路径验证该用例被剔除
+        filtered_out = tmp_path / "comparison-filtered"
         rc = eval_main(
             [
                 "--cases-dir",
@@ -988,11 +1120,11 @@ class TestObservationSource:
                 "--training-fingerprints",
                 fingerprint,
                 "--out",
-                str(comparison_out),
+                str(filtered_out),
             ]
         )
         assert rc == 2  # 同源评测用例被训练指纹剔除 → 对照分母为空
-        assert not (comparison_out / "comparison_denominator.jsonl").exists()
+        assert not (filtered_out / "comparison_denominator.jsonl").exists()
 
     def test_manifest_records_observation_source_files(
         self, tmp_path: Path
@@ -1041,6 +1173,256 @@ class TestObservationSource:
             obs_path.read_bytes()
         ).hexdigest()
         assert observation_files[0]["valid"] == 1
+
+    def test_observation_source_digest_uses_single_read(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 回归位：recorder 在读完与算摘要之间追加一行时，「计数一行、摘要两行」
+        # 会造成来源摘要与解析内容错配；解析/计数/摘要必须共用一次读取的字节。
+        observations_dir = tmp_path / "observations"
+        obs_path = _write_observations(
+            observations_dir, [_observation(msg_id="m1", outcome="exclude")]
+        )
+        original = obs_path.read_bytes()
+        db_path = tmp_path / "db.sqlite"
+        _make_raw_db(
+            db_path,
+            [
+                {
+                    "source": "weflow-legacy",
+                    "msg_id": "m1",
+                    "session_id": "s1",
+                    "group_name": "测试群",
+                    "sender_id": "u1",
+                    "sender_name": "张三",
+                    "content": "内容",
+                    "timestamp": 100,
+                }
+            ],
+        )
+        reads: list[str] = []
+        real_read_bytes = Path.read_bytes
+        real_read_text = Path.read_text
+
+        def counting_read_bytes(self: Path) -> bytes:
+            if self == obs_path:
+                reads.append("bytes")
+            return real_read_bytes(self)
+
+        def counting_read_text(
+            self: Path, *args: object, **kwargs: object
+        ) -> str:
+            if self == obs_path:
+                reads.append("text")
+            return real_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
+        monkeypatch.setattr(Path, "read_text", counting_read_text)
+        out = tmp_path / "out"
+        rc = filter_export.main(
+            [
+                "--out",
+                str(out),
+                "--source",
+                "observations",
+                "--observations-dir",
+                str(observations_dir),
+                "--db-path",
+                str(db_path),
+            ]
+        )
+        assert rc == 0
+        assert reads == ["bytes"]  # 一次读字节：解行/计数/摘要同源
+        manifest = _read_manifest(out)
+        assert manifest["observation_files"][0]["sha256"] == hashlib.sha256(
+            original
+        ).hexdigest()
+
+    def test_observation_with_u2028_kept_as_one_record(
+        self, tmp_path: Path
+    ) -> None:
+        # 回归位：JSON 字符串里的 U+2028 不是记录分隔符；按 splitlines 拆行会
+        # 把一条完整观察切成两条坏行，该观察被丢弃后同源评测用例可能重新
+        # 进入对照分母。
+        observations_dir = tmp_path / "observations"
+        _write_observations(
+            observations_dir,
+            [
+                _observation(
+                    msg_id="m1",
+                    outcome="include",
+                    category="活动通知",
+                    key="招新",
+                    quote="第一行\u2028第二行",
+                )
+            ],
+        )
+        db_path = tmp_path / "db.sqlite"
+        _make_raw_db(
+            db_path,
+            [
+                {
+                    "source": "weflow-legacy",
+                    "msg_id": "m1",
+                    "session_id": "s1",
+                    "group_name": "测试群",
+                    "sender_id": "u1",
+                    "sender_name": "张三",
+                    "content": "内容",
+                    "timestamp": 100,
+                }
+            ],
+        )
+        out = tmp_path / "out"
+        rc = filter_export.main(
+            [
+                "--out",
+                str(out),
+                "--source",
+                "observations",
+                "--observations-dir",
+                str(observations_dir),
+                "--db-path",
+                str(db_path),
+            ]
+        )
+        assert rc == 0
+        raw = (out / "filter_training.jsonl").read_text(encoding="utf-8")
+        lines = [line for line in raw.split("\n") if line]
+        assert len(lines) == 1
+        record = json.loads(lines[0])
+        assert "\u2028" in record["label"]["quote"]
+
+    def test_undecodable_observation_file_counted_and_skipped(
+        self, tmp_path: Path
+    ) -> None:
+        # 回归位：观察文件末尾半个 UTF-8 字符会让解码抛 UnicodeDecodeError；
+        # 只捕获 OSError 时异常传播到 CLI，同目录正常文件也无法导出。应计入
+        # unreadable_files 后继续扫描。
+        observations_dir = tmp_path / "observations"
+        _write_observations(
+            observations_dir, [_observation(msg_id="m1", outcome="exclude")]
+        )
+        broken = observations_dir / "classify_observations-20260102.jsonl"
+        broken.write_bytes(b'{"msg_id": "m2"}\n\xff\xfe')
+        db_path = tmp_path / "db.sqlite"
+        _make_raw_db(
+            db_path,
+            [
+                {
+                    "source": "weflow-legacy",
+                    "msg_id": "m1",
+                    "session_id": "s1",
+                    "group_name": "测试群",
+                    "sender_id": "u1",
+                    "sender_name": "张三",
+                    "content": "内容",
+                    "timestamp": 100,
+                }
+            ],
+        )
+        out = tmp_path / "out"
+        rc = filter_export.main(
+            [
+                "--out",
+                str(out),
+                "--source",
+                "observations",
+                "--observations-dir",
+                str(observations_dir),
+                "--db-path",
+                str(db_path),
+            ]
+        )
+        assert rc == 0
+        assert len(_read_records(out)) == 1  # 正常文件照常导出
+        manifest = _read_manifest(out)
+        assert manifest["skipped"]["unreadable_observation_files"] == 1
+        assert len(manifest["observation_files"]) == 1
+
+    def test_out_must_not_overwrite_observation_input(
+        self, tmp_path: Path
+    ) -> None:
+        # 回归位：--out 指向本次读入的观察文件时会先读后覆盖，命令返回 0，
+        # 下一次导出把训练记录当坏观察。暂存前必须按输入文件比对拒绝。
+        observations_dir = tmp_path / "observations"
+        obs_path = _write_observations(
+            observations_dir, [_observation(msg_id="m1", outcome="exclude")]
+        )
+        original = obs_path.read_bytes()
+        db_path = tmp_path / "db.sqlite"
+        _make_raw_db(
+            db_path,
+            [
+                {
+                    "source": "weflow-legacy",
+                    "msg_id": "m1",
+                    "session_id": "s1",
+                    "group_name": "测试群",
+                    "sender_id": "u1",
+                    "sender_name": "张三",
+                    "content": "内容",
+                    "timestamp": 100,
+                }
+            ],
+        )
+        rc = filter_export.main(
+            [
+                "--out",
+                str(obs_path),
+                "--source",
+                "observations",
+                "--observations-dir",
+                str(observations_dir),
+                "--db-path",
+                str(db_path),
+            ]
+        )
+        assert rc == 2
+        assert obs_path.read_bytes() == original
+        assert not (observations_dir / f"{obs_path.name}.manifest.json").exists()
+
+    def test_out_must_not_overwrite_joined_database(
+        self, tmp_path: Path
+    ) -> None:
+        # 回归位：--out 指向参与 join 的原文库时同样必须拒绝（库文件名可带
+        # .json 后缀，路径分类会把它当输出文件），否则训练记录覆盖用户数据库。
+        observations_dir = tmp_path / "observations"
+        _write_observations(
+            observations_dir, [_observation(msg_id="m1", outcome="include")]
+        )
+        db_path = tmp_path / "raw.json"  # SQLite 文件名后缀任意
+        _make_raw_db(
+            db_path,
+            [
+                {
+                    "source": "weflow-legacy",
+                    "msg_id": "m1",
+                    "session_id": "s1",
+                    "group_name": "测试群",
+                    "sender_id": "u1",
+                    "sender_name": "张三",
+                    "content": "内容",
+                    "timestamp": 100,
+                }
+            ],
+        )
+        original = db_path.read_bytes()
+        rc = filter_export.main(
+            [
+                "--out",
+                str(db_path),
+                "--source",
+                "observations",
+                "--observations-dir",
+                str(observations_dir),
+                "--db-path",
+                str(db_path),
+            ]
+        )
+        assert rc == 2
+        assert db_path.read_bytes() == original
+        assert not Path(str(db_path) + ".manifest.json").exists()
 
     def test_dry_run_writes_no_files(self, tmp_path: Path) -> None:
         # dry-run 承诺不写任何文件：输出目录与假名化注册表都不应出现
@@ -1142,7 +1524,9 @@ class TestObservationSource:
         assert manifest["skipped"]["missing_fingerprint"] == 1
         assert manifest["fingerprints"] == ["0123456789abcdef"]
 
-    def test_blank_and_non_string_fingerprint_skipped(self, tmp_path: Path) -> None:
+    def test_blank_and_non_string_fingerprint_skipped(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
         # 回归位：空白指纹与非 str 类型都按 missing_fingerprint 处理，不进训练
         observations_dir = tmp_path / "observations"
         rows = [
@@ -1184,6 +1568,11 @@ class TestObservationSource:
         )
         assert rc == 2  # 全部被拒：空集导出按错误退出
         assert not (out / "filter_training.jsonl").exists()
+        # 摘要必须把三条「缺指纹」与零条「不安全指纹」分开计数：把整数指纹
+        # 误计成不安全指纹时退出码与输出仍相同，只有计数能区分
+        printed = capsys.readouterr().out
+        assert "缺指纹 3 条" in printed
+        assert "不安全指纹 0 条" in printed
 
     def test_unsafe_fingerprint_rejected(self, tmp_path: Path) -> None:
         # 回归位：外来指纹形状（如手机号冒充）整条跳过并计 unsafe_fingerprint；
@@ -1645,6 +2034,90 @@ class TestMixedSourcesAndSafety:
         )
         assert rc == 0
         assert _read_manifest(out)["counts"] == {"cases": 2, "observations": 1}
+
+    def test_source_both_prefers_joined_observation_over_case_record(
+        self, tmp_path: Path
+    ) -> None:
+        # 回归位：同一次 recorder include 既进用例文件 expected，也写观察落盘；
+        # both 模式曾各生成一条记录（用例记录缺 key/quote）。按
+        # (case_id, source, msg_id) 识别重叠，优先保留 join 成功的观察记录；
+        # 观察不可用时仍保留用例记录（另一用例覆盖 manual 来源不受影响）。
+        case_id = _classify_id(["m1"])
+        cases_dir = tmp_path / "cases"
+        cases_dir.mkdir()
+        payload = {
+            "feature": "classify",
+            "cases": [
+                {
+                    "id": case_id,
+                    "origin": "recorder",
+                    "batch_fingerprint": "a1b2c3d4e5f60718",
+                    "messages": [
+                        {
+                            "msg_id": "m1",
+                            "content": "周六摄影社招新",
+                            "source": "weflow-legacy",
+                        }
+                    ],
+                    "expected": [{"index": 0, "category": "活动通知"}],
+                }
+            ],
+        }
+        (cases_dir / "classify.fromweb.json").write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+        )
+        observations_dir = tmp_path / "observations"
+        _write_observations(
+            observations_dir,
+            [
+                _observation(
+                    msg_id="m1",
+                    outcome="include",
+                    category="活动通知",
+                    key="招新",
+                    quote="摄影社招新",
+                    case_id=case_id,
+                    batch_fingerprint="a1b2c3d4e5f60718",
+                )
+            ],
+        )
+        db_path = tmp_path / "db.sqlite"
+        _make_raw_db(
+            db_path,
+            [
+                {
+                    "source": "weflow-legacy",
+                    "msg_id": "m1",
+                    "session_id": "s1",
+                    "group_name": "测试群",
+                    "sender_id": "u1",
+                    "sender_name": "张三",
+                    "content": "周六摄影社招新",
+                    "timestamp": 100,
+                }
+            ],
+        )
+        out = tmp_path / "out"
+        rc = filter_export.main(
+            [
+                "--out",
+                str(out),
+                "--cases-dir",
+                str(cases_dir),
+                "--observations-dir",
+                str(observations_dir),
+                "--db-path",
+                str(db_path),
+            ]
+        )
+        assert rc == 0
+        records = _read_records(out)
+        assert len(records) == 1
+        assert records[0]["label"]["key"] == "招新"
+        assert records[0]["label"]["quote"] == "摄影社招新"
+        manifest = _read_manifest(out)
+        assert manifest["counts"] == {"cases": 0, "observations": 1}
+        assert manifest["skipped"]["overlapped_by_observation"] == 1
 
     def test_pii_self_check_aborts_on_doc_placeholder(self, tmp_path: Path) -> None:
         observations_dir = tmp_path / "observations"

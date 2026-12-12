@@ -173,12 +173,14 @@ def comparison_denominator(
 def load_training_fingerprints(raw: str) -> set[str]:
     """解析入训批次指纹：逗号分隔清单，或 `@文件`（每行一个）。
 
+    文件按 LF 拆行（不用 `str.splitlines()`）：这里虽是纯文本清单，仍与训练
+    JSONL 的读入口径保持一致，避免正文里的 U+2028 被当成行分隔符。
     文件不可读时 OSError 原样抛出，由 `main` 转成可操作的错误输出与退出码。
     """
     if not raw.startswith("@"):
         return {item.strip() for item in raw.split(",") if item.strip()}
     path = Path(raw[1:])
-    lines = path.read_text(encoding="utf-8").splitlines()
+    lines = path.read_text(encoding="utf-8").split("\n")
     return {line.strip() for line in lines if line.strip()}
 
 
@@ -188,12 +190,22 @@ def load_training_ids(raw: str) -> set[str]:
     训练记录 JSONL 取自导出脚本的产出：优先取记录里的 `id`，没有时取
     `provenance.case_id`——两者都能与评测用例的 `id` 做成员级对撞。
     认不出 id 的行跳过（清单里混入注释/空行不影响比对）。
+    纯文本行若恰好是合法 JSON 标量（`true`/`false`/`null`/数字），保留原始
+    行作为 ID：这些字符串本身符合受支持的手写 ID 形状（筛选训练导出也接受
+    它们，含 origin=recorder 的用例），丢弃会让同一个入训 ID 改用 `@文件`
+    提供时重新进入对照分母，且清单里还有其它有效 ID 时不会打印缺排除清单
+    的警告。
+    JSONL 只按 LF 拆行：正文里有 U+2028 的训练记录用 `str.splitlines()` 会被
+    切成不含 `provenance.case_id` 的碎片，该 ID 静默漏出排除集合。
+    回归：`tests/test_eval_denominators.py` 的
+    `test_load_training_ids_keeps_json_scalar_lines` 与
+    `test_load_training_ids_u2028_keeps_record_boundary`。
     """
     if not raw.startswith("@"):
         return {item.strip() for item in raw.split(",") if item.strip()}
     path = Path(raw[1:])
     ids: set[str] = set()
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8").split("\n"):
         line = line.strip()
         if not line:
             continue
@@ -214,6 +226,9 @@ def load_training_ids(raw: str) -> set[str]:
                 case_id = provenance.get("case_id")
                 if isinstance(case_id, str) and case_id:
                     ids.add(case_id)
+        else:
+            # JSON 标量（布尔/null/数字）：不是记录外壳，按纯文本 ID 行处理
+            ids.add(line)
     return ids
 
 

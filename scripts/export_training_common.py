@@ -41,6 +41,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from briefdesk import paths
 from briefdesk.masking import (
     BANKCARD_PLACEHOLDER,
@@ -213,11 +215,6 @@ def utc_now_iso() -> str:
 
 def sha256_bytes(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
-
-
-def sha256_file(path: Path) -> str:
-    """源文件内容摘要：manifest 用它证明导出对应哪一版用例文件。"""
-    return sha256_bytes(path.read_bytes())
 
 
 def default_training_dir() -> Path:
@@ -397,10 +394,40 @@ def _restore_bytes(path: Path, old_bytes: bytes | None) -> bool:
         return False
 
 
+def _ensure_outputs_do_not_overlap_inputs(
+    output: Path, manifest_file: Path, inputs: Iterable[Path]
+) -> None:
+    """输出目标与本次读入的输入文件重合时拒绝整批写出。
+
+    为什么必须拒绝：导出脚本先读输入、再写输出。`--out` 指向本次扫描的用例
+    文件或观察落盘文件时，路径检查只保证「在仓库外」，成对写仍会用训练记录
+    原子替换掉原始数据；命令返回 0，但下一次导出已读不到原文件（源数据不可
+    恢复）。失败模式：重复导出把上一轮训练记录当观察/用例加载，产出错误
+    标签。独立的输出文件仍允许覆盖（幂等重导不变）。
+    回归：`tests/test_export_training_common.py` 的
+    `test_output_overlapping_input_rejected` 与
+    `tests/test_export_judge_training.py` 的 `test_out_must_not_overwrite_source_case`、
+    `tests/test_export_filter_training.py` 的
+    `test_out_must_not_overwrite_observation_input`。
+    """
+    protected = {Path(item).resolve() for item in inputs}
+    if not protected:
+        return
+    targets = {output.resolve(), manifest_file.resolve()}
+    overlap = sorted(str(path) for path in targets & protected)
+    if overlap:
+        raise OutputLocationError(
+            "输出目标与本次读入的输入文件重合，拒绝覆盖原始数据："
+            + "、".join(overlap)
+        )
+
+
 def write_export_pair(
     output: Path,
     rows: Sequence[Mapping[str, Any]],
     manifest: Mapping[str, Any],
+    *,
+    inputs: Iterable[Path] = (),
 ) -> tuple[Path, Path]:
     """按「数据 → manifest」顺序提交数据 JSONL 与 manifest，并带数据摘要。
 
@@ -409,6 +436,10 @@ def write_export_pair(
     前应校验它与数据文件摘要一致。manifest 替换失败时把数据回滚到旧内容
     （首次导出则删除）；连回滚也失败时保留新数据、旧 manifest 与**含新
     manifest 的临时文件**作为可恢复材料，错误信息给出该路径与状态。
+
+    `inputs` 是本次导出实际读入的源文件（用例文件、观察落盘、join 的原文库）：
+    暂存前先拒绝任一目标与它们重合，否则会用训练记录覆盖源数据（见
+    `_ensure_outputs_do_not_overlap_inputs`）。
     """
     data_bytes = jsonl_payload(rows)
     stamped_manifest = dict(manifest)
@@ -417,6 +448,7 @@ def write_export_pair(
         json.dumps(stamped_manifest, ensure_ascii=False, indent=2) + "\n"
     ).encode("utf-8")
     manifest_file = manifest_path(output)
+    _ensure_outputs_do_not_overlap_inputs(output, manifest_file, inputs)
     old_data = _existing_bytes(output)
     data_tmp: str | None = None
     manifest_tmp: str | None = None
@@ -858,6 +890,15 @@ class LoadedCase:
         手写/示例用例没有 `export_fromweb` 的单点戳记；用同文件合法用例 id 集
         派生一个稳定指纹，manifest 才能列出「这批数据来自哪个文件批次」。
         recorder 与 cards 导出的用例自带戳记，永远优先于派生值。
+
+        判官/筛选导出必须用本属性选指纹而不是直读 `case.batch_fingerprint`：
+        包内示例与手写用例没有戳记，直读空串会让整批按 `unsafe_fingerprint`
+        拒绝（默认导出返回 2）。非空但形状不安全的原值仍原样交给形状闸门，
+        不回退、不改写——外来指纹冒充必须被拒绝而不是被派生值掩盖。
+        回归：`tests/test_export_judge_training.py` 的
+        `test_unstamped_cases_use_loader_derived_fingerprint` 与
+        `tests/test_export_filter_training.py` 的
+        `test_unstamped_case_uses_loader_derived_fingerprint`。
         """
         return self.case.batch_fingerprint or self.source.fingerprint
 
@@ -868,6 +909,7 @@ class CaseLibrary:
 
     files: list[CaseFile] = field(default_factory=list)
     cases: list[LoadedCase] = field(default_factory=list)
+    read_files: list[Path] = field(default_factory=list)
     bad_files: int = 0
     case_errors: int = 0
     duplicates: int = 0
@@ -904,6 +946,27 @@ def _is_manifest_file(path: Path) -> bool:
     return path.name.endswith(".manifest.json")
 
 
+def _case_validation_error_line(
+    filename: str, index: int, error: ValidationError
+) -> str:
+    """单条用例校验失败的脱敏诊断：文件名 / 下标 / 字段路径 / 错误类型。
+
+    不打印 pydantic 的原始输入值：错误文本默认带 `input_value=...`（整条用例
+    字典，含正文与未校验的 `id`），在 PII 自检之前打印就等于把原始数据写进
+    终端/日志。这里只取结构化 `errors()` 的 loc 与 type。
+    回归：`tests/test_export_training_common.py` 的
+    `test_error_diagnostics_hide_unvalidated_case_id`。
+    """
+    details = error.errors()
+    if details:  # pragma: no branch — ValidationError 必带至少一条明细
+        first = details[0]
+        location = ".".join(str(part) for part in first.get("loc", ())) or "<root>"
+        kind = str(first.get("type") or "invalid")
+    else:  # pragma: no cover — 防御：无明细时仍给出可定位信息
+        location, kind = "<root>", "invalid"
+    return f"{filename}：用例下标 {index} 字段 {location} 校验失败（{kind}）"
+
+
 def load_cases(
     cases_dirs: Sequence[Path | str],
     *,
@@ -912,10 +975,20 @@ def load_cases(
     """扫描多个用例目录，逐条按 schema 校验后返回可导出的用例集合。
 
     文件名兼容 `<feature>.json`、`<feature>.fromweb.json`、`<feature>.example.json`；
-    文件顶层有合法 `feature` 字段时以它为准。坏文件（读不出/顶层结构非法）计数
-    后跳过，单条非法用例记 error 后跳过——一个坏文件不该让整批导出失明，但也
-    不允许静默：调用方必须把计数打印出来。用例按 (feature, id) 去重，先扫描到
-    的胜出（目录顺序、文件名排序决定），与评测侧汇总工具同口径。
+    文件顶层有合法 `feature` 字段时以它为准（**先读取、后按功能筛选**：同名
+    文件顶层声明另一功能时以声明为准，读取前按文件名提前跳过会让这种文件
+    永远进不了扫描结果）。坏文件（读不出/顶层结构非法）计数后跳过，单条非法
+    用例记 error 后跳过——一个坏文件不该让整批导出失明，但也不允许静默：调用
+    方必须把计数打印出来。用例按 (feature, id) 去重，先扫描到的胜出（目录顺序、
+    文件名排序决定），与评测侧汇总工具同口径。
+    回归：`tests/test_export_training_common.py` 的
+    `test_reads_supported_filenames_and_counts_bad`（夹具文件名与顶层声明不同）。
+
+    每个文件只读一次字节，解码、解析与 `source_files[].sha256` 都取自同一份
+    字节：recorder 会原子替换用户用例文件，分两次读会让导出记录来自旧文件而
+    摘要来自新文件，`data_sha256` 无法识别这种来源错配。
+    回归：`tests/test_export_training_common.py` 的
+    `test_source_digest_and_parse_share_one_read`。
     """
     wanted = set(features) if features is not None else set(FEATURES)
     library = CaseLibrary()
@@ -929,12 +1002,17 @@ def load_cases(
         for path in sorted(base.glob("*.json")):
             if _is_manifest_file(path):
                 continue
-            feature = _feature_from_filename(path)
-            if feature is not None and feature not in wanted:
+            # 本次实际尝试读入的文件：导出写盘前据此拒绝「输出覆盖输入」
+            library.read_files.append(path)
+            try:
+                raw_bytes = path.read_bytes()
+            except OSError as error:
+                library.bad_files += 1
+                library.error_lines.append(f"坏文件 {path.name}：{error}")
                 continue
             try:
-                payload = json.loads(path.read_text(encoding="utf-8-sig"))
-            except (json.JSONDecodeError, UnicodeDecodeError, OSError) as error:
+                payload = json.loads(raw_bytes.decode("utf-8-sig"))
+            except (json.JSONDecodeError, UnicodeDecodeError) as error:
                 library.bad_files += 1
                 library.error_lines.append(f"坏文件 {path.name}：{error}")
                 continue
@@ -946,6 +1024,7 @@ def load_cases(
                     f"坏文件 {path.name}：顶层缺 cases 数组"
                 )
                 continue
+            feature = _feature_from_filename(path)
             declared = payload.get("feature")
             if isinstance(declared, str) and declared in FEATURES:
                 feature = declared
@@ -959,22 +1038,30 @@ def load_cases(
                 continue
             raw_cases = [entry for entry in payload["cases"] if isinstance(entry, dict)]
             non_object = len(payload["cases"]) - len(raw_cases)
-            models, errors = bench_store.parse_cases_with_errors(feature, raw_cases)
-            for line in errors:
-                library.case_errors += 1
-                library.error_lines.append(f"{path.name}：{line}")
+            # 逐条校验与 store.parse_cases_with_errors 同一模型口径；诊断文本
+            # 走本模块的脱敏格式（store 的错误串会把未校验 id 与整条输入拼进去）。
+            # 模型映射直接复用 store 的私有字典：公开入口只有把错误文本拼成
+            # 字符串的版本，另建一份 feature→模型映射会有两处漂移风险。
+            model = bench_store._CASE_MODELS[feature]
+            models: list[BaseCase] = []
+            file_errors = 0
+            for index, entry in enumerate(raw_cases):
+                try:
+                    models.append(model.model_validate(entry))
+                except ValidationError as error:
+                    file_errors += 1
+                    library.error_lines.append(
+                        _case_validation_error_line(path.name, index, error)
+                    )
+            library.case_errors += file_errors
             if non_object:
                 library.case_errors += non_object
                 library.error_lines.append(
                     f"{path.name}：{non_object} 条用例不是对象，已跳过"
                 )
             valid = [case for case in models if isinstance(case, BaseCase)]
-            try:
-                digest = sha256_file(path)
-            except OSError as error:
-                library.bad_files += 1
-                library.error_lines.append(f"坏文件 {path.name}：{error}")
-                continue
+            # 解析与摘要共用本次读取的字节（不二次读盘）
+            digest = sha256_bytes(raw_bytes)
             fingerprint = case_fingerprint(valid) if valid else ""
             case_file = CaseFile(
                 path=path,
@@ -982,7 +1069,7 @@ def load_cases(
                 sha256=digest,
                 raw_cases=len(payload["cases"]),
                 valid_cases=len(valid),
-                errors=len(errors) + non_object,
+                errors=file_errors + non_object,
                 fingerprint=fingerprint,
             )
             library.files.append(case_file)

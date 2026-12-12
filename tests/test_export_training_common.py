@@ -354,7 +354,10 @@ class TestLoadCases:
             },
         )
         _write_json(
-            cases_dir / "merge.example.json",
+            # 文件名（classify）与顶层声明（merge）不同：顶层 feature 优先。
+            # 读取前按文件名提前跳过会让这种文件永远进不了扫描结果，夹具必须
+            # 让两个来源不同才能验证优先级。
+            cases_dir / "classify.json",
             {
                 "feature": "merge",
                 "cases": [
@@ -381,8 +384,12 @@ class TestLoadCases:
         assert library.bad_files == 1
         assert library.case_errors == 1
         assert any("expected" in line for line in library.error_lines)
-        # 文件自带 feature 优先于文件名；文件摘要进 manifest
+        # 文件名（classify）与顶层声明（merge）不同：以顶层 feature 为准
         assert by_id["m1"].feature == "merge"
+        merge_only = common.load_cases([cases_dir], features=("merge",))
+        assert {item.case.id for item in merge_only.cases} == {"m1"}
+        classify_only = common.load_cases([cases_dir], features=("classify",))
+        assert classify_only.cases == []  # 声明为 merge 的文件不进 classify 扫描
         assert library.files
         assert all(item.sha256 for item in library.files)
         # 手写用例没有戳记：派生文件指纹用于 manifest 清单
@@ -431,6 +438,88 @@ class TestLoadCases:
         library = common.load_cases([cases_dir], features=("classify",))
         assert library.total == 0
         assert library.bad_files == 0
+
+    def test_source_digest_and_parse_share_one_read(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 回归位：recorder 会原子替换用户用例文件；解析与 sha256 若分两次读盘，
+        # 会出现「记录来自旧文件、摘要来自新文件」的来源错配，data_sha256 识别
+        # 不了。断言每个文件只读一次字节（解码/解析/摘要共用）。
+        cases_dir = tmp_path / "cases"
+        case_path = cases_dir / "dedup.json"
+        _write_json(
+            case_path,
+            {
+                "feature": "dedup",
+                "cases": [
+                    {
+                        "id": "d1",
+                        "items": [{"msg_id": "a", "content": "甲"}],
+                        "query": {"msg_id": "b", "content": "乙"},
+                        "expected": {"same": False},
+                    }
+                ],
+            },
+        )
+        original = case_path.read_bytes()
+        reads: list[str] = []
+        real_read_bytes = Path.read_bytes
+        real_read_text = Path.read_text
+
+        def counting_read_bytes(self: Path) -> bytes:
+            if self == case_path:
+                reads.append("bytes")
+            return real_read_bytes(self)
+
+        def counting_read_text(
+            self: Path, *args: object, **kwargs: object
+        ) -> str:
+            if self == case_path:
+                reads.append("text")
+            return real_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
+        monkeypatch.setattr(Path, "read_text", counting_read_text)
+        library = common.load_cases([cases_dir])
+        assert reads == ["bytes"]  # 一次读字节：解析与来源摘要同源
+        assert library.files[0].sha256 == common.sha256_bytes(original)
+
+    def test_error_diagnostics_hide_unvalidated_case_id(
+        self, tmp_path: Path
+    ) -> None:
+        # 回归位：非法用例的诊断只保留文件名/下标/字段路径/错误类型；把原始
+        # id 或整条输入（含正文）在 PII 自检之前打印就是泄漏出口。
+        cases_dir = tmp_path / "cases"
+        _write_json(
+            cases_dir / "dedup.json",
+            {
+                "feature": "dedup",
+                "cases": [
+                    {
+                        "id": "13800138000",  # 未校验的 id：不得出现在诊断里
+                        "items": [{"msg_id": "a", "content": "私密正文"}],
+                        "query": {"msg_id": "b", "content": "乙"},
+                        # 缺 expected → 校验失败
+                    },
+                    {
+                        "id": "ok",
+                        "items": [{"msg_id": "a", "content": "甲"}],
+                        "query": {"msg_id": "b", "content": "乙"},
+                        "expected": {"same": False},
+                    },
+                ],
+            },
+        )
+        library = common.load_cases([cases_dir])
+        assert library.case_errors == 1
+        assert len(library.error_lines) == 1
+        line = library.error_lines[0]
+        assert "dedup.json" in line
+        assert "用例下标 0" in line
+        assert "expected" in line
+        assert "missing" in line
+        assert "13800138000" not in line
+        assert "私密正文" not in line
 
 
 class TestAtomicWrite:
@@ -563,6 +652,37 @@ class TestPairedCommit:
         kept = new_manifest_tmp[0]
         assert kept in message
         assert Path(kept).exists()
+
+
+    def test_output_overlapping_input_rejected(self, tmp_path: Path) -> None:
+        # 回归位：数据或 manifest 目标与本次读入的输入文件重合时，必须在暂存
+        # /替换前拒绝——否则训练记录覆盖源用例，下一次导出读不到原始数据。
+        # 独立输出文件仍允许覆盖（幂等重导）。
+        input_file = tmp_path / "cases" / "dedup.json"
+        input_file.parent.mkdir(parents=True)
+        original = b'{"feature": "dedup"}\n'
+        input_file.write_bytes(original)
+        with pytest.raises(common.OutputLocationError, match="重合"):
+            common.write_export_pair(
+                input_file,
+                [{"a": 1}],
+                self._manifest(),
+                inputs=[input_file],
+            )
+        assert input_file.read_bytes() == original
+        output = tmp_path / "out" / "records.jsonl"
+        with pytest.raises(common.OutputLocationError, match="重合"):
+            common.write_export_pair(
+                output,
+                [{"a": 1}],
+                self._manifest(),
+                inputs=[common.manifest_path(output)],
+            )
+        assert not output.exists()
+        assert not common.manifest_path(output).exists()
+        # 独立输出文件不受影响：允许覆盖既有训练产物
+        common.write_export_pair(output, [{"a": 1}], self._manifest())
+        assert output.exists()
 
 
 class TestOutputLocation:
