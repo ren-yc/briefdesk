@@ -257,25 +257,104 @@ def test_main_mixed_unreadable_warns(
 
 
 def test_aggregate_files_skips_structurally_bad_file(tmp_path: Path) -> None:
-    # 合法 JSON 但非对象：既有汇总函数在 entry.get 处抛 AttributeError，
-    # 报告层必须逐文件隔离，不能整轮崩溃
+    # 合法 JSON 但非对象：报告层显式结构校验必须整份文件计失败
     bad = tmp_path / "shadow-20260101.jsonl"
     bad.write_text("[]\n", encoding="utf-8")
     good = _write_shadow(tmp_path / "shadow-20260102.jsonl", [_row()])
     report = aggregate_files([bad, good])
     assert len(report["files"]) == 1
     assert report["failed_files"][0]["file"] == "shadow-20260101.jsonl"
-    assert "AttributeError" in report["failed_files"][0]["error"]
+    assert "行不是 JSON 对象" in report["failed_files"][0]["error"]
     assert report["totals"]["messages"]["total"] == 1
+
+
+def test_silent_structure_errors_are_rejected(tmp_path: Path) -> None:
+    """静默折算回归：坏行不能被当成「0 条」或「已覆盖」混进统计。"""
+    # 非 JSON 行：旧汇总器静默跳过，该文件看起来是 0 条
+    not_json = tmp_path / "shadow-20260101.jsonl"
+    not_json.write_text("not json\n", encoding="utf-8")
+    # 粒度字段给列表：`or {}` 把它吞成 0，旧逻辑不报错
+    bad_granularity = tmp_path / "shadow-20260102.jsonl"
+    bad_granularity.write_text(
+        json.dumps(
+            {
+                "sysc": [],
+                "parser": [],
+                "missing_in_parser": [],
+                "extra_in_parser": [],
+                "hints": [],
+                "granularity": {"sysc": [], "parser": {"date": 0, "minute": 0}},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # 字符串 "false" 被当真值会算成已覆盖（覆盖率虚高到 100%）
+    bad_resolved = tmp_path / "shadow-20260103.jsonl"
+    bad_resolved.write_text(
+        json.dumps(
+            {
+                "sysc": ["start|2026-05-01"],
+                "parser": [],
+                "missing_in_parser": ["start|2026-05-01"],
+                "extra_in_parser": [],
+                "hints": [
+                    {"kind": "strong", "pattern_id": 1, "resolved": "false"}
+                ],
+                "granularity": {
+                    "sysc": {"date": 1, "minute": 0},
+                    "parser": {"date": 0, "minute": 0},
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    good = _write_shadow(tmp_path / "shadow-20260104.jsonl", [_row()])
+    report = aggregate_files([not_json, bad_granularity, bad_resolved, good])
+    failed = {item["file"]: item["error"] for item in report["failed_files"]}
+    assert set(failed) == {
+        "shadow-20260101.jsonl",
+        "shadow-20260102.jsonl",
+        "shadow-20260103.jsonl",
+    }
+    assert "不是合法 JSON" in failed["shadow-20260101.jsonl"]
+    assert "granularity.sysc 应为对象" in failed["shadow-20260102.jsonl"]
+    assert "resolved 应为布尔" in failed["shadow-20260103.jsonl"]
+    # 有效文件照常计入，且没有被坏文件污染
+    assert report["totals"]["messages"]["total"] == 1
+    assert report["totals"]["hints"]["strong"] == 0
+
+
+def test_main_mixed_failed_files_listed_separately(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "shadow-20260101.jsonl").write_text("not json\n", encoding="utf-8")
+    (tmp_path / "shadow-20260102.jsonl").write_text("[]\n", encoding="utf-8")
+    _write_shadow(tmp_path / "shadow-20260103.jsonl", [_row()])
+    code = main(["--dir", str(tmp_path), "--json"])
+    captured = capsys.readouterr()
+    assert code == 0
+    payload = json.loads(captured.out)
+    assert [item["file"] for item in payload["failed_files"]] == [
+        "shadow-20260101.jsonl",
+        "shadow-20260102.jsonl",
+    ]
+    assert payload["totals"]["messages"]["total"] == 1
+    # 人读通道也在成功清单外单列失败文件
+    code = main(["--dir", str(tmp_path)])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "失败文件（读取/结构校验未过，已跳过）: 2 个" in out
 
 
 def test_main_all_structurally_bad_exit_two(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    (tmp_path / "shadow-20260101.jsonl").write_text("[]\n", encoding="utf-8")
+    (tmp_path / "shadow-20260101.jsonl").write_text("not json\n", encoding="utf-8")
     code = main(["--dir", str(tmp_path)])
     assert code == 2
-    assert "全部不可读" in capsys.readouterr().err
+    assert "全部不可读或结构非法" in capsys.readouterr().err
 
 
 def test_main_human_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -287,3 +366,22 @@ def test_main_human_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -
     out = capsys.readouterr().out
     assert "影子运行汇总" in out
     assert "消息级" in out and "线索级" in out and "值级粒度分布" in out
+
+
+def test_entry_streams_reconfigured_to_utf8(monkeypatch: pytest.MonkeyPatch) -> None:
+    """入口入口必须把 stdout/stderr 重配为 UTF-8（CI cp1252 下打印中文不崩）。"""
+    import scripts.shadow_report as module
+
+    class _Stream:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, str]] = []
+
+        def reconfigure(self, **kwargs: str) -> None:
+            self.calls.append(kwargs)
+
+    out, err = _Stream(), _Stream()
+    monkeypatch.setattr(module.sys, "stdout", out)
+    monkeypatch.setattr(module.sys, "stderr", err)
+    module._reconfigure_streams()
+    assert out.calls == [{"encoding": "utf-8", "errors": "replace"}]
+    assert err.calls == [{"encoding": "utf-8", "errors": "replace"}]

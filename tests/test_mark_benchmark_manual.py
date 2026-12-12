@@ -753,6 +753,72 @@ def test_batch_write_failure_rolls_back(
     assert not (manual_dir / "classify.json").exists()
     assert not (manual_dir / "dedup.json").exists()
     assert not (manual_dir / "annotations.log").exists()
+    # 回滚成功时恢复包应清理，不在用户数据目录堆垃圾
+    assert not list(manual_dir.glob(".rollback-*"))
+
+
+# ── 输出目标与源文件是同一实体（别名）──
+
+
+def test_manual_target_aliases_source_hardlink(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """源 fromweb 与人工核对集输出是同一实体时必须整批拒绝。
+
+    反例：源文件与输出目标做硬链接（或源文件是指向输出目标的符号链接）——
+    目录检查全过、输出目标自身不是链接，替换输出后从源路径读到的字节被一起
+    改写，「源文件字节不变」承诺失效。硬链接在 Windows 上无需额外权限，能
+    稳定覆盖同一实体判定。
+    """
+    cases = tmp_path / "cases"
+    source = _write_fromweb(cases, "classify", [_classify_case()])
+    manual_dir = tmp_path / "data" / "manual"
+    manual_dir.mkdir(parents=True)
+    target = manual_dir / "classify.json"
+    try:
+        os.link(source, target)  # 目标与源是同一实体（硬链接）
+    except OSError:  # pragma: no cover — 跨卷等受限环境
+        pytest.skip("当前环境不允许创建硬链接")
+    before = _sha256(source)
+    code = main(
+        _approve_argv(cases, manual_dir, _ids_file(tmp_path, ["case-cls-1"]))
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "同一实体" in err
+    # 源文件（与目标同实体）字节未变
+    assert _sha256(source) == before
+    assert _sha256(target) == before
+
+
+def test_manual_target_aliases_source_symlink(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """符号链接别名形态：cases/classify.fromweb.json → manual/classify.json。"""
+    cases = tmp_path / "cases"
+    cases.mkdir(parents=True)
+    manual_dir = tmp_path / "data" / "manual"
+    manual_dir.mkdir(parents=True)
+    target = manual_dir / "classify.json"
+    payload = json.dumps(
+        {"feature": "classify", "cases": [_classify_case()]},
+        ensure_ascii=False,
+        indent=2,
+    )
+    target.write_text(payload, encoding="utf-8")
+    source = cases / "classify.fromweb.json"
+    try:
+        os.symlink(target, source)
+    except (OSError, NotImplementedError):  # pragma: no cover — 权限受限平台
+        pytest.skip("当前平台不允许创建符号链接")
+    before = _sha256(target)
+    code = main(
+        _approve_argv(cases, manual_dir, _ids_file(tmp_path, ["case-cls-1"]))
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "同一实体" in err
+    assert _sha256(target) == before
 
 
 # ── dry-run 内容 ──
@@ -914,6 +980,8 @@ def test_rollback_failure_is_reported(
         == 0
     )
     capsys.readouterr()
+    manual_before = (manual_dir / "classify.json").read_bytes()
+    audit_before = (manual_dir / "annotations.log").read_bytes()
 
     real_replace = os.replace
     calls = {"count": 0}
@@ -938,4 +1006,66 @@ def test_rollback_failure_is_reported(
     assert code == 2
     # 回滚失败不能宣称已回滚：必须点名残留目标
     assert "回滚未完成" in err
+    assert "已回滚本次写入" not in err
     assert "classify.json" in err
+    # 恢复材料必须已落盘：旧内容 + manifest，且错误信息给出路径
+    recovery_dirs = list(manual_dir.glob(".rollback-*"))
+    assert len(recovery_dirs) == 1
+    recovery_dir = recovery_dirs[0]
+    assert str(recovery_dir) in err
+    assert "恢复材料" in err
+    manifest = json.loads((recovery_dir / "manifest.json").read_text(encoding="utf-8"))
+    entries = manifest["targets"]
+    target_entry = next(
+        item for item in entries if Path(item["target"]).name == "classify.json"
+    )
+    backup_path = recovery_dir / target_entry["backup"]
+    assert backup_path.read_bytes() == manual_before
+    # 待提交的新内容也留在恢复包里（finally 删暂存文件后仍能核对「本来要写什么」）
+    pending_path = recovery_dir / target_entry["pending"]
+    pending_payload = json.loads(pending_path.read_text(encoding="utf-8"))
+    assert [case["id"] for case in pending_payload["cases"]] == ["case-a", "case-b"]
+    audit_entry = next(
+        item for item in entries if Path(item["target"]).name == "annotations.log"
+    )
+    pending_audit = (recovery_dir / audit_entry["pending"]).read_text(encoding="utf-8")
+    assert "case-b" in pending_audit
+    # 数据文件处于「已替换但未恢复」状态；审计从未替换成功、保持旧内容
+    manual_after = json.loads((manual_dir / "classify.json").read_text(encoding="utf-8"))
+    assert [case["id"] for case in manual_after["cases"]] == ["case-a", "case-b"]
+    assert (manual_dir / "annotations.log").read_bytes() == audit_before
+
+
+def test_successful_commit_removes_recovery_material(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])
+    manual_dir = tmp_path / "data" / "manual"
+    assert (
+        main(_approve_argv(cases, manual_dir, _ids_file(tmp_path, ["case-cls-1"])))
+        == 0
+    )
+    capsys.readouterr()
+    assert (manual_dir / "classify.json").exists()
+    # 成功收尾后不残留恢复包
+    assert not list(manual_dir.glob(".rollback-*"))
+
+
+def test_entry_streams_reconfigured_to_utf8(monkeypatch: pytest.MonkeyPatch) -> None:
+    """入口入口必须把 stdout/stderr 重配为 UTF-8（CI cp1252 下打印中文不崩）。"""
+    import scripts.mark_benchmark_manual as module
+
+    class _Stream:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, str]] = []
+
+        def reconfigure(self, **kwargs: str) -> None:
+            self.calls.append(kwargs)
+
+    out, err = _Stream(), _Stream()
+    monkeypatch.setattr(module.sys, "stdout", out)
+    monkeypatch.setattr(module.sys, "stderr", err)
+    module._reconfigure_streams()
+    assert out.calls == [{"encoding": "utf-8", "errors": "replace"}]
+    assert err.calls == [{"encoding": "utf-8", "errors": "replace"}]

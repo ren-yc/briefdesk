@@ -116,6 +116,66 @@ def test_select_threshold_config_value_survives_float_floor() -> None:
         assert picked["config_metrics"]["tpr"] >= target
 
 
+def test_select_threshold_highest_feasible_exact_rational() -> None:
+    """目标×样本数落在整数边界时的最优性回归。
+
+    225 个正样本、目标 0.28：精确十进制乘积是 63（TPR=63/225=0.28），按二进制
+    浮点算会得到 63.00000000000001 → 向上取整 64，推荐阈值被无谓压到 161/225；
+    真正最高可行阈值是 162/225=0.72（63/225 恰好达标，再高一条就不达标）。
+    """
+    positives = [i / 225 for i in range(225)]
+    chosen = select_threshold(positives, [0.5], 0.28)
+    assert chosen is not None
+    assert chosen["threshold"] == pytest.approx(162 / 225)
+    assert chosen["tpr"] >= 0.28
+    # 最优性：任何更高观测阈值都不再满足约束
+    higher = [value for value in positives if value > chosen["threshold"]]
+    assert higher
+    for candidate in higher:
+        assert metrics_at_threshold(positives, [0.5], candidate)["tpr"] < 0.28
+
+
+def test_select_threshold_negative_config_is_disabled() -> None:
+    """负阈值在生产侧等于「预筛关闭」，必须显式标注而非当作已启用门限。"""
+    positives = [-0.5, -0.4]
+    negatives = [-0.9]
+    chosen = select_threshold(positives, negatives, 1.0)
+    assert chosen is not None
+    assert chosen["threshold"] < 0
+    assert chosen["config_value"] < 0
+    assert chosen["config_enabled"] is False
+
+
+def test_main_negative_recommendation_marked_disabled(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write_truth(
+        tmp_path,
+        [
+            _row(1, -0.5, True),
+            _row(2, -0.4, True),
+            _row(3, -0.9, False),
+        ],
+    )
+    code = main(
+        [
+            "--telemetry-dir",
+            str(tmp_path),
+            "--min-positives",
+            "1",
+            "--min-negatives",
+            "1",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "推荐阈值为负" in out
+    assert "MERGE_PREFILTER_THRESHOLD < 0" in out
+    assert "保持关闭" in out
+    # 不得把理论派生指标说成已启用门限的实际指标：指标行本身也要标注
+    assert "数据侧理论指标（生产预筛关闭，不生效）" in out
+
+
 def test_select_threshold_handles_empty_positives() -> None:
     assert select_threshold([], [0.5], 0.995) is None
 
@@ -156,8 +216,10 @@ def test_load_truth_rows_dedupes_boot_seq(tmp_path: Path) -> None:
     second = _write_truth(
         tmp_path,
         [
-            _row(1, 0.9, True),  # 同 boot/seq：跨文件重复
-            _row(3, 0.8, True, boot="boot0002"),  # 不同 boot：另一批次，保留
+            _row(1, 0.9, True),  # 同 boot/seq：跨文件重复，必须去掉
+            # 不同 boot、**相同 seq**：重启后 seq 复用，必须保留（去重键是
+            # (boot, seq) 二元组，只按 seq 去重会把另一进程的样本误删）
+            _row(1, 0.8, True, boot="boot0002"),
         ],
         name="cosine_truth-20260102.jsonl",
     )
@@ -304,6 +366,7 @@ def test_main_json_recommendation_satisfies_tpr(
     # 抄写值向下取整且仍满足目标（配置里只能填十进制短小数）
     assert recommended["config_value"] <= recommended["threshold"]
     assert recommended["config_metrics"]["tpr"] >= 0.995
+    assert recommended["config_enabled"] is True
     # JSON 里的替代目标三档齐全
     assert [item["target_tpr"] for item in report["alternatives"]] == [
         0.99,
@@ -336,3 +399,22 @@ def test_main_human_report_mentions_no_config_write(
     # 安全承诺写进报告本身：不写配置、阈值需人工确认
     assert "不写配置" in captured.out
     assert "MERGE_PREFILTER_THRESHOLD" in captured.out
+
+
+def test_entry_streams_reconfigured_to_utf8(monkeypatch: pytest.MonkeyPatch) -> None:
+    """入口入口必须把 stdout/stderr 重配为 UTF-8（CI cp1252 下打印中文不崩）。"""
+    import scripts.calibrate_merge_prefilter as module
+
+    class _Stream:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, str]] = []
+
+        def reconfigure(self, **kwargs: str) -> None:
+            self.calls.append(kwargs)
+
+    out, err = _Stream(), _Stream()
+    monkeypatch.setattr(module.sys, "stdout", out)
+    monkeypatch.setattr(module.sys, "stderr", err)
+    module._reconfigure_streams()
+    assert out.calls == [{"encoding": "utf-8", "errors": "replace"}]
+    assert err.calls == [{"encoding": "utf-8", "errors": "replace"}]

@@ -132,33 +132,48 @@ def _config_value(
         scaled -= 1
 
 
+def _required_passes(n_pos: int, target_tpr: float) -> int | None:
+    """满足 TPR ≥ target 的最少放行真阳性条数；不可行返回 None。
+
+    目标是「比例」而样本数是整数：`target * n` 直接按二进制浮点算会在整数边界
+    上偏一位（如 0.28 * 225 = 63.00000000000001 → 向上取整成 64，白丢一条
+    放行名额，推荐阈值因此低于真正的最高可行值）。这里用十进制字符串构造
+    `Fraction` 做精确乘积再向上取整，然后用实测浮点比例向下校正：某一档若
+    「再少放行一条」仍然达标就继续收紧，保证推荐的是**最高可行阈值**。
+    """
+    from fractions import Fraction
+
+    if n_pos <= 0:
+        return None
+    exact = Fraction(str(target_tpr)) * n_pos
+    need = max(1, math.ceil(exact))
+    while need > 1 and (need - 1) / n_pos >= target_tpr:
+        need -= 1
+    while need <= n_pos and need / n_pos < target_tpr:
+        need += 1
+    return need if need <= n_pos else None
+
+
 def select_threshold(
     positives: list[float], negatives: list[float], target_tpr: float
 ) -> dict[str, Any] | None:
     """TPR ≥ target_tpr 约束下取最高阈值（安全下限）；无可行阈值返回 None。
 
     推导：放行判定是「余弦 ≥ t」，TPR(t) = #{pos ≥ t} / n。要让 t 最高而又
-    满足 TPR ≥ target，放行真阳性的条数最少要 `ceil(target * n)`（取整后仍
-    满足约束的最小放行数），对应阈值就是正样本降序的第 need 个值。同分并列时
-    实际 TPR 可能略高于目标——这是数据本身的粒度，不是算错；无法用更高阈值
-    再满足约束了，故取到的是精确的安全下限。
-
-    不引入任何取整容差：容差会让「目标 × 样本数」恰在整数边界附近时少放行
-    一条，实际 TPR 严格低于目标（例如 200 条正样本、目标 0.995 的目标值因浮点
-    表示略大于 199/200）。循环里的比例比较是对浮点边界的最终兜底。
+    满足 TPR ≥ target，放行真阳性的条数最少要 `ceil(target * n)`（精确十进制
+    乘积后取整，见 `_required_passes`），对应阈值就是正样本降序的第 need 个值。
+    同分并列时实际 TPR 可能略高于目标——这是数据本身的粒度，不是算错；无法用
+    更高观测值再满足约束了，故取到的是**最高可行阈值**（最优性由回归
+    `test_select_threshold_highest_feasible` 钉住）。
 
     结果同时带 `config_value`（可直接抄进配置的十进制短值）与 `config_metrics`
     （该抄写值下的实测指标）：抄写值 ≤ 精确阈值且实测 TPR 达标，故抄写不会让
-    安全约束失效。target_tpr 限定在 (0, 1]：0 会让「最高阈值」失去意义，由
-    CLI 层校验拒绝。
+    安全约束失效。负阈值意味着生产配置语义是「预筛关闭」，结果用
+    `config_enabled=False` 标注，报告层不得把它当作已启用的门限。
     """
     n_pos = len(positives)
-    if n_pos == 0:
-        return None
-    need = max(1, math.ceil(target_tpr * n_pos))
-    while need <= n_pos and need / n_pos < target_tpr:
-        need += 1
-    if need > n_pos:
+    need = _required_passes(n_pos, target_tpr)
+    if need is None:
         return None
     ordered = sorted(positives, reverse=True)
     threshold = ordered[need - 1]
@@ -169,6 +184,8 @@ def select_threshold(
     )
     result["config_value"] = config_value
     result["config_metrics"] = config_metrics
+    # 生产侧 `MERGE_PREFILTER_THRESHOLD >= 0` 才启用预筛；负值只是「保持关闭」。
+    result["config_enabled"] = config_value >= 0.0
     return result
 
 
@@ -314,8 +331,9 @@ def build_report(
         "notes": [
             "只读：本脚本不写配置、不自动改 MERGE_PREFILTER_THRESHOLD，确认后手工写入启动配置。",
             "放行语义 = 余弦 ≥ 阈值（生产在 cos < 阈值 时直接判不合并、不经 AI）。",
-            "推荐值是安全下限：在 TPR ≥ 目标 的约束下取最高阈值；同分并列时实际 TPR 可略高于目标。",
-            "配置抄写值（config_value）向下取整到四位小数，保证抄写后 TPR 不跌破目标。",
+            "推荐值是最高可行阈值：在 TPR ≥ 目标 的约束下取最高阈值；同分并列时实际 TPR 可略高于目标。",
+            "配置抄写值（config_value）经实测 TPR 校正，保证抄写后 TPR 不跌破目标。",
+            "生产侧只有 MERGE_PREFILTER_THRESHOLD ≥ 0 才启用预筛；推荐值为负表示「保持关闭」，此时报告里的 FPR/放行占比只是数据侧理论值，不是已启用门限的实际指标。",
         ],
     }
     recommended = select_threshold(positives, negatives, target_tpr)
@@ -327,6 +345,9 @@ def build_report(
                 "target_tpr": target,
                 "threshold": chosen["threshold"] if chosen is not None else None,
                 "config_value": chosen["config_value"] if chosen is not None else None,
+                "config_enabled": (
+                    chosen["config_enabled"] if chosen is not None else None
+                ),
             }
         )
     return report
@@ -383,22 +404,34 @@ def format_report(report: dict[str, Any]) -> str:
         )
     else:
         config_metrics = recommended["config_metrics"]
-        lines.append(
-            "推荐阈值（TPR ≥ "
-            f"{recommended['target_tpr']:.3%} 约束下取最高，安全下限）: "
-            f"{recommended['config_value']:.4f}（可直接抄进配置；"
-            f"精确下限 {recommended['threshold']:.6g}）"
+        metrics_label = (
+            "抄写值实际指标"
+            if recommended["config_enabled"]
+            else "数据侧理论指标（生产预筛关闭，不生效）"
         )
         lines.append(
-            f"  抄写值实际 TPR={_fmt(config_metrics['tpr'])}"
+            "推荐阈值（TPR ≥ "
+            f"{recommended['target_tpr']:.3%} 约束下取最高可行，安全下限）: "
+            f"{recommended['config_value']:.4f}（可直接抄进配置；"
+            f"精确值 {recommended['threshold']:.6g}）"
+        )
+        lines.append(
+            f"  {metrics_label}: TPR={_fmt(config_metrics['tpr'])}"
             f"（SAME 放行 {config_metrics['tp']}/{samples['same_true']}）；"
             f"FPR={_fmt(config_metrics['fpr'])}；"
             f"精确率={_fmt(config_metrics['precision'])}；"
             f"放行占比={_fmt(config_metrics['pass_rate'])}"
         )
+        if not recommended["config_enabled"]:
+            lines.append(
+                "  ⚠ 推荐阈值为负：生产侧 `MERGE_PREFILTER_THRESHOLD < 0` 表示预筛关闭"
+                "（阈值必须 ≥ 0 才启用），应保持关闭并继续积累样本；上面的 FPR/精确率/"
+                "放行占比是数据侧理论值，不是已启用门限的实际指标。"
+            )
         lines.append("三档目标对照: " + "；".join(
             f"TPR≥{item['target_tpr']:.3%} → 阈值 "
             + ("—" if item["config_value"] is None else f"{item['config_value']:.4f}")
+            + ("（关闭）" if item.get("config_enabled") is False else "")
             for item in report["alternatives"]
         ))
     lines.append("")
@@ -411,7 +444,19 @@ def _truth_files(telemetry_dir: Path) -> list[Path]:
     return sorted(telemetry_dir.glob("cosine_truth-*.jsonl"))
 
 
+def _reconfigure_streams() -> None:
+    """入口统一 UTF-8：避免中文/⚠ 在 GBK 管道（重定向）下输出崩溃。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _reconfigure_streams()
     from briefdesk import telemetry
 
     parser = argparse.ArgumentParser(

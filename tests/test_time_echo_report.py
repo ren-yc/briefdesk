@@ -261,3 +261,22 @@ def test_format_report_no_echo_denominator_zero(tmp_path: Path) -> None:
     text = format_report(report)
     assert "未发现回声点" in text
     assert "—" in text
+
+
+def test_entry_streams_reconfigured_to_utf8(monkeypatch: pytest.MonkeyPatch) -> None:
+    """入口入口必须把 stdout/stderr 重配为 UTF-8（CI cp1252 下打印中文不崩）。"""
+    import scripts.time_echo_report as module
+
+    class _Stream:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, str]] = []
+
+        def reconfigure(self, **kwargs: str) -> None:
+            self.calls.append(kwargs)
+
+    out, err = _Stream(), _Stream()
+    monkeypatch.setattr(module.sys, "stdout", out)
+    monkeypatch.setattr(module.sys, "stderr", err)
+    module._reconfigure_streams()
+    assert out.calls == [{"encoding": "utf-8", "errors": "replace"}]
+    assert err.calls == [{"encoding": "utf-8", "errors": "replace"}]

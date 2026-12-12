@@ -277,7 +277,19 @@ def build_report(dirs: list[Path], files: list[Path]) -> dict[str, Any]:
     }
 
 
+def _reconfigure_streams() -> None:
+    """入口统一 UTF-8：避免中文在 GBK 管道（重定向）下输出崩溃。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _reconfigure_streams()
     parser = argparse.ArgumentParser(
         description="classify 用例 time 回声点报告（只读；不改期望值）",
     )

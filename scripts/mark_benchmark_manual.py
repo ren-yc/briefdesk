@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -61,10 +62,16 @@ class SafetyError(Exception):
 class WriteBatchError(Exception):
     """批量写入失败；rollback_failed 列出回滚未完成的目标（可能残留新内容）。"""
 
-    def __init__(self, cause: OSError, rollback_failed: list[Path]) -> None:
+    def __init__(
+        self,
+        cause: OSError,
+        rollback_failed: list[Path],
+        recovery_dir: Path | None = None,
+    ) -> None:
         super().__init__(str(cause))
         self.cause = cause
         self.rollback_failed = rollback_failed
+        self.recovery_dir = recovery_dir
 
 
 # ── 路径安全 ──
@@ -95,16 +102,32 @@ def ensure_outside_repo(path: Path, label: str) -> None:
         raise SafetyError(f"{label}落在仓库工作区内，拒绝写入：{path}")
 
 
-def _same_path(left: Path, right: Path) -> bool:
-    """两个路径是否指向同一位置（解析符号链接；存在时再比 inode/文件）。"""
+def _same_entity(left: Path, right: Path) -> bool:
+    """两个路径是否指向同一实体（解析符号链接 + 设备号/inode 兜底）。
+
+    只比较路径字符串/目录归属不够：`cases/classify.fromweb.json` 可以是指向
+    `manual/classify.json` 的符号链接——目录检查通过、输出目标自身也不是链接，
+    但替换 manual 文件会改变源用例文件被读取到的字节。必须按文件实体判定。
+    """
     try:
         if left.resolve() == right.resolve():
             return True
     except OSError:
         pass
     try:
-        return left.exists() and right.exists() and left.samefile(right)
+        if left.exists() and right.exists():
+            left_stat = left.stat()
+            right_stat = right.stat()
+            if (left_stat.st_dev, left_stat.st_ino) == (
+                right_stat.st_dev,
+                right_stat.st_ino,
+            ):
+                return True
     except OSError:
+        pass
+    try:
+        return left.samefile(right)
+    except (OSError, NotImplementedError):
         return False
 
 
@@ -144,6 +167,34 @@ def _ensure_manual_dir_safe(manual_dir: Path, cases_dir: Path) -> None:
             f"人工核对集目录不能与候选目录重合或嵌套，拒绝写入：{manual_dir}"
         )
     _ensure_within_data_root(manual_dir, "人工核对集目录")
+
+
+def _source_paths(cases_dir: Path) -> list[Path]:
+    """候选源文件列表（存在或是链接即纳入：坏文件同样可能被别名覆盖）。"""
+    paths: list[Path] = []
+    for feature in _FEATURES:
+        path = cases_dir / f"{feature}.fromweb.json"
+        if path.exists() or path.is_symlink():
+            paths.append(path)
+    return paths
+
+
+def _ensure_targets_not_source_aliases(
+    targets: list[Path], source_paths: list[Path]
+) -> None:
+    """输出目标与任一源用例文件不得是同一实体（符号链接/硬链接/路径别名）。
+
+    反例：`cases/classify.fromweb.json` 是指向 `manual/classify.json` 的符号
+    链接——目录检查全过、输出目标自身也不是链接，但替换 manual 文件后，从
+    fromweb 路径读到的字节一起被改了（源文件字节不变的承诺失效）。
+    """
+    for target in targets:
+        for source in source_paths:
+            if _same_entity(target, source):
+                raise SafetyError(
+                    "输出目标与源用例文件是同一实体（符号链接/硬链接/路径别名），"
+                    f"拒绝写入：{target} ↔ {source}"
+                )
 
 
 # ── 候选读取（只读）──
@@ -484,13 +535,54 @@ def _restore_file(path: Path, previous: bytes | None) -> None:
     os.replace(tmp, path)
 
 
-def _commit_writes(staged: list[tuple[Path, Path, bytes | None]]) -> None:
+def _persist_recovery_material(
+    staged: list[tuple[Path, Path, bytes | None]], parent: Path
+) -> Path:
+    """替换前把旧内容与恢复清单持久化到用户数据目录（`.rollback-<随机>/`）。
+
+    回滚发生在进程内存里并不可靠：进程被终止、二次恢复失败或 finally 清掉
+    暂存文件后，旧内容就只存在于已消失的内存里。替换前先落一份恢复包，回滚
+    未完成时保留并让调用方把路径报给操作者，是「不谎称已回滚」的前提。
+    """
+    recovery_dir = Path(tempfile.mkdtemp(prefix=".rollback-", dir=parent))
+    manifest: list[dict[str, Any]] = []
+    for index, (path, tmp, previous) in enumerate(staged):
+        entry: dict[str, Any] = {
+            "target": str(path),
+            "backup": None,
+            "pending": None,
+        }
+        if previous is not None:
+            backup_name = f"{index:02d}-old-{path.name}"
+            (recovery_dir / backup_name).write_bytes(previous)
+            entry["backup"] = backup_name
+        # 待提交的新内容也留一份：替换失败时 finally 会删掉暂存文件，恢复包里
+        # 只有旧内容的话，操作者就看不到「本来要写什么」。
+        try:
+            pending_name = f"{index:02d}-new-{path.name}"
+            shutil.copyfile(tmp, recovery_dir / pending_name)
+            entry["pending"] = pending_name
+        except OSError:
+            pass  # 新内容复制失败不阻断旧内容恢复
+        manifest.append(entry)
+    (recovery_dir / "manifest.json").write_text(
+        json.dumps({"targets": manifest}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return recovery_dir
+
+
+def _commit_writes(
+    staged: list[tuple[Path, Path, bytes | None]], recovery_parent: Path
+) -> None:
     """逐个替换目标；任一替换失败回滚已替换文件，避免「写了一半」的状态。
 
-    回滚本身也可能失败（磁盘故障、目标被占用）：此时收集未恢复目标并抛
-    `WriteBatchError`，由调用方如实报告「回滚未完成」并列出残留内容——不能
+    替换前先把旧内容与恢复清单持久化；回滚成功才清理恢复包。回滚本身也可能
+    失败（磁盘故障、目标被占用）：此时保留恢复包、收集未恢复目标并抛
+    `WriteBatchError`，由调用方如实报告「回滚未完成」并给出恢复材料路径——不能
     无条件宣称已回滚。
     """
+    recovery_dir = _persist_recovery_material(staged, recovery_parent)
     committed: list[tuple[Path, bytes | None]] = []
     try:
         for path, tmp, previous in staged:
@@ -503,7 +595,13 @@ def _commit_writes(staged: list[tuple[Path, Path, bytes | None]]) -> None:
                 _restore_file(path, previous)
             except OSError:
                 rollback_failed.append(path)
-        raise WriteBatchError(cause, rollback_failed) from cause
+        if rollback_failed:
+            raise WriteBatchError(cause, rollback_failed, recovery_dir) from cause
+        shutil.rmtree(recovery_dir, ignore_errors=True)
+        raise WriteBatchError(cause, []) from cause
+    else:
+        # 成功收尾：恢复包没有价值，清掉避免在用户数据目录堆积
+        shutil.rmtree(recovery_dir, ignore_errors=True)
     finally:
         _discard_staged(staged)
 
@@ -532,7 +630,7 @@ def _ensure_review_sheet_safe(
     protected.append(manual_dir / _AUDIT_LOG_NAME)
     protected.extend(meta["path"] for meta in sources.values())
     for item in protected:
-        if _same_path(review_path, item):
+        if _same_entity(review_path, item):
             raise SafetyError(f"核对清单路径与受保护文件重合，拒绝写入：{item}")
 
 
@@ -589,7 +687,19 @@ def _print_inventory(
 # ── CLI ──
 
 
+def _reconfigure_streams() -> None:
+    """入口统一 UTF-8：避免中文/「—」在 GBK 管道（重定向）下输出崩溃。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _reconfigure_streams()
     from briefdesk import paths
     from briefdesk.plugins.benchmark.schema import DatasetError
 
@@ -738,6 +848,15 @@ def main(argv: list[str] | None = None) -> int:
 
     # 数据文件与 audit 记录进同一批：任一步失败整体回滚，不留「数据写了、
     # 审计没写」的不一致状态。审计采用整文件替换（读旧内容 + 追加一行）。
+    # 落盘前先做「输出目标 vs 源用例文件」的实体别名判定：源文件若是指向
+    # 输出目标的符号链接/硬链接，替换输出会同时改写源文件读到的字节。
+    output_targets = [manual_path(manual_dir, feature) for feature in features]
+    output_targets.append(audit_path)
+    try:
+        _ensure_targets_not_source_aliases(output_targets, _source_paths(cases_dir))
+    except SafetyError as e:
+        print(f"错误：{e}", file=sys.stderr)
+        return 2
     try:
         if audit_path.exists():
             previous_audit = audit_path.read_bytes()
@@ -772,17 +891,22 @@ def main(argv: list[str] | None = None) -> int:
         ).encode("utf-8")
         payloads.append((audit_path, previous_audit + audit_line))
         staged = _stage_writes(payloads)
-        _commit_writes(staged)
+        _commit_writes(staged, manual_dir)
     except SafetyError as e:
         print(f"错误：{e}", file=sys.stderr)
         return 2
     except WriteBatchError as e:
         if e.rollback_failed:
             leftovers = "、".join(str(path) for path in e.rollback_failed)
+            recovery = (
+                f"；恢复材料（提交前旧内容与 manifest.json）已保留：{e.recovery_dir}"
+                if e.recovery_dir is not None
+                else ""
+            )
             print(
                 "错误：写入人工核对集失败，且以下目标回滚未完成"
-                f"（可能残留本次新内容，请手工核对后修复）：{leftovers}；"
-                f"原因：{e.cause}",
+                f"（可能残留本次新内容，请手工核对后修复）：{leftovers}"
+                f"{recovery}；原因：{e.cause}",
                 file=sys.stderr,
             )
         else:
@@ -791,7 +915,7 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
         return 2
-    except OSError as e:  # 暂存阶段（尚未替换任何目标）
+    except OSError as e:  # 暂存/恢复包阶段（尚未替换任何目标）
         print(f"错误：写入人工核对集失败，未写入任何目标：{e}", file=sys.stderr)
         return 2
 

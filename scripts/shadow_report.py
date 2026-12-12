@@ -101,11 +101,118 @@ def _derived(totals: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def aggregate_files(paths: list[Path]) -> dict[str, Any]:
-    """逐文件汇总再聚合（跨文件计数相加；漏检按 pattern_id 合并）。
+_STRING_FIELDS: tuple[str, ...] = ("source", "msg_id_hash", "sysc_failed")
+_STRING_LIST_FIELDS: tuple[str, ...] = (
+    "sysc",
+    "parser",
+    "missing_in_parser",
+    "extra_in_parser",
+)
+_REQUIRED_FIELDS: tuple[str, ...] = (
+    "sysc",
+    "parser",
+    "missing_in_parser",
+    "extra_in_parser",
+    "hints",
+    "granularity",
+)
 
-    单文件读不出来（IO/编码错误）只计入 failed_files 并继续——一个坏日志不该
-    让其余日期的影子数据失明；成功文件数为 0 时由调用方按「无可用输入」退出 2。
+
+class ShadowDataError(ValueError):
+    """影子日志结构非法（无法参与统计）。"""
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate_shadow_entry(entry: Any) -> str | None:
+    """校验一行影子日志的结构与已出现字段类型；返回错误描述或 None。
+
+    汇总器（`summarize_shadow_file`）为了容错会跳坏行、容忍字段缺失，但
+    「静默折算」会让报告看起来仍是干净的：坏文件计 0 条、字符串 `"false"` 被
+    当成已覆盖、粒度字段给列表也不报错。报告层必须区分「数据说没有」与
+    「数据坏了」，因此这里校验已出现字段的类型——布尔字段必须是 bool，粒度
+    计数必须是 int，提示数组元素必须是对得上形状的对象；任何一条不符即整份
+    文件计失败，而不是悄悄折成统计值。
+    """
+    if not isinstance(entry, dict):
+        return "行不是 JSON 对象"
+    missing = [field for field in _REQUIRED_FIELDS if field not in entry]
+    if missing:
+        return f"缺字段 {missing}"
+    for field in _STRING_FIELDS:
+        if field in entry and not isinstance(entry[field], str):
+            return f"字段 {field} 应为字符串"
+    if "anchor" in entry and not _is_int(entry["anchor"]):
+        return "字段 anchor 应为整数"
+    for field in _STRING_LIST_FIELDS:
+        value = entry[field]
+        if not isinstance(value, list) or not all(
+            isinstance(item, str) for item in value
+        ):
+            return f"字段 {field} 应为字符串数组"
+    hints = entry["hints"]
+    if not isinstance(hints, list):
+        return "字段 hints 应为数组"
+    for index, hint in enumerate(hints):
+        if not isinstance(hint, dict):
+            return f"hints[{index}] 应为对象"
+        if "kind" in hint and not isinstance(hint["kind"], str):
+            return f"hints[{index}].kind 应为字符串"
+        if "pattern_id" in hint and (
+            isinstance(hint["pattern_id"], bool)
+            or not isinstance(hint["pattern_id"], (int, str))
+        ):
+            return f"hints[{index}].pattern_id 应为整数或字符串"
+        if "position" in hint and not _is_int(hint["position"]):
+            return f"hints[{index}].position 应为整数"
+        if "resolved" in hint and not isinstance(hint["resolved"], bool):
+            return (
+                f"hints[{index}].resolved 应为布尔"
+                '（字符串 "false" 不能当作已覆盖）'
+            )
+    granularity = entry["granularity"]
+    if not isinstance(granularity, dict):
+        return "字段 granularity 应为对象"
+    for side in ("sysc", "parser"):
+        if side not in granularity:
+            return f"granularity 缺 {side} 子对象"
+        side_values = granularity[side]
+        if not isinstance(side_values, dict):
+            return f"granularity.{side} 应为对象"
+        for key in ("date", "minute"):
+            if key not in side_values:
+                return f"granularity.{side} 缺 {key}"
+            if not _is_int(side_values[key]):
+                return f"granularity.{side}.{key} 应为整数"
+    return None
+
+
+def _validate_shadow_file(path: Path) -> None:
+    """逐行校验影子日志；任何坏行/非法结构都让整份文件计失败。"""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise ShadowDataError(f"文件不可读：{e}") from e
+    for lineno, raw_line in enumerate(text.splitlines(), 1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError as e:
+            raise ShadowDataError(f"第 {lineno} 行不是合法 JSON：{e}") from e
+        error = validate_shadow_entry(entry)
+        if error is not None:
+            raise ShadowDataError(f"第 {lineno} 行：{error}")
+
+
+def aggregate_files(paths: list[Path]) -> dict[str, Any]:
+    """逐文件校验 + 汇总再聚合（跨文件计数相加；漏检按 pattern_id 合并）。
+
+    单文件不可读或结构非法只计入 failed_files 并继续——一个坏日志不该让其余
+    日期的影子数据失明；成功文件数为 0 时由调用方按「无可用输入」退出 2。
     """
     from briefdesk.temporal.shadow import summarize_shadow_file
 
@@ -115,11 +222,11 @@ def aggregate_files(paths: list[Path]) -> dict[str, Any]:
     missed_by_pattern: dict[str, int] = {}
     for path in paths:
         try:
+            _validate_shadow_file(path)
             summary = summarize_shadow_file(path)
         except Exception as e:  # noqa: BLE001 — 单份报告故障不拖垮整轮汇总
-            # 汇总函数假定每行是对象；日志里混入 `[]` 一类合法 JSON 会在
-            # `entry.get` 处抛 AttributeError，非法 hints/granularity 也可能抛
-            # 类型错误。报告工具只读，逐文件隔离全部异常并把详情留痕，比整轮
+            # 结构校验已覆盖「合法 JSON 但字段类型不对」；这里兜底汇总器的
+            # 其它运行时异常。报告工具只读，逐文件隔离并把详情留痕，比整轮
             # 崩溃或静默丢文件都诚实。
             failed_files.append(
                 {
@@ -178,9 +285,9 @@ def format_report(report: dict[str, Any]) -> str:
     if report.get("failed_files"):
         failed = report["failed_files"]
         lines.append(
-            f"不可读文件: {len(failed)} 个（"
+            f"失败文件（读取/结构校验未过，已跳过）: {len(failed)} 个（"
             + "、".join(item["file"] for item in failed)
-            + "）——已跳过"
+            + "）"
         )
     lines.extend([""])
     lines.append(f"消息级（共 {messages['total']} 条）")
@@ -238,7 +345,19 @@ def shadow_files(directory: Path) -> list[Path]:
     return sorted(directory.glob("shadow-*.jsonl"))
 
 
+def _reconfigure_streams() -> None:
+    """入口统一 UTF-8：避免中文/「—」在 GBK 管道（重定向）下输出崩溃。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _reconfigure_streams()
     from briefdesk.temporal import shadow as temporal_shadow
 
     parser = argparse.ArgumentParser(
@@ -278,13 +397,13 @@ def main(argv: list[str] | None = None) -> int:
     report["dir"] = str(directory)
     for failed in report["failed_files"]:
         print(
-            f"警告：影子日志不可读，已跳过：{failed['path']}（{failed['error']}）",
+            f"警告：影子日志不可读或结构非法，已跳过：{failed['path']}（{failed['error']}）",
             file=sys.stderr,
         )
     if not report["files"]:
         print(
-            f"错误：{len(report['failed_files'])} 个 shadow-*.jsonl 全部不可读——"
-            "请检查文件编码/权限",
+            f"错误：{len(report['failed_files'])} 个 shadow-*.jsonl 全部不可读或结构非法——"
+            "请检查文件编码/内容（报告层不会把坏行静默折算成统计值）",
             file=sys.stderr,
         )
         return 2
