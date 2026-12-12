@@ -113,7 +113,7 @@ def _raw_concurrency(value: int | None) -> int | None:
 
 def _field_default(settings: Settings, field_name: str) -> Any:
     """该配置项在模型声明里的默认值（档案未激活时恢复用）。"""
-    return settings.model_fields[field_name].default
+    return type(settings).model_fields[field_name].default
 
 
 @dataclass(frozen=True)
@@ -154,8 +154,6 @@ class RoleConfig:
         - 显式 0：只有全局层；
         - 显式正数：通道层上限。
         """
-        if not self.active:
-            return None
         if self.concurrency_state == "inherit":
             return main_limit if main_limit > 0 else None
         if self.max_concurrency is None or self.max_concurrency <= 0:
@@ -206,10 +204,16 @@ def resolve_role(settings: Settings, role: str) -> RoleConfig:
         or explicit_concurrency
     )
 
-    if raw_concurrency is None:
-        concurrency_state = "unset" if not active else "inherit"
+    # 预算来源与激活状态分开保存：显式空值（显式继承）在角色未激活时也必须保留，
+    # 否则「只设了空并发 + 调用级参数触发激活」时父子进程会得到不同的通道层。
+    # 未显式提供时，只有角色已激活才把模型缺省值（判官 0 / 生成 1）记成显式预算。
+    concurrency_provided = fields["max_concurrency"] in provided
+    if concurrency_provided:
+        concurrency_state = "inherit" if raw_concurrency is None else "explicit"
+    elif active:
+        concurrency_state = "explicit"
     else:
-        concurrency_state = "unset" if not active else "explicit"
+        concurrency_state = "unset"
 
     model = raw_model or main_model
     api_base = raw_api_base or main_base
@@ -274,6 +278,12 @@ def build_profile(settings: Settings) -> dict[str, dict[str, dict[str, Any]]]:
         entry: dict[str, dict[str, Any]] = {}
         if not resolved.active:
             entry = {field: {"state": "unset"} for field in _PROFILE_FIELDS}
+            # 显式空并发 = 继承主预算，这条来源在未激活角色上也要保留：若写成
+            # unset，子进程会恢复模型缺省值（生成角色为 1），调用级参数触发
+            # 激活后两边建出不同的通道层。字符串字段的「空」与「未设置」在
+            # 生效值上等价，只有处理方式不同，仍按 unset 记录。
+            if resolved.concurrency_state == "inherit":
+                entry["max_concurrency"] = {"state": "inherit"}
             profile[role] = entry
             continue
         raw_by_field = {

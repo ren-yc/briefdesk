@@ -133,13 +133,13 @@ _CORE_UI: dict[str, dict[str, Any]] = {
         "label": "判官通道 JSON 模式",
         "hint": "留空时：判官模型或地址已单独配置则默认 on，否则继承主通道；"
                 "auto/on/off 显式覆盖这一默认",
-        "emptyOptionLabel": "继承主通道",
+        "emptyOptionLabel": "条件默认或继承主通道",
     },
     "AI_JUDGE_REASONING_EFFORT": {
         "label": "判官通道推理强度",
         "hint": "留空时：判官模型或地址已单独配置则默认 off（判官只回布尔，"
                 "思考增加锁内耗时），否则继承主通道",
-        "emptyOptionLabel": "继承主通道",
+        "emptyOptionLabel": "条件默认或继承主通道",
     },
     "AI_JUDGE_MAX_CONCURRENCY": {
         "label": "判官通道并发上限",

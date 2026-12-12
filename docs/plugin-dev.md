@@ -176,7 +176,7 @@ def _on_items_deleted(self, item_ids: list[str]) -> None:
 
 - **签名**：`chat(messages, *, temperature, max_tokens, timeout=None, max_retries=None, role="", model="", api_base="", api_key="")`。`role` 的合法值是空串（主通道）、`judge`、`gen`、`classify`（常量见 `briefdesk.ai_ports` 的 `ROLE_*`）；未知值在端口层与供应商引擎直接 `ValueError` 并列出合法值。
 - **迁移是显式破坏**：旧签名（没有四个新参数）不再被视为兼容。不要 catch TypeError 后删 role 重试——那会把「接错签名」伪装成「悄悄回主通道」，遥测与基准都会假绿。旧桩在默认调用下仍能工作，是因为端口层只在值非空时转发新键；**角色化调用**（去重/合并判官传 `judge`、标题生成传 `gen`）一定会传 `role`。
-- **不要自行读角色配置**：生效模型/端点/Key 与 JSON/推理强度由内置供应商按「调用级参数 > 角色级配置 > 主通道」解析后，以 `model`/`api_base`/`api_key` 传给你；第三方实现不要读 `AI_JUDGE_*` / `AI_GEN_*`，也不要假设只有主通道。
+- **角色解析在供应商实现内完成**：端口只把调用方显式给出的非空 `model`/`api_base`/`api_key` 原样转发（`role` 亦然），不会替你读 `AI_JUDGE_*` / `AI_GEN_*`，也不会把回退后的主通道值补进来。内置实现按「调用级参数 > 角色级配置 > 主通道」解析；第三方实现若不解析，只能看到调用级 override，角色配置会静默失效。可复用核心纯数据助手 `briefdesk.ai_roles` 的 `resolve_role` 得到同一套回退结果，或至少按相同顺序处理 `role` 与三个 override。
 - **空值过滤不是兼容承诺**：它只为「默认调用不破坏旧桩」服务，不承诺角色化调用也能命中旧实现；迁移失败必须响亮，不得静默回退。
 - **内部发送计数**：需要接入出境观测的供应商，在真正「发起请求」的边界调用 `briefdesk.ai_egress.record_send_attempt`，并把排队阶段的超时/取消记入 `ai.queue.*`，不要按端口调用次数计数；替身、短路与参数校验失败都不算发送尝试。核心不保证统计覆盖所有第三方插件。
 

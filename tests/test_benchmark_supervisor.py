@@ -15,7 +15,7 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,6 +23,7 @@ from unittest.mock import patch
 
 import pytest
 from fastapi import HTTPException
+from pydantic import SecretStr
 
 from briefdesk.plugins.benchmark import router as bench_router
 from briefdesk.plugins.benchmark import supervisor
@@ -104,6 +105,94 @@ def _make_completed(run_dir: Path, started_at: str, run_id: str) -> None:
         json.dumps({"run_id": run_id, "features": {}}), encoding="utf-8"
     )
     (run_dir / "report.html").write_text("<html></html>", encoding="utf-8")
+
+
+# 主通道与角色配置的 Settings 字段名：父子等价断言要覆盖回退后的生效值，
+# 不能只对拍档案本身（档案不含主通道回退结果）。
+_MAIN_FIELDS = (
+    "ai_model",
+    "ai_api_base",
+    "ai_api_key",
+    "ai_json_mode",
+    "ai_reasoning_effort",
+    "ai_max_concurrency",
+)
+
+
+def _role_field_names() -> tuple[str, ...]:
+    from briefdesk import ai_roles
+
+    return tuple(
+        field for mapping in ai_roles.ROLE_FIELDS.values() for field in mapping.values()
+    )
+
+
+def _settings_from_child_env(env: dict[str, str]):
+    """按子进程的真实加载方式构造 Settings：只注入 _child_env 里的配置键。"""
+    from briefdesk.config import Settings
+
+    values: dict[str, str] = {}
+    for name in (*_MAIN_FIELDS, *_role_field_names()):
+        alias = Settings.model_fields[name].alias
+        if alias and alias in env:
+            values[alias] = env[alias]
+    with patch.dict(os.environ, values):
+        return Settings(_env_file=[])
+
+
+@contextmanager
+def _config_from_settings(settings):
+    """把全局 config 临时替换成子进程解析结果，用来比较引擎的实际通道解析。"""
+    from briefdesk.config import config
+
+    original_fields = set(config.model_fields_set)
+    names = (*_MAIN_FIELDS, *_role_field_names())
+    patchers = [patch.object(config, name, getattr(settings, name)) for name in names]
+    patchers.append(
+        patch.object(config, "__pydantic_fields_set__", set(settings.model_fields_set))
+    )
+    for patcher in patchers:
+        patcher.start()
+    try:
+        yield
+    finally:
+        for patcher in reversed(patchers):
+            patcher.stop()
+        config.__pydantic_fields_set__ = original_fields
+
+
+def _effective_role(role: str, settings=None) -> dict[str, object]:
+    from briefdesk import ai_roles
+    from briefdesk.config import config
+
+    resolved = ai_roles.resolve_role(settings if settings is not None else config, role)
+    return {
+        key: getattr(resolved, key)
+        for key in (
+            "active",
+            "model",
+            "api_base",
+            "json_mode",
+            "reasoning_effort",
+            "max_concurrency",
+            "concurrency_state",
+            "use_main_client",
+        )
+    }
+
+
+def _call_level_channel(role: str, model: str) -> dict[str, object]:
+    """引擎在「调用级模型覆盖」下解析出的通道（不发送请求）。"""
+    from briefdesk.plugins.ai_provider import engine
+
+    channel = engine._resolve_channel(role=role, model=model)
+    return {
+        "active": channel.active,
+        "model": channel.model,
+        "api_base": channel.api_base,
+        "concurrency_state": channel.concurrency_state,
+        "max_concurrency": channel.max_concurrency,
+    }
 
 
 async def test_supervisor_cleanup_timeout_still_restores_state(tmp_path, monkeypatch):
@@ -408,54 +497,123 @@ class SupervisorTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("api_key", json.dumps(profile))
 
     def test_child_profile_roundtrips_effective_roles(self) -> None:
-        """父进程冻结的档案在子进程重建出同一份生效角色状态。
+        """父进程冻结的档案在子进程重建出同一份**生效**角色状态。
 
-        失败模式：只靠十个环境变量的空串表达不了「未设置」——生成角色的缺省
-        预算 1 会被读成「显式空 = 继承主预算」，父子同一实验配置跑出不同峰值。
+        不只对拍档案本身：还要把子进程 Settings 放进引擎解析一次，比较回退后的
+        模型/端点/JSON/effort/预算与调用级覆盖后的通道。失败模式是只靠十个环境
+        变量的空串表达不了「未设置」——生成角色的缺省预算 1 会被读成「显式空 =
+        继承主预算」，父子同一实验配置跑出不同峰值。
         """
         from briefdesk import ai_roles
-        from briefdesk.config import Settings, config
+        from briefdesk.config import config
 
-        original_fields = set(config.model_fields_set)
-        overrides: dict[str, object] = {
+        main_config: dict[str, object] = {
             "ai_model": "main-model",
             "ai_api_base": "https://main.invalid/v1",
+            "ai_api_key": SecretStr("main-key"),
+            "ai_json_mode": "auto",
+            "ai_reasoning_effort": "auto",
             "ai_max_concurrency": 4,
-            "ai_judge_json_mode": "auto",
-            "ai_gen_api_base": "http://127.0.0.1:11434/v1",
-            "ai_gen_max_concurrency": 1,
         }
+        original_fields = set(config.model_fields_set)
         with ExitStack() as stack:
-            for name, value in overrides.items():
+            for name, value in main_config.items():
                 stack.enter_context(patch.object(config, name, value))
             stack.enter_context(
                 patch.object(config, "__pydantic_fields_set__", set())
             )
             env = supervisor._child_env()
             parent_profile = ai_roles.build_profile(config)
+            parent_effective = {
+                role: _effective_role(role) for role in ("judge", "gen")
+            }
+            parent_call = _call_level_channel("gen", "call-model")
         config.__pydantic_fields_set__ = original_fields
-        role_env = {
-            key: value
-            for key, value in env.items()
-            if key.startswith(("AI_JUDGE_", "AI_GEN_"))
-        }
-        # 子进程视角：只把十个角色键 + 主通道键注入环境，再构造新 Settings，
-        # 然后应用父进程档案——与 runner 的真实顺序一致（先加载后应用）。
-        with patch.dict(os.environ, role_env):
-            child = Settings(_env_file=[])
+        child = _settings_from_child_env(env)
         ai_roles.apply_profile(child, json.loads(env["BRIEFDESK_BENCH_AI_PROFILE"]))
         self.assertEqual(ai_roles.build_profile(child), parent_profile)
-        # 显式 auto 覆盖条件默认：judge JSON 保留 auto，不是 on
+        with _config_from_settings(child):
+            child_effective = {
+                role: _effective_role(role) for role in ("judge", "gen")
+            }
+            child_call = _call_level_channel("gen", "call-model")
+        # 行未激活（全部 unset）时调用级模型触发激活：两侧都按生成缺省预算 1
+        self.assertEqual(parent_profile["gen"]["max_concurrency"], {"state": "unset"})
+        self.assertEqual(parent_effective, child_effective)
+        self.assertEqual(parent_call, child_call)
         self.assertEqual(
-            ai_roles.resolve_role(child, "judge").json_mode,
-            "auto",
+            (
+                parent_call["active"],
+                parent_call["model"],
+                parent_call["concurrency_state"],
+                parent_call["max_concurrency"],
+            ),
+            (True, "call-model", "explicit", 1),
         )
-        # 生成角色被本地端点激活，缺省并发 1 是显式值而不是 inherit。
-        gen = ai_roles.resolve_role(child, "gen")
-        self.assertTrue(gen.active)
-        self.assertEqual(gen.concurrency_state, "explicit")
-        self.assertEqual(gen.max_concurrency, 1)
-        self.assertTrue(gen.allow_local_json_auto)
+
+    def test_child_profile_preserves_explicit_blank_concurrency(self) -> None:
+        """显式空并发（继承主预算）在未激活角色上也要父子一致。
+
+        档案若把它写成 unset，子进程会恢复生成角色缺省 1；同样调用级激活后父侧
+        继承主预算 4、子侧却建出上限 1 的通道层——同一实验两组并发峰值。
+        """
+        from briefdesk import ai_roles
+        from briefdesk.config import config
+
+        main_config: dict[str, object] = {
+            "ai_model": "main-model",
+            "ai_api_base": "https://main.invalid/v1",
+            "ai_api_key": SecretStr("main-key"),
+            "ai_json_mode": "auto",
+            "ai_reasoning_effort": "auto",
+            "ai_max_concurrency": 4,
+        }
+        original_fields = set(config.model_fields_set)
+        with ExitStack() as stack:
+            for name, value in main_config.items():
+                stack.enter_context(patch.object(config, name, value))
+            stack.enter_context(
+                patch.object(config, "ai_gen_max_concurrency", None)
+            )
+            stack.enter_context(
+                patch.object(
+                    config,
+                    "__pydantic_fields_set__",
+                    {"ai_gen_max_concurrency"},
+                )
+            )
+            env = supervisor._child_env()
+            parent_profile = ai_roles.build_profile(config)
+            parent_call = _call_level_channel("gen", "call-model")
+        config.__pydantic_fields_set__ = original_fields
+        self.assertEqual(
+            parent_profile["gen"]["max_concurrency"], {"state": "inherit"}
+        )
+        child = _settings_from_child_env(env)
+        ai_roles.apply_profile(child, json.loads(env["BRIEFDESK_BENCH_AI_PROFILE"]))
+        self.assertEqual(ai_roles.build_profile(child), parent_profile)
+        with _config_from_settings(child):
+            child_call = _call_level_channel("gen", "call-model")
+        self.assertEqual(parent_call, child_call)
+        self.assertEqual(
+            (parent_call["concurrency_state"], parent_call["max_concurrency"]),
+            ("inherit", 4),
+        )
+
+    def test_child_env_role_keys_inherit_from_parent_env_only(self) -> None:
+        """两把角色 Key 不从父 config 解密注入；父环境原有的同名 Key 自然继承。"""
+        from briefdesk.config import config
+
+        saved = os.environ.pop("AI_JUDGE_API_KEY", None)
+        try:
+            with patch.object(config, "ai_judge_api_key", SecretStr("from-config")):
+                env = supervisor._child_env()
+            self.assertNotIn("AI_JUDGE_API_KEY", env)
+        finally:
+            if saved is not None:
+                os.environ["AI_JUDGE_API_KEY"] = saved
+        with patch.dict(os.environ, {"AI_GEN_API_KEY": "env-key"}):
+            self.assertEqual(supervisor._child_env().get("AI_GEN_API_KEY"), "env-key")
 
     async def test_state_does_not_scan_disk_while_running(self) -> None:
         """运行期间 state() 不扫盘：这是 3s 轮询的热路径，而扫盘是同步 I/O。

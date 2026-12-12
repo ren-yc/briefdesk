@@ -243,7 +243,8 @@ async def summarize_title(
             timeout=_JUDGE_TIMEOUT,
             max_retries=0,  # 标题重拟同样在锁内，禁用 SDK 重试
             # 标题生成接生成通道：慢生成可单独限并发（激活后默认峰值 1），
-            # 但**本调用仍在存储锁内**——本批只接线路由，不搬锁（锁外迁移另批）。
+            # 但**该调用仍在存储锁内**——这里只接线路由、不搬锁；锁外迁移
+            # 需要「生成 → 短锁更新 → 补嵌与缓存更新」的一致性方案。
             role=ROLE_GEN,
             telemetry_kind="title.merge",
             telemetry_source=source,

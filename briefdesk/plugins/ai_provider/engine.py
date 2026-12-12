@@ -65,6 +65,10 @@ _alt_clients: dict[tuple[str, str], AsyncOpenAI] = {}
 _REQUEST_TIMEOUT = 120.0
 _REQUEST_MAX_RETRIES = 2
 
+# 可替换的等待原语：两级排队的第二级必须只拿剩余时间，测试用假时钟 + 本缝
+# 精确断言「第二级收到的 timeout 是剩余值」而不依赖真实 sleep 的计时边界。
+_WAIT_FOR = asyncio.wait_for
+
 
 # ── 出境观测：发送边界计数与 SDK 重试分桶 ──
 #
@@ -239,7 +243,7 @@ async def _acquire_queued(
         if remaining is None:
             await sem.acquire()
         else:
-            await asyncio.wait_for(sem.acquire(), remaining)
+            await _WAIT_FOR(sem.acquire(), remaining)
         return True
     except TimeoutError:
         ai_egress.record_queue_timeout(port, role)
@@ -577,17 +581,19 @@ def _resolve_channel(
         concurrency_state = "unset"
         limit = None
     elif resolved.concurrency_state == "inherit":
+        # 显式空并发 = 继承主预算；主通道不限流时同样没有通道层。
         concurrency_state = "inherit"
         limit = config.ai_max_concurrency if config.ai_max_concurrency > 0 else None
     else:
+        concurrency_state = "explicit"
         raw_concurrency = resolved.raw_max_concurrency
         if raw_concurrency is None:
-            # role 未激活、仅被调用级参数激活时，模型缺省值就是激活后的预算：
-            # 判官缺省 0（不另加限制）、生成缺省 1（慢生成串行）。
+            # 走到这里只有一种情形：角色未被配置激活、仅调用级参数触发激活，
+            # 且并发字段没有显式值——此时模型缺省值就是激活后的预算：判官
+            # 缺省 0（不另加限制）、生成缺省 1（慢生成串行）。
             raw_concurrency = int(
                 getattr(config, ai_roles.ROLE_FIELDS[role]["max_concurrency"]) or 0
             )
-        concurrency_state = "explicit"
         limit = raw_concurrency if raw_concurrency > 0 else None
     return _Channel(
         role=role,

@@ -132,6 +132,9 @@ class _StubProvider(AIProvider):
     ) -> ChatResponse:
         # 替身不看采样参数与通道取值；role 只用于回执计数。
         del temperature, max_tokens, timeout, max_retries, model, api_base, api_key
+        # 与正式端口/引擎同一套合法值校验：直接调用替身时拼错的 role 也要响亮
+        # 失败，不能先记一个 `benchmark.stub.chat.<乱码>` 回执再照常返回。
+        role = ai_ports.validate_role(role)
         telemetry.record(f"benchmark.stub.chat.{role or 'main'}")
         system = ""
         user = ""

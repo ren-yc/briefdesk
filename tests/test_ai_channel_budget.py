@@ -14,7 +14,7 @@ import asyncio
 from collections.abc import Iterable
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -97,17 +97,19 @@ def _response() -> SimpleNamespace:
 
 def _fake_client(
     gate: asyncio.Event | None = None,
-) -> tuple[SimpleNamespace, dict[str, int]]:
+) -> tuple[SimpleNamespace, dict[str, Any]]:
     """create 桩：可选 gate（None 立即返回；否则等事件）与调用/同时在场上限计数。
 
-    返回 (client, state)。state 记录 calls 与 peak（同时进入 create 的最大数量）。
+    返回 (client, state)。state 记录 calls、peak（同时进入 create 的最大数量）与
+    每次 create 的 kwargs（用于断言请求 timeout 未被排队期限改写）。
     """
-    state: dict[str, int] = {"active": 0, "peak": 0, "calls": 0}
+    state: dict[str, Any] = {"active": 0, "peak": 0, "calls": 0, "kwargs": []}
 
-    async def create(**_kwargs):
+    async def create(**kwargs) -> SimpleNamespace:
         state["active"] += 1
         state["calls"] += 1
         state["peak"] = max(state["peak"], state["active"])
+        state["kwargs"].append(kwargs)
         try:
             if gate is not None:
                 await gate.wait()
@@ -290,6 +292,35 @@ class TestAcquisitionOrder:
         assert len(recorded) == 2, "先全局后通道各一次"
         assert recorded[0] is not None and recorded[0] == recorded[1]
         assert create_state["calls"] == 1
+        # 请求超时仍是调用方给的完整值，不随排队消耗而缩短
+        assert create_state["kwargs"][0]["timeout"] == 5.0
+
+    async def test_second_wait_gets_remaining_time(self) -> None:
+        """第二级只拿剩余排队时间；请求保留完整 timeout（假时钟 + wait_for 缝）。"""
+        recorded: list[float] = []
+
+        async def fake_wait_for(awaitable: Any, timeout: float) -> Any:
+            recorded.append(timeout)
+            return await awaitable
+
+        # 调用链需要三次 monotonic：deadline 基线、全局剩余、通道剩余。
+        clock = iter([100.0, 100.0, 100.8])
+        client, state = _fake_client()
+        global_sem = asyncio.Semaphore(4)
+        with (
+            _role_config(ai_gen_api_base="http://127.0.0.1:9/v1"),
+            patch.object(engine, "get_ai_semaphore", return_value=global_sem),
+            patch.object(engine, "_WAIT_FOR", fake_wait_for),
+            patch.object(engine.time, "monotonic", lambda: next(clock, 100.8)),
+            patch.object(engine, "get_alt_client", return_value=client),
+        ):
+            await engine.chat(
+                [], role="gen", temperature=0.1, max_tokens=8, timeout=1.0
+            )
+        assert len(recorded) == 2
+        assert recorded[0] == pytest.approx(1.0)
+        assert recorded[1] == pytest.approx(0.2)
+        assert state["kwargs"][0]["timeout"] == 1.0
 
     async def test_repeated_calls_reuse_channel_semaphore(self) -> None:
         with _role_config(ai_gen_api_base="http://127.0.0.1:9/v1"):
@@ -298,8 +329,90 @@ class TestAcquisitionOrder:
         assert first is second
 
 
+class _CountingSem(asyncio.Semaphore):
+    """统计 acquire/release 次数的全局层信号量。"""
+
+    def __init__(self, value: int) -> None:
+        super().__init__(value)
+        self.acquires = 0
+        self.releases = 0
+
+    # typeshed 把基类返回值收窄成 Literal[True]
+    async def acquire(self) -> bool:  # type: ignore[override]
+        self.acquires += 1
+        return await super().acquire()
+
+    def release(self) -> None:
+        self.releases += 1
+        super().release()
+
+
+class TestSharedGlobalBudget:
+    async def test_all_ports_share_global_budget(self) -> None:
+        """chat 主/判官/生成、RAG 与嵌入都先经过同一个全局层。"""
+        sem = _CountingSem(4)
+        client, _state = _fake_client()
+
+        async def embed_create(**kwargs: Any) -> SimpleNamespace:
+            inputs = kwargs.get("input") or []
+            return SimpleNamespace(
+                data=[
+                    SimpleNamespace(index=index, embedding=[0.25])
+                    for index in range(len(inputs))
+                ]
+            )
+
+        embed_client = SimpleNamespace(
+            embeddings=SimpleNamespace(create=embed_create)
+        )
+        with (
+            _role_config(ai_judge_model="judge-model", ai_gen_model="gen-model"),
+            patch.object(engine, "get_ai_semaphore", return_value=sem),
+            patch.object(engine, "get_ai_client", return_value=client),
+            patch.object(engine, "get_alt_client", return_value=client),
+            patch.object(engine, "get_embed_client", return_value=embed_client),
+        ):
+            await engine.chat([], temperature=0.1, max_tokens=8)
+            await engine.chat(
+                [], role="judge", temperature=0.1, max_tokens=8
+            )
+            await engine.chat([], role="gen", temperature=0.1, max_tokens=8)
+            await engine.rag_chat([], temperature=0.2, max_tokens=8)
+            await engine.embed_texts(["甲", "乙"])
+        assert sem.acquires == 5, "五个端口调用各过一次全局层"
+        assert sem.releases == 5
+        assert sem._value == 4, "全部归还后全局预算恢复原值"
+
+
+class TestRoleMetricBuckets:
+    async def test_send_attempts_bucket_by_effective_role(self) -> None:
+        """逻辑发送与排队指标按生效角色分桶，不再一律记 main。"""
+        from briefdesk import telemetry
+
+        baseline = dict(telemetry.snapshot().get("counters") or {})
+        client, _state = _fake_client()
+        with (
+            _role_config(),
+            patch.object(engine, "get_ai_client", return_value=client),
+        ):
+            await engine.chat([], role="judge", temperature=0.1, max_tokens=8)
+            await engine.chat([], role="gen", temperature=0.1, max_tokens=8)
+            await engine.chat([], temperature=0.1, max_tokens=8)
+        counters = telemetry.snapshot().get("counters") or {}
+
+        def delta(key: str) -> int:
+            return counters.get(key, 0) - baseline.get(key, 0)
+
+        assert delta("ai.egress.remote_attempt.chat.judge|") == 1
+        assert delta("ai.egress.remote_attempt.chat.gen|") == 1
+        assert delta("ai.egress.remote_attempt.chat.main|") == 1
+
+
 class TestFailureReleases:
     async def test_second_wait_timeout_releases_global(self) -> None:
+        from briefdesk import telemetry
+
+        baseline = dict(telemetry.snapshot().get("counters") or {})
         global_sem = asyncio.Semaphore(1)
         channel_sem = asyncio.Semaphore(1)
         await channel_sem.acquire()  # 通道层被占满：这一级注定超时
@@ -316,12 +429,22 @@ class TestFailureReleases:
             )
         # 请求根本没发出去（只有许可等待，没有 create）
         assert state["calls"] == 0
+        # 排队超时按实际角色分桶，不记成 main
+        counters = telemetry.snapshot().get("counters") or {}
+        assert (
+            counters.get("ai.queue.timeout.chat.judge|", 0)
+            - baseline.get("ai.queue.timeout.chat.judge|", 0)
+            == 1
+        )
         # 一级许可已归还：另一个请求能立即拿到
         assert await asyncio.wait_for(global_sem.acquire(), 0.2) is True
         global_sem.release()
         assert global_sem._value == 1
 
     async def test_second_wait_cancel_releases_global(self) -> None:
+        from briefdesk import telemetry
+
+        baseline = dict(telemetry.snapshot().get("counters") or {})
         global_sem = asyncio.Semaphore(1)
         channel_sem = asyncio.Semaphore(1)
         await channel_sem.acquire()
@@ -340,6 +463,12 @@ class TestFailureReleases:
             with pytest.raises(asyncio.CancelledError):
                 await task
         assert state["calls"] == 0
+        counters = telemetry.snapshot().get("counters") or {}
+        assert (
+            counters.get("ai.queue.cancelled.chat.judge|", 0)
+            - baseline.get("ai.queue.cancelled.chat.judge|", 0)
+            == 1
+        )
         assert await asyncio.wait_for(global_sem.acquire(), 0.2) is True
         global_sem.release()
 

@@ -600,7 +600,7 @@ REST 历史回填（**按会话窗口**：`window_start_by_session` 提供各会
   - `SourcePlugin`：消息源，经 `ctx.register_source` 注册 `SourceRuntime`；零源降级启动。
   - `StagePlugin`：管道槽位 enrich → classify → dedup → post_insert，注册表 `briefdesk/stages.py`，骨架 `briefdesk/pipeline.py` 只做编排。
   - `DedupService`：`ctx.dedup` 服务端口，供 merge 阶段同步缓存与 recat 失效钩子（`invalidate_negcache`）。
-  - `AIProvider`：`briefdesk/ai_ports.py` 端口（供应商实现位于 `briefdesk/plugins/ai_provider/`）；classify/dedup/merge 声明依赖 ai_provider，被禁用时随依赖降级，pipeline 骨架对「阶段缺失」整批保留不标记防消息丢失。`chat` 带 keyword-only 的 `role/model/api_base/api_key`（默认空 = 主通道）：classify 三处用空 role，dedup 判票与 merge 判官传 `judge`，merge 标题生成传 `gen`；五处正式签名（`ai_ports.chat`、`AIProvider` 协议、ai_provider 委托层、engine 模块 `chat`、engine 的 `Provider.chat`）必须同批对齐，第三方旧实现属显式破坏（迁移见 [plugin-dev.md](plugin-dev.md#ai-供应端口与角色通道)）。
+  - `AIProvider`：`briefdesk/ai_ports.py` 端口（供应商实现位于 `briefdesk/plugins/ai_provider/`）；classify/dedup/merge 声明依赖 ai_provider，被禁用时随依赖降级，pipeline 骨架对「阶段缺失」整批保留不标记防消息丢失。`chat` 带 keyword-only 的 `role/model/api_base/api_key`（默认空 = 主通道）：classify 三处用空 role，dedup 判票与 merge 判官传 `judge`，merge 标题生成传 `gen`；五处正式签名（`ai_ports.chat`、`AIProvider` 协议、ai_provider 委托层、engine 模块 `chat`、engine 的 `Provider.chat`）必须一并对齐，第三方旧实现属显式破坏（迁移见 [plugin-dev.md](plugin-dev.md#ai-供应端口与角色通道)）。
   - `WebPlugin`：router + asset_dir（示范插件 `briefdesk/plugins/{calendar,reminders,rag}/`）；核心提供 `GET /api/plugins` 元数据与 `GET /plugin-assets/<name>/` 静态资源，`include_plugin_router` 展开 APIRoute 插到 SPA mount 之前——新版 Starlette 的惰性 `_IncludedRouter` 会被 SPA 兜底截胡。
   - 可选 `SettingsSchemaPlugin`：实现 `settings_schema()` 即可按插件当前配置动态暴露设置字段；`PluginManager` 在插件 setup 成功后经可选的 `settings_instance()` 钩子保存运行实例并下发 `settings_schema(instance, running=...)`，`running=False` 表示没有运行值——旧插件不实现这两个钩子也能工作，只是字段不带运行快照。
 - **双能力插件**：同一插件类可显式继承多个能力协议并同时注册（先例：rag = StagePlugin[post_insert] + WebPlugin，setup 内既 register_stage 又 register_router/register_plugin_assets）。
@@ -814,7 +814,7 @@ All via `.env` file, with an additional UI-staged overlay layer (see 「配置�
 - **客户端复用**：生效端点与 Key 都等于主通道（含「只换模型」）时走 `get_ai_client`；只有真正不同的地址/Key 才进备用缓存。
 - **快照**：设置页 `GET /api/settings/env` 的 `aiChannels` 展示生效模型、去掉凭据与 query 的端点、JSON/effort、预算与继承状态（不含 Key，核心侧纯数据解析见 `briefdesk/ai_roles.py`）；基准报告用另一份更严的脱敏快照（只有供应商枚举，无 URL/host/port）。
 - **基准父子进程**：父进程把每个角色的 model/base/json/effort/并发冻结成生效档案（`BRIEFDESK_BENCH_AI_PROFILE`，JSON、不含 Key），连同十个非密钥覆盖键下传；子进程加载 Settings 后先应用档案再解析请求，空串无法表达的「未设置 vs 显式继承」因此不会让父子跑出不同峰值。
-- **已知边界**：两级预算只覆盖单个 Python 进程——服务进程、benchmark 子进程与外部本地模型服务互不共享许可，生成通道的 1 不证明主机显存最坏驻留；标题生成仍在存储锁内执行（锁外迁移另批，见「设计要点与陷阱」）。
+- **已知边界**：两级预算只覆盖单个 Python 进程——服务进程、benchmark 子进程与外部本地模型服务互不共享许可，生成通道的 1 不证明主机显存最坏驻留；标题生成仍在存储锁内执行（见「设计要点与陷阱」）。
 
 ### 去重与嵌入
 
@@ -1072,7 +1072,7 @@ All via `.env` file, with an additional UI-staged overlay layer (see 「配置�
 结论：生成通道只解决「模型/预算解耦」，没有把标题生成搬出 merge 的存储锁。
 
 - **现状**：`merge` 阶段在存储锁内完成合并判定与标题重拟，再与卡片更新一起提交；`summarize_title` 已接 `role=gen`，但慢生成仍会占用锁。
-- **为什么不能顺手搬**：把生成移出锁需要「标题生成 → 短锁 UPDATE → 最终文本补嵌与缓存更新」的一致性方案；当前 `after_run` 只补嵌入，不能宣称慢生成已移出锁（阶段 5 另批处理）。
+- **为什么不能顺手搬**：把生成移出锁需要「标题生成 → 短锁 UPDATE → 最终文本补嵌与缓存更新」的一致性方案；当前 `after_run` 只补嵌入，不能宣称慢生成已移出锁。
 - **可回滚方式**：清掉角色配置即回到「只有主通道」，重启后两级缓存自然重建；不要以放宽 `timeout` 或去掉 `max_retries=0` 的方式临时规避锁内耗时。
 
 ### 图片与 OCR

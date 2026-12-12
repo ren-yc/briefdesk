@@ -1126,7 +1126,7 @@ function makeNumberRow(key, value, { badInput = false } = {}) {
         key: "AI_JUDGE_JSON_MODE",
         type: "select",
         options: ["", "auto", "on", "off"],
-        emptyOptionLabel: "继承主通道",
+        emptyOptionLabel: "条件默认或继承主通道",
         label: "判官通道 JSON 模式",
         plugin: "",
         staged: null,
@@ -1138,7 +1138,7 @@ function makeNumberRow(key, value, { badInput = false } = {}) {
   sandbox.renderEnvConfig();
   const itemsHtml = getElement("env-items").innerHTML;
   assert.ok(
-    itemsHtml.includes(">继承主通道</option>") &&
+    itemsHtml.includes(">条件默认或继承主通道</option>") &&
       itemsHtml.includes('<option value="" selected>'),
     "下拉的空选项必须显示继承文案并选中当前空值",
   );

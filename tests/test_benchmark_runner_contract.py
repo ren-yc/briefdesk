@@ -367,6 +367,22 @@ async def test_stub_provider_accepts_role_without_type_error() -> None:
         role="gen",
     )
     assert title_resp.choices[0].message.content
+    # 未知 role 与正式端口同一套校验：直接调用替身也必须响亮失败，且不留下
+    # 以乱码角色为名的回执计数（否则报告里会出现一个不存在的角色桶）。
+    from briefdesk import telemetry
+
+    try:        await stub.chat(
+            [{"role": "system", "content": "信息去重助手"}],
+            temperature=0.1,
+            max_tokens=128,
+            role="judgee",
+        )
+    except ValueError as exc:
+        assert "未知的 AI 角色" in str(exc)
+    else:  # pragma: no cover — 不抛说明替身绕过了统一校验
+        raise AssertionError("未知 role 应直接 ValueError")
+    counters = telemetry.snapshot().get("counters") or {}
+    assert "benchmark.stub.chat.judgee|" not in counters
 
 
 class RunnerStubSpawnTest(unittest.TestCase):
