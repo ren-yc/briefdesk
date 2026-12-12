@@ -21,6 +21,16 @@ REASONING_EFFORT_VALUES: tuple[str, ...] = (
 # 两处各手抄一份，加一个取值时必然有一处漏改，表现是「保存成功、重启失败」。
 PSEUDONYMIZE_NAMES_VALUES: tuple[str, ...] = ("auto", "on", "off")
 
+# 角色通道的枚举清单：空串是「未填写 = 继承主通道」的合法暂存态，设置页下拉
+# 必须能提交它（否则清空输入会 422，与启动期接受空串的口径矛盾）。判官条件
+# 默认（原始模型/端点非空时 JSON=on、effort=off）只在解析层补，不在配置默认值
+# 里写死——写死默认会让「未配置」也看起来像显式配置。
+ROLE_JSON_MODE_VALUES: tuple[str, ...] = ("", "auto", "on", "off")
+ROLE_REASONING_EFFORT_VALUES: tuple[str, ...] = ("", *REASONING_EFFORT_VALUES)
+
+_ROLE_JSON_MODE_LEGAL = "、".join(repr(value) for value in ROLE_JSON_MODE_VALUES if value)
+_ROLE_EFFORT_LEGAL = "、".join(repr(value) for value in ROLE_REASONING_EFFORT_VALUES if value)
+
 
 class Settings(KeyringSettingsBase):
     """应用配置，从 .env 读取，密钥字段支持系统密钥环。"""
@@ -30,6 +40,8 @@ class Settings(KeyringSettingsBase):
     KEYRING_FIELDS: ClassVar[dict[str, str]] = {
         "ai_api_key": "AI_API_KEY",
         "embed_api_key": "EMBED_API_KEY",
+        "ai_judge_api_key": "AI_JUDGE_API_KEY",
+        "ai_gen_api_key": "AI_GEN_API_KEY",
     }
     plugins: list[str] = Field(default=[], alias="PLUGINS")
     """可选插件（消息源 / ocr / benchmark 等）的显式启用名列表（JSON 数组，
@@ -77,6 +89,87 @@ class Settings(KeyringSettingsBase):
     自动启发式：ollama 兼容端点（AI_API_KEY == "ollama"）或
     deepseek-v4 系列模型。非默认 key 的 ollama 端点或其它支持
     json_object 的模型可用 on 强制开启。"""
+
+    # ── 角色通道（判官 / 生成）配置段 ──
+    # 两组字段同构：模型/端点/Key/JSON/推理强度/并发上限。全部留空 = 继承主
+    # 通道（Key 空 = 继承主 Key），未配置时行为与只有主通道的旧版本逐字节一致。
+    # 判官组的 JSON/推理强度在解析层还有一个「条件默认」：只有原始模型或端点
+    # 非空时才默认 on/off——不能放进这里当默认值，否则未配置也会被当成显式。
+    ai_judge_model: str = Field(default="", alias="AI_JUDGE_MODEL")
+    """判官通道模型名；留空继承 AI_MODEL。判官调用由去重判票与合并判定使用。"""
+
+    ai_judge_api_base: str = Field(default="", alias="AI_JUDGE_API_BASE")
+    """判官通道端点；留空继承 AI_API_BASE。"""
+    ai_judge_api_key: SecretStr = Field(default=SecretStr(""), alias="AI_JUDGE_API_KEY")
+    """判官通道 API Key；留空继承 AI_API_KEY，登记在系统密钥环。"""
+    ai_judge_json_mode: str = Field(default="", alias="AI_JUDGE_JSON_MODE")
+    """判官通道 JSON 严格输出（ROLE_JSON_MODE_VALUES）。
+
+    留空 = 未填写：原始模型或端点非空时按判官条件默认 on（判官输出是裸 JSON
+    对象，严格模式是对齐前提）；否则继承主通道。显式 auto/on/off 覆盖条件默认。
+    """
+    ai_judge_reasoning_effort: str = Field(
+        default="", alias="AI_JUDGE_REASONING_EFFORT"
+    )
+    """判官通道推理强度（ROLE_REASONING_EFFORT_VALUES）。
+
+    留空 = 未填写：原始模型或端点非空时按判官条件默认 off（判官只回一个布尔，
+    思考过程纯增加锁内耗时）；否则继承主通道。
+    """
+    ai_judge_max_concurrency: int | None = Field(
+        default=0, alias="AI_JUDGE_MAX_CONCURRENCY", ge=0
+    )
+    """判官通道并发上限：0 = 只有主通道全局层；留空 = 继承主并发；正数为此
+    通道单独许可。判官默认不当激活条件，未配置该角色时不会凭空建通道层。"""
+
+    ai_gen_model: str = Field(default="", alias="AI_GEN_MODEL")
+    """生成通道（合并后重拟标题）模型名；留空继承 AI_MODEL。"""
+    ai_gen_api_base: str = Field(default="", alias="AI_GEN_API_BASE")
+    """生成通道端点；留空继承 AI_API_BASE。"""
+    ai_gen_api_key: SecretStr = Field(default=SecretStr(""), alias="AI_GEN_API_KEY")
+    """生成通道 API Key；留空继承 AI_API_KEY，登记在系统密钥环。"""
+    ai_gen_json_mode: str = Field(default="", alias="AI_GEN_JSON_MODE")
+    """生成通道 JSON 严格输出（ROLE_JSON_MODE_VALUES）；留空继承主通道。"""
+    ai_gen_reasoning_effort: str = Field(
+        default="", alias="AI_GEN_REASONING_EFFORT"
+    )
+    """生成通道推理强度（ROLE_REASONING_EFFORT_VALUES）；留空继承主通道。"""
+    ai_gen_max_concurrency: int | None = Field(
+        default=1, alias="AI_GEN_MAX_CONCURRENCY", ge=0
+    )
+    """生成通道并发上限：激活后默认 1（慢生成不占满全局预算）；0 = 只有全局层；
+    留空 = 继承主并发。缺省 1 只在该角色被配置激活时生效——只带 role=gen 的调用
+    不会因此被串行化。"""
+
+    @field_validator("ai_judge_json_mode", "ai_gen_json_mode")
+    @classmethod
+    def _validate_role_json_mode(cls, value: str) -> str:
+        # 空串是「未填写 = 继承」，不是拼错；不做大小写归一（AUTO 是强拼错信号）。
+        if value not in ROLE_JSON_MODE_VALUES:
+            raise ValueError(
+                f"非法取值 {value!r}；可选：{_ROLE_JSON_MODE_LEGAL}（留空 = 继承主通道）"
+            )
+        return value
+
+    @field_validator("ai_judge_reasoning_effort", "ai_gen_reasoning_effort")
+    @classmethod
+    def _validate_role_reasoning_effort(cls, value: str) -> str:
+        if value not in ROLE_REASONING_EFFORT_VALUES:
+            raise ValueError(
+                f"非法取值 {value!r}；可选：{_ROLE_EFFORT_LEGAL}（留空 = 继承主通道）"
+            )
+        return value
+
+    @field_validator(
+        "ai_judge_max_concurrency", "ai_gen_max_concurrency", mode="before"
+    )
+    @classmethod
+    def _blank_role_concurrency_means_inherit(cls, value: object) -> object:
+        # 设置页把「未填写」存成空串，必须解析成 None（继承主并发）而不是
+        # -1/0：0 在这里是「只有全局层」的显式语义，两者不能混。
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     ai_vision_enabled: bool = Field(default=False, alias="AI_VISION_ENABLED")
     """主模型支持图片输入（视觉模型）时开启：含图消息将 OCR 文本连同图片

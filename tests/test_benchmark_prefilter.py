@@ -77,6 +77,37 @@ class TestMergePrefilterResilience:
         assert judge.await_count == 1
         assert result.predicted is False
 
+    async def test_embed_failure_is_counted_in_report_errors(self):
+        """嵌入失败虽被预筛回退吞掉，仍要计入报告错误合计（判官成功也一样）。
+
+        失败模式：异常被 `except Exception` 吃掉后判官照常回，报告 `ai_errors`
+        显示零——读者看不出这一轮的嵌入观测链路出过故障。
+        """
+        from briefdesk import telemetry
+        from briefdesk.config import config
+
+        telemetry.reset_for_tests()
+        judge = AsyncMock(return_value=True)
+        try:
+            with (
+                patch.object(config, "telemetry_enabled", True),
+                patch.object(
+                    bench_engine.ai_ports,
+                    "embed_texts",
+                    AsyncMock(side_effect=RuntimeError("down")),
+                ),
+                patch.object(bench_engine, "judge_merge", judge),
+            ):
+                payload, _evals = await bench_engine.run_benchmark_cases(
+                    {"merge": [_merge_case()]}
+                )
+            counters = telemetry.snapshot()["counters"]
+        finally:
+            telemetry.reset_for_tests()
+        assert judge.await_count == 1, "预筛失败仍必须回退到判官"
+        assert payload["ai_errors"]["total"] >= 1
+        assert counters.get("benchmark.merge.prefilter_embed.error|") == 1
+
     async def test_low_cosine_skips_judge(self):
         """正常低于阈值：不调判官，predicted=False 且 skipped=True。"""
         judge = AsyncMock(return_value=True)

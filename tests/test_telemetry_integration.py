@@ -189,6 +189,9 @@ class TestJudgeSourceDimension:
         )
         assert verdict is True
         assert telemetry.snapshot()["counters"]["judge.dedup.call|weflow"] == 1
+        # 角色实收：AsyncMock 接受任何 kwargs，返回值断言发现不了「role 没接上」
+        # 这条断线，必须直接看供应商收到的调用参数。
+        assert provider.chat.await_args.kwargs["role"] == "judge"
 
     async def test_merge_judge_carries_tail_source(self):
         from briefdesk.plugins.merge.engine import judge_merge
@@ -198,6 +201,7 @@ class TestJudgeSourceDimension:
         ai_ports.set_ai(provider)
         assert await judge_merge("a", "b", "c", "d", source="qqflow") is False
         assert telemetry.snapshot()["counters"]["judge.merge.call|qqflow"] == 1
+        assert provider.chat.await_args.kwargs["role"] == "judge"
 
     async def test_title_rewrite_carries_source(self):
         from briefdesk.plugins.merge.engine import summarize_title
@@ -207,6 +211,7 @@ class TestJudgeSourceDimension:
         ai_ports.set_ai(provider)
         assert await summarize_title("旧标题", "关键信息", "原文", source="bench") == "新标题"
         assert telemetry.snapshot()["counters"]["title.merge.call|bench"] == 1
+        assert provider.chat.await_args.kwargs["role"] == "gen"
 
 
 class TestRagChatFallback:

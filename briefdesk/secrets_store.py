@@ -46,6 +46,8 @@ SERVICE_NAME = "briefdesk"
 # 它们是密钥环存储层的物理分割（见 DB_KEYS_* 助手），对用户/CLI/UI 完全透明。
 SECRET_NAMES = (
     "AI_API_KEY",
+    "AI_JUDGE_API_KEY",
+    "AI_GEN_API_KEY",
     "EMBED_API_KEY",
     "WEFLOW_API_TOKEN",
     "WEFLOW_IMG_AES_KEY",

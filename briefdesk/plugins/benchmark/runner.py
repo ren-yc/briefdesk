@@ -37,7 +37,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from briefdesk import ai_ports
+from briefdesk import ai_ports, telemetry
 from briefdesk.config import config
 from briefdesk.db import close_db
 from briefdesk.plugin.base import (
@@ -103,6 +103,11 @@ class _StubProvider(AIProvider):
     只覆盖基准的四个功能；**认不出来就抛错**而不是编一个看起来有效的结果——
     静默的假结果会让基准指标看起来正常却毫无意义。
     不启用嵌入（is_embedding_enabled False），避免造假向量把判重路径带偏。
+
+    chat 补了与正式协议一致的 role/model/api_base/api_key 参数并用纯计数回执
+    记录收到的角色：替身不经过供应商引擎，没有 SDK mock 能证明「role 真的传到了
+    这里」，只能由它自己记。这些计数只进 `benchmark.stub.chat.<role>` 遥测桶，
+    不是出境尝试——替身没有网络请求，把角色回执记进出入桶会让「零出境」假绿。
     """
 
     _MARKERS: tuple[tuple[str, str], ...] = (
@@ -120,8 +125,17 @@ class _StubProvider(AIProvider):
         max_tokens: int,
         timeout: float | None = None,
         max_retries: int | None = None,
+        role: str = "",
+        model: str = "",
+        api_base: str = "",
+        api_key: str = "",
     ) -> ChatResponse:
-        del temperature, max_tokens, timeout, max_retries  # 替身不看采样参数
+        # 替身不看采样参数与通道取值；role 只用于回执计数。
+        del temperature, max_tokens, timeout, max_retries, model, api_base, api_key
+        # 与正式端口/引擎同一套合法值校验：直接调用替身时拼错的 role 也要响亮
+        # 失败，不能先记一个 `benchmark.stub.chat.<乱码>` 回执再照常返回。
+        role = ai_ports.validate_role(role)
+        telemetry.record(f"benchmark.stub.chat.{role or 'main'}")
         system = ""
         user = ""
         for m in messages:
@@ -282,6 +296,20 @@ async def _load_web(feature: str, cases_dirs: list[Path]) -> list[BaseCase]:
 # ── 主流程 ──
 
 
+def _apply_ai_profile() -> None:
+    """应用父进程下传的角色生效档案（子进程加载 Settings 之后、解析请求之前）。
+
+    档案只用于表达 env 表达不了的状态（未设置 vs 显式继承、生成角色缺省预算 1）。
+    没有档案（CLI 直跑、旧父进程）时保持子进程按自身环境解析的结果，不猜。
+    """
+    raw = os.environ.get("BRIEFDESK_BENCH_AI_PROFILE", "")
+    if not raw:
+        return
+    from briefdesk.ai_roles import apply_profile
+
+    apply_profile(config, json.loads(raw))
+
+
 async def _run(args: argparse.Namespace, run_dir: Path, run_id: str) -> int:
     features = list(FEATURES) if "all" in args.features else list(args.features)
     meta_path = run_dir / "meta.json"
@@ -309,6 +337,7 @@ async def _run(args: argparse.Namespace, run_dir: Path, run_id: str) -> int:
     exit_code = EXIT_INTERNAL
     detail: dict[str, Any] = {}
     try:
+        _apply_ai_profile()
         # 先载入用例：数据集声明的类别要喂给建库步骤（fromweb 没有声明则为 None，
         # 由 init_schema 播种默认类别）。装载本身不碰库。
         cases_by_feature, categories, dataset_label = await _load_cases(args, features)

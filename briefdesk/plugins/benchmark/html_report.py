@@ -1,8 +1,12 @@
 """自包含 HTML 图表报告 — 内联 CSS + SVG 图表，无外部资源，浏览器直接打开。
 
 输入与 JSON 导出共用同一 payload（engine._build_payload 产物）：
-{"run_id", "generated_at", "model", "concurrency", "config",
- "elapsed_sec", "features": {feature: {"dataset", "elapsed_sec", "summary": {...}, "cases": [逐用例 dict]}}}
+{"run_id", "generated_at", "model", "concurrency", "config", "egress_summary",
+ "ai_roles", "stub_role_counts", "elapsed_sec",
+ "features": {feature: {"dataset", "elapsed_sec", "summary": {...}, "cases": [逐用例 dict]}}}
+
+新字段按「缺字段显示 -」处理：历史报告没有角色快照与出境摘要，渲染层不得因为
+字段缺席而报错，也不得把缺席读成「零出境/未激活」。
 """
 
 from __future__ import annotations
@@ -87,6 +91,106 @@ def _provider_text(config: dict[str, Any], key: str) -> str:
     return label
 
 
+def _role_text(payload: dict[str, Any], role: str) -> str:
+    """角色通道快照的单行展示；旧报告没有该字段时显示「-」。
+
+    只消费脱敏字段（供应商枚举、模型、JSON/effort、预算），绝不拼接 URL——
+    报告会长期落盘、也可能被贴进 issue，主机名与端口属隐私面。
+    """
+    roles = payload.get("ai_roles")
+    if not isinstance(roles, dict):
+        return "-"
+    entry = roles.get(role)
+    if not isinstance(entry, dict):
+        return "-"
+    if not entry.get("active"):
+        return "未激活（回退主通道）"
+    state = entry.get("concurrency_state")
+    budget = entry.get("max_concurrency")
+    if state == "inherit":
+        budget_text = "继承主并发"
+    elif budget:
+        budget_text = f"并发 {budget}"
+    else:
+        budget_text = "仅受全局限制"
+    return (
+        f"{entry.get('provider') or '未配置'} / {entry.get('model', '')}"
+        f" · JSON {entry.get('json_mode', '')}"
+        f" · 推理 {entry.get('reasoning_effort', '')} · {budget_text}"
+    )
+
+
+def _egress_text(payload: dict[str, Any]) -> str:
+    """发送尝试与 SDK 重试的单行展示；未知与不完整观测绝不用确定数字表达。
+
+    四个必须区分的事实：
+
+    - `attempt_total` 是**本地 + 远端**的合计，标签不能写成「远端尝试」；
+    - 遥测关闭时计数为空，显示「未知」而不是「0」；
+    - `sdk_retry_observed=true` 只表示**至少一次**发送的观测可用，不表示全部；
+      只有 `observed_total >= attempt_total` 才敢说「全部发送均被观测」，否则
+      重试数字只是已观测部分、可能偏小；
+    - 未观测到重试头时，不能把 0 当成已确认的零重试。
+    """
+    summary = payload.get("egress_summary")
+    if not isinstance(summary, dict):
+        return "-"
+    config = payload.get("config")
+    telemetry_enabled = (
+        config.get("telemetry_enabled") if isinstance(config, dict) else None
+    )
+    if telemetry_enabled is False:
+        return "未知（遥测关闭：未记录发送尝试与 SDK 重试）"
+    attempts = summary.get("attempt_total")
+    remote_attempts = summary.get("remote_attempt_total")
+    local_attempts = summary.get("local_attempt_total")
+    if (
+        isinstance(attempts, int)
+        and isinstance(remote_attempts, int)
+        and isinstance(local_attempts, int)
+    ):
+        attempts_text = (
+            f"总发送尝试 {attempts}（本地 {local_attempts}、远端 {remote_attempts}）"
+        )
+    elif isinstance(attempts, int):
+        attempts_text = f"总发送尝试 {attempts}（含本地与远端）"
+    else:
+        attempts_text = "总发送尝试未知"
+    retries = summary.get("sdk_retry_total")
+    observed = summary.get("sdk_retry_observed")
+    observed_total = summary.get("observed_total")
+    if isinstance(attempts, int) and attempts == 0:
+        retry_text = "SDK 重试未发生（无发送尝试）"
+    elif (
+        observed is True
+        and isinstance(observed_total, int)
+        and isinstance(attempts, int)
+        and observed_total >= attempts
+    ):
+        retry_text = f"SDK 重试 {retries}（全部发送均被观测）"
+    elif observed is True and isinstance(observed_total, int):
+        retry_text = (
+            f"已观测 SDK 重试 {retries}"
+            f"（可能偏小：仅 {observed_total}/{attempts} 次发送完成观测）"
+        )
+    elif observed is True:
+        # 旧报告没有 observed_total：只能确认观测链路通过，不能确认覆盖完整
+        retry_text = f"已观测 SDK 重试 {retries}（覆盖不全，可能偏小）"
+    else:
+        # 未观测到重试头或钩子未生效：重试次数未知，不能显示数字
+        retry_text = "SDK 重试未知（未观测到重试头）"
+    text = f"{attempts_text} · {retry_text}"
+    if telemetry_enabled is None:
+        # 旧报告缺该字段：能显示已有计数，但可用性无法由报告本身确认
+        text += " · 遥测状态未知"
+    stub_counts = payload.get("stub_role_counts")
+    if isinstance(stub_counts, dict) and stub_counts:
+        text += " · 替身回执 " + "、".join(
+            f"{role} {count}" for role, count in sorted(stub_counts.items())
+        )
+    return text
+
+
 def _header(payload: dict[str, Any]) -> str:
     """报告头：运行状态与配置分两行，避免一行过长折成两截。
 
@@ -107,6 +211,9 @@ def _header(payload: dict[str, Any]) -> str:
     ]
     config_meta = [
         ("JSON 模式", config.get("json_mode", "")),
+        ("判官通道", _role_text(payload, "judge")),
+        ("生成通道", _role_text(payload, "gen")),
+        ("出境观测", _egress_text(payload)),
         ("分类最大输出", config.get("max_classify_tokens", "")),
         ("视觉分类", vision),
         ("视觉图片上限", config.get("vision_max_images", "")),

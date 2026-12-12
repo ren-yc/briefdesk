@@ -95,6 +95,21 @@ def _constraints(field: Any) -> dict[str, Any]:
     return result
 
 
+def _is_optional_int(annotation: Any) -> bool:
+    """字段是否为 `int | None`：这类数字字段允许空串表达「继承」。
+
+    只有可选数字才有「未填写」语义（如角色通道并发：空 = 继承主预算）。普通
+    `int` 字段仍拒绝空串——把「清空输入」当成恢复默认会让用户在没察觉的情况下
+    改配置语义，行内「恢复默认」才是删除草稿的唯一入口。
+    """
+    origin = get_origin(annotation)
+    if origin not in (Union, types.UnionType):
+        return False
+    args = get_args(annotation)
+    non_none = [arg for arg in args if arg is not type(None)]
+    return len(non_none) == 1 and len(args) == 2 and non_none[0] is int
+
+
 def _render_default(value: Any) -> dict[str, Any]:
     """把字段默认值转成可下发的 JSON 值；不可下发（字典/Decimal 等）时返回空 dict。"""
     if isinstance(value, (list, tuple)):
@@ -193,6 +208,7 @@ def build_settings_schema(
         kind, number_kind = _field_type(field.annotation)
         if key in options:
             kind = "select"
+        allow_empty_inherit = _is_optional_int(field.annotation)
         item: dict[str, Any] = {
             "key": key,
             "type": kind,
@@ -206,6 +222,10 @@ def build_settings_schema(
             "applyWhen": apply_when.get(name, "restart"),
             "running": running,
         }
+        if allow_empty_inherit:
+            # 前端据此允许真空值提交（表示继承），并阻止 validity.badInput 的
+            # 非法输入被当成空值提交；普通数字字段保持「空数字不入 payload」。
+            item["allowEmptyInherit"] = True
         if number_kind is not None:
             item["numberKind"] = number_kind
         if name in hints:
@@ -313,6 +333,10 @@ def normalize_setting(meta: dict[str, Any], raw: str) -> str:
             raise ValueError(f"非法选项 {raw!r}")
         return raw
     if setting_type == "number":
+        # 可选数字的空串是「继承」的显式值，必须在此放行：schema 侧给了
+        # allowEmptyInherit，暂存层却不接受，两条路径对同一份输入给出不同答案。
+        if meta.get("allowEmptyInherit") and isinstance(raw, str) and not raw.strip():
+            return ""
         try:
             if meta.get("numberKind") == "integer":
                 number_value: int | float = int(raw)

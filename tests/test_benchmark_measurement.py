@@ -625,6 +625,8 @@ class TestProviderLabel:
 
     def test_snapshot_has_no_endpoint_leak(self):
         """快照只落枚举：完整 URL 含主机名，报告 JSON 会长期落盘、也可能被贴进 issue。"""
+        from briefdesk import ai_roles
+
         with (
             patch("briefdesk.plugins.benchmark.engine.config") as cfg,
         ):
@@ -633,6 +635,7 @@ class TestProviderLabel:
             cfg.ai_max_concurrency = 1
             cfg.ai_reasoning_effort = "off"
             cfg.ai_json_mode = "auto"
+            cfg.ai_model = "deepseek-v4-flash"
             cfg.max_classify_tokens = 4096
             cfg.ai_vision_enabled = False
             cfg.ai_vision_max_images = 4
@@ -645,12 +648,42 @@ class TestProviderLabel:
             cfg.dedup_strong_threshold = 0.99
             cfg.merge_prefilter_threshold = -1.0
             cfg.ai_pseudonymize_names = "auto"
+            cfg.ai_judge_model = "judge-model"
+            cfg.ai_judge_api_base = "https://judge.internal.invalid:8443/v1"
+            cfg.ai_judge_api_key = "sk-judge-secret-should-not-leak"
+            cfg.ai_judge_json_mode = "off"
+            cfg.ai_judge_reasoning_effort = "low"
+            cfg.ai_judge_max_concurrency = 2
+            cfg.ai_gen_model = ""
+            cfg.ai_gen_api_base = "http://10.1.2.3:9/v1"
+            cfg.ai_gen_api_key = ""
+            cfg.ai_gen_json_mode = ""
+            cfg.ai_gen_reasoning_effort = ""
+            cfg.ai_gen_max_concurrency = 1
+            # 角色解析读 model_fields_set 判「显式并发」；Mock 没有该属性时
+            # 显式来源判定会直接报错，这里给空集合（等价于全部按缺省值）。
+            cfg.model_fields_set = set()
             snap = bench_engine.benchmark_config_snapshot()
+            roles = ai_roles.role_report_snapshot(cfg)
         assert snap["chat_provider"] == "deepseek"
         assert snap["embed_provider"] == "ollama"
         assert snap["pseudonymize_names"] == "auto"
         assert isinstance(snap["telemetry_enabled"], bool)
         assert "://" not in json.dumps(snap, ensure_ascii=False)
+        # 角色快照只留供应商枚举与模型名：端点、Key、host、port 一律不出现
+        assert roles["judge"]["active"] is True
+        assert roles["judge"]["provider"] == "custom"
+        assert roles["judge"]["max_concurrency"] == 2
+        assert roles["judge"]["json_mode"] == "off"
+        rendered = json.dumps(roles, ensure_ascii=False)
+        for leaked in (
+            "://",
+            "internal.invalid",
+            "8443",
+            "10.1.2.3",
+            "sk-judge",
+        ):
+            assert leaked not in rendered, f"角色快照泄漏了 {leaked}"
 
 
 class TestDedupItemKeyConflicts:

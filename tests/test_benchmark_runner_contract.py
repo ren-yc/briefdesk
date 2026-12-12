@@ -20,7 +20,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+
+from pydantic import SecretStr
 
 from briefdesk import ai_ports
 from briefdesk.config import config
@@ -345,10 +348,53 @@ class RunnerSpawnTest(unittest.TestCase):
             self.assertTrue(scratch.exists())
 
 
+async def test_stub_provider_accepts_role_without_type_error() -> None:
+    """直接调用替身：补了与协议一致的签名后，judge/gen 不再 TypeError。"""
+    from briefdesk.plugins.benchmark.runner import _StubProvider
+
+    stub = _StubProvider()
+    dedup_resp = await stub.chat(
+        [
+            {"role": "system", "content": "信息去重助手"},
+            {"role": "user", "content": "A vs B"},
+        ],
+        temperature=0.1,
+        max_tokens=128,
+        role="judge",
+    )
+    assert dedup_resp.choices[0].message.content
+    title_resp = await stub.chat(
+        [{"role": "system", "content": "重拟一个标题"}],
+        temperature=0.1,
+        max_tokens=64,
+        role="gen",
+    )
+    assert title_resp.choices[0].message.content
+    # 未知 role 与正式端口同一套校验：直接调用替身也必须响亮失败，且不留下
+    # 以乱码角色为名的回执计数（否则报告里会出现一个不存在的角色桶）。
+    from briefdesk import telemetry
+
+    try:
+        await stub.chat(
+            [{"role": "system", "content": "信息去重助手"}],
+            temperature=0.1,
+            max_tokens=128,
+            role="judgee",
+        )
+    except ValueError as exc:
+        assert "未知的 AI 角色" in str(exc)
+    else:  # pragma: no cover — 不抛说明替身绕过了统一校验
+        raise AssertionError("未知 role 应直接 ValueError")
+    counters = telemetry.snapshot().get("counters") or {}
+    assert "benchmark.stub.chat.judgee|" not in counters
+
+
 class RunnerStubSpawnTest(unittest.TestCase):
     """真实 spawn + AI 替身：验证替身入口可达，且替身不吃网络也能跑完。
 
-    与上面的离线用例互补——那条路径根本不调 AI，这条一定调。
+    与上面的离线用例互补——那条路径根本不调 AI，这条一定调。额外证明角色契约
+    真的接到了替身：报告里的 `stub_role_counts` 是替身收到的 role 纯计数回执，
+    它非零而 `egress_summary` 的发送尝试为零，才算「角色传到了、但没出境」。
     """
 
     def test_spawned_run_with_ai_stub(self) -> None:
@@ -387,13 +433,33 @@ class RunnerStubSpawnTest(unittest.TestCase):
                 timeout=300,
                 # EMBED_API_BASE 置空：嵌入去重关掉，判重缓存才不会去建向量——
                 # 只跳过 chat 并不等于离线，开发机的 .env 往往配了嵌入端点。
+                # 遥测与角色字段显式钉住：宿主项目 .env 的
+                # TELEMETRY_ENABLED=false / AI_GEN_MODEL=custom 会让零值断言与
+                # 「未激活角色」快照随机器漂移。
                 env={
                     **os.environ,
                     "PYTHONIOENCODING": "utf-8",
                     "EMBED_API_BASE": "",
+                    "TELEMETRY_ENABLED": "true",
+                    "AI_PSEUDONYMIZE_NAMES": "off",
+                    "AI_JUDGE_MODEL": "",
+                    "AI_JUDGE_API_BASE": "",
+                    "AI_JUDGE_API_KEY": "",
+                    "AI_JUDGE_JSON_MODE": "",
+                    "AI_JUDGE_REASONING_EFFORT": "",
+                    # 空串 = 显式继承，不会像 "0"/"1" 那样构成「显式非空并发」
+                    # 而误把角色激活（激活条件是显式非空值）。
+                    "AI_JUDGE_MAX_CONCURRENCY": "",
+                    "AI_GEN_MODEL": "",
+                    "AI_GEN_API_BASE": "",
+                    "AI_GEN_API_KEY": "",
+                    "AI_GEN_JSON_MODE": "",
+                    "AI_GEN_REASONING_EFFORT": "",
+                    "AI_GEN_MAX_CONCURRENCY": "",
                 },
             )
             self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+            self.assertNotIn("TypeError", proc.stderr)
             lines = _read_lines(run_dir / "progress.jsonl")
             self.assertEqual(lines[-1]["kind"], "done")
             payload = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
@@ -404,6 +470,189 @@ class RunnerStubSpawnTest(unittest.TestCase):
             # 替身恒判「不重复」而用例期望 same=true → 记一个假阴性。
             self.assertEqual(summary["skipped"], 0)
             self.assertEqual((summary["tp"], summary["fn"]), (0, 1))
+            # 角色实收：判官调用带着 role=judge 到达替身；回执是纯计数，不进
+            # 出境桶——替身没有网络请求，把它算成发送会让「零出境」假绿。
+            counts = payload["stub_role_counts"]
+            self.assertGreaterEqual(counts.get("judge", 0), 1, counts)
+            self.assertEqual(payload["egress_summary"]["attempt_total"], 0)
+            self.assertEqual(payload["ai_errors"]["total"], 0)
+            # 角色快照来自子进程读到的环境：全部角色键为空 → 未激活；并发字段
+            # 显式空表示继承主预算（不是 unset，因为 env 里确实提供了空值）。
+            self.assertFalse(payload["ai_roles"]["judge"]["active"])
+            self.assertFalse(payload["ai_roles"]["gen"]["active"])
+            self.assertEqual(
+                payload["ai_roles"]["gen"]["concurrency_state"], "inherit"
+            )
+            self.assertNotIn("://", json.dumps(payload["ai_roles"], ensure_ascii=False))
+
+        # 发送正控：在**同一套引擎与计数代码**上模拟一次远端 SDK 发送，证明出境
+        # 计数入口真的会转动——只断言替身回执非零推不出这个结论（回归：施工单
+        # 要求 stub 零值必须有启用遥测的真实发送正控）。
+        # 正控必须隔离环境：固定遥测与主/备用客户端，并清掉角色端点，否则项目
+        # .env 或角色配置会让「远端桶加一」指向别的目标（主端点本地时还会误红）。
+        from briefdesk import telemetry
+        from briefdesk.config import config
+        from briefdesk.plugins.ai_provider import engine
+
+        probe = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=AsyncMock(
+                        return_value=SimpleNamespace(
+                            choices=[
+                                SimpleNamespace(
+                                    message=SimpleNamespace(content="ok"),
+                                    finish_reason="stop",
+                                )
+                            ]
+                        )
+                    )
+                )
+            )
+        )
+        probe.with_options = lambda **_kwargs: probe
+        original_fields = set(config.model_fields_set)
+        with (
+            patch.object(config, "telemetry_enabled", True),
+            patch.object(config, "ai_api_base", "https://egress-probe.invalid/v1"),
+            patch.object(config, "ai_api_key", SecretStr("")),
+            patch.object(config, "ai_model", "probe-model"),
+            patch.object(config, "ai_json_mode", "auto"),
+            patch.object(config, "ai_reasoning_effort", "auto"),
+            patch.object(config, "ai_max_concurrency", 4),
+            patch.object(config, "ai_judge_model", ""),
+            patch.object(config, "ai_judge_api_base", ""),
+            patch.object(config, "ai_judge_api_key", SecretStr("")),
+            patch.object(config, "ai_judge_json_mode", ""),
+            patch.object(config, "ai_judge_reasoning_effort", ""),
+            patch.object(config, "ai_judge_max_concurrency", 0),
+            patch.object(config, "__pydantic_fields_set__", set()),
+            patch.object(engine, "get_ai_client", return_value=probe),
+            patch.object(engine, "get_alt_client", return_value=probe),
+        ):
+            baseline = dict(telemetry.snapshot().get("counters") or {})
+            asyncio.run(
+                engine.chat(
+                    [{"role": "user", "content": "虚构请求"}],
+                    role="judge",
+                    temperature=0.1,
+                    max_tokens=8,
+                )
+            )
+        counters = telemetry.snapshot().get("counters") or {}
+        # pydantic 的 setattr 会把被覆盖字段记进显式来源集合；不还原会让后续
+        # 用例把临时覆盖读成「用户显式配置」（显式并发是角色激活条件之一）。
+        config.__pydantic_fields_set__ = original_fields
+        remote_delta = counters.get(
+            "ai.egress.remote_attempt.chat.judge|", 0
+        ) - baseline.get("ai.egress.remote_attempt.chat.judge|", 0)
+        local_delta = counters.get("ai.local.attempt.chat.judge|", 0) - baseline.get(
+            "ai.local.attempt.chat.judge|", 0
+        )
+        self.assertEqual(remote_delta, 1, "真实远端发送正控应把远端尝试桶加一")
+        self.assertEqual(local_delta, 0, "固定主端点后不得落进本地发送桶")
+
+
+class RunnerRealSendSpawnTest(unittest.TestCase):
+    """同一子进程链路里的真实引擎发送正控：不可达本地端点也计入尝试与错误桶。
+
+    替身路径不经过供应商引擎，零出境与零错误只能证明「没接网络」；这里用真实
+    供应商打一个必然连接失败的本地端点，证明子进程里的发送尝试与 AI 错误桶确实
+    可观测，再与 stub 的零值对照。
+    """
+
+    def test_spawned_real_provider_unreachable_counts_attempt_and_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cases_dir = base / "cases"
+            cases_dir.mkdir()
+            (cases_dir / "dedup.json").write_text(
+                json.dumps(_AI_DATASET, ensure_ascii=False), encoding="utf-8"
+            )
+            run_dir = base / "run"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "briefdesk.plugins.benchmark.runner",
+                    "--run-dir",
+                    str(run_dir),
+                    "--db",
+                    str(base / "scratch.sqlite"),
+                    "--features",
+                    "dedup",
+                    "--source",
+                    "file",
+                    "--cases-dir",
+                    str(cases_dir),
+                    "--ai-provider",
+                    "real",
+                ],
+                check=False,
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=300,
+                env={
+                    **os.environ,
+                    "PYTHONIOENCODING": "utf-8",
+                    "EMBED_API_BASE": "",
+                    "TELEMETRY_ENABLED": "true",
+                    # 主端点与两角色端点全部显式钉到本机拒连地址：源码模式子进程
+                    # 仍会读项目 .env，只锁主端点时判官可能被角色配置带到别的
+                    # 目标，失败仍满足「尝试与错误非零」却证明不了指定目标。
+                    "AI_API_BASE": "http://127.0.0.1:1/v1",
+                    "AI_API_KEY": "probe-key",
+                    "AI_MODEL": "main-probe",
+                    "AI_JSON_MODE": "auto",
+                    "AI_REASONING_EFFORT": "auto",
+                    "AI_MAX_CONCURRENCY": "4",
+                    "AI_PSEUDONYMIZE_NAMES": "off",
+                    "AI_JUDGE_MODEL": "judge-probe",
+                    "AI_JUDGE_API_BASE": "http://127.0.0.1:1/v1",
+                    "AI_JUDGE_API_KEY": "judge-probe-key",
+                    "AI_JUDGE_JSON_MODE": "",
+                    "AI_JUDGE_REASONING_EFFORT": "",
+                    "AI_JUDGE_MAX_CONCURRENCY": "0",
+                    "AI_GEN_MODEL": "",
+                    "AI_GEN_API_BASE": "",
+                    "AI_GEN_API_KEY": "",
+                    "AI_GEN_JSON_MODE": "",
+                    "AI_GEN_REASONING_EFFORT": "",
+                    "AI_GEN_MAX_CONCURRENCY": "1",
+                },
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+            self.assertNotIn("TypeError", proc.stderr)
+            payload = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+            summary = payload["egress_summary"]
+            self.assertGreaterEqual(
+                summary["attempt_total"], 1,
+                "真实引擎发起过发送，尝试计数必须大于零",
+            )
+            # 实际目标断言：角色端点被固定为本机地址，发送必须落进本地桶且没有
+            # 远端尝试——只断言总量非零时，角色端点被 .env 带偏也会误绿。
+            self.assertEqual(
+                summary["remote_attempt_total"], 0,
+                f"所有端点均已固定为本地，不应出现远端尝试：{summary}",
+            )
+            self.assertGreaterEqual(
+                summary["local_attempt_total"], 1,
+                f"发送目标应是本机拒连地址：{summary}",
+            )
+            self.assertGreaterEqual(
+                payload["ai_errors"]["total"], 1,
+                "连接失败必须落进 AI 错误桶；全零说明错误计数链路没接上",
+            )
+            # 角色配置确实被子进程采用（判官被显式模型激活、模型名来自本夹具）
+            judge_role = payload["ai_roles"]["judge"]
+            self.assertTrue(judge_role["active"], judge_role)
+            self.assertEqual(judge_role["model"], "judge-probe", judge_role)
+            self.assertEqual(judge_role["concurrency_state"], "explicit")
+            self.assertEqual(payload["stub_role_counts"], {})
+            self.assertNotIn("://", json.dumps(payload["ai_roles"], ensure_ascii=False))
 
 
 if __name__ == "__main__":

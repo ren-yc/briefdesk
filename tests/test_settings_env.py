@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 from unittest.mock import patch
 
 import keyring
@@ -283,11 +283,13 @@ class EnvRoutesTest(StagedFileTestCase):
             self.assertIn(item["source"], ("default", "dotenv", "env", "override"))
             self.assertIn("current", item)
             self.assertIn("staged", item)
-        self.assertEqual(len(data["secrets"]), 10)
+        self.assertEqual(len(data["secrets"]), 12)
         self.assertEqual(
             {s["name"] for s in data["secrets"]},
             {
                 "AI_API_KEY",
+                "AI_JUDGE_API_KEY",
+                "AI_GEN_API_KEY",
                 "EMBED_API_KEY",
                 "WEFLOW_API_TOKEN",
                 "WEFLOW_IMG_AES_KEY",
@@ -521,7 +523,7 @@ class EnvRoutesTest(StagedFileTestCase):
             data = self.client.get("/api/settings/env").json()
         self.assertEqual(
             {secret["name"] for secret in data["secrets"]},
-            {"AI_API_KEY", "EMBED_API_KEY"},
+            {"AI_API_KEY", "EMBED_API_KEY", "AI_JUDGE_API_KEY", "AI_GEN_API_KEY"},
         )
 
     def test_core_schema_is_derived_from_settings_fields(self) -> None:
@@ -837,7 +839,7 @@ class SecretConfiguredLiveTest(StagedFileTestCase):
         失败模式：`_secret_effective` 用 schema/env 键查 keyring，而真实链
         `KeyringSource._read_value` 用 `KEYRING_FIELDS` 的值查——两串分叉时徽章
         静默报未配置（查了个不存在的名），旧实现从实例取值不受此影响，是活判定
-        **新引入**的耦合。今天 10 对全等；此用例把它变成响亮失败。
+        **新引入**的耦合。今天 12 对全等；此用例把它变成响亮失败。
         """
         from pydantic_settings import BaseSettings
 
@@ -857,7 +859,7 @@ class SecretConfiguredLiveTest(StagedFileTestCase):
         for model in models:
             for field_name, secret_name in getattr(model, "KEYRING_FIELDS", {}).items():
                 pairs.add((secret_name, field_env_key(model, field_name)))
-        self.assertEqual(len(pairs), 10, f"密钥对数与现状不符：{len(pairs)} 对——新增密钥时同步核对")
+        self.assertEqual(len(pairs), 12, f"密钥对数与现状不符：{len(pairs)} 对——新增密钥时同步核对")
         for secret_name, env_key in pairs:
             self.assertEqual(
                 env_key,
@@ -1784,3 +1786,176 @@ class ModelRegistryContractTest(unittest.TestCase):
         self.assertIsNotNone(refrozen)
         assert refrozen is not None
         self.assertEqual(refrozen["REGPROBE_THRESHOLD"], "override")
+
+
+class RoleChannelEnvRoutesTest(StagedFileTestCase):
+    """角色通道配置的上屏面：13 项中文文案/枚举 options/空并发继承/生效快照。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.client = TestClient(
+            srv.app,
+            base_url="http://localhost",
+            headers={"Origin": "http://localhost"},
+        )
+
+    def test_role_fields_have_curated_copy_and_options(self) -> None:
+        from briefdesk.config import (
+            ROLE_JSON_MODE_VALUES,
+            ROLE_REASONING_EFFORT_VALUES,
+        )
+
+        items = {
+            item["key"]: item
+            for item in self.client.get("/api/settings/env").json()["items"]
+        }
+        role_fields = {
+            "AI_JUDGE_MODEL",
+            "AI_JUDGE_API_BASE",
+            "AI_JUDGE_JSON_MODE",
+            "AI_JUDGE_REASONING_EFFORT",
+            "AI_JUDGE_MAX_CONCURRENCY",
+            "AI_GEN_MODEL",
+            "AI_GEN_API_BASE",
+            "AI_GEN_JSON_MODE",
+            "AI_GEN_REASONING_EFFORT",
+            "AI_GEN_MAX_CONCURRENCY",
+            # 两把 role 密钥的文案也登记在覆盖层（密钥项由 secrets 面板消费）
+            "AI_JUDGE_API_KEY",
+            "AI_GEN_API_KEY",
+            # 既有隐私开关也在这一层
+            "AI_PSEUDONYMIZE_NAMES",
+        }
+        from briefdesk.server.routes_settings_env import _CORE_UI
+
+        self.assertEqual(role_fields, set(_CORE_UI) & role_fields)
+        for key in role_fields:
+            if key in items:
+                self.assertTrue(items[key]["label"], f"{key} 缺中文文案")
+
+        for key in ("AI_JUDGE_JSON_MODE", "AI_GEN_JSON_MODE"):
+            self.assertEqual(items[key]["type"], "select")
+            self.assertEqual(items[key]["options"], list(ROLE_JSON_MODE_VALUES))
+            self.assertIn("继承主通道", items[key]["emptyOptionLabel"])
+        for key in ("AI_JUDGE_REASONING_EFFORT", "AI_GEN_REASONING_EFFORT"):
+            self.assertEqual(items[key]["type"], "select")
+            self.assertEqual(
+                items[key]["options"], list(ROLE_REASONING_EFFORT_VALUES)
+            )
+        for key in ("AI_JUDGE_MAX_CONCURRENCY", "AI_GEN_MAX_CONCURRENCY"):
+            self.assertEqual(items[key]["type"], "number")
+            self.assertTrue(items[key]["allowEmptyInherit"])
+            self.assertEqual(items[key]["min"], 0)
+            self.assertIn("留空", items[key]["hint"])
+        # 普通数字字段不得继承空值语义
+        server_port = next(
+            i
+            for i in self.client.get("/api/settings/env").json()["items"]
+            if i["key"] == "SERVER_PORT"
+        )
+        self.assertNotIn("allowEmptyInherit", server_port)
+
+    def test_blank_role_concurrency_stages_and_means_inherit(self) -> None:
+        res = self.client.put(
+            "/api/settings/env",
+            json={"items": {"AI_GEN_MAX_CONCURRENCY": ""}},
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(read_staged(), {"AI_GEN_MAX_CONCURRENCY": ""})
+        self.assertEqual(res.json()["items"]["AI_GEN_MAX_CONCURRENCY"]["staged"], "")
+        # 下次启动解析为 None（继承主预算），不是 0（只有全局层）
+        self.assertIsNone(
+            res.json()["items"]["AI_GEN_MAX_CONCURRENCY"]["expected_value"]
+        )
+        # 普通数字字段仍拒绝空值（空不等于恢复默认）
+        self.assertEqual(
+            self.client.put(
+                "/api/settings/env", json={"items": {"SERVER_PORT": ""}}
+            ).status_code,
+            422,
+        )
+
+    def test_invalid_role_enums_rejected_by_put(self) -> None:
+        for key, value in (
+            ("AI_JUDGE_JSON_MODE", "maybe"),
+            ("AI_GEN_JSON_MODE", "ON"),
+            ("AI_JUDGE_REASONING_EFFORT", "highest"),
+            ("AI_JUDGE_MAX_CONCURRENCY", "-1"),
+        ):
+            self.assertEqual(
+                self.client.put(
+                    "/api/settings/env", json={"items": {key: value}}
+                ).status_code,
+                422,
+                (key, value),
+            )
+        self.assertEqual(read_staged(), {})
+
+    def test_invalid_role_enums_rejected_at_startup(self) -> None:
+        from pydantic import ValidationError
+
+        from briefdesk.config import Settings
+
+        for kwargs in (
+            {"AI_JUDGE_JSON_MODE": "maybe"},
+            {"AI_GEN_REASONING_EFFORT": "highest"},
+            {"AI_JUDGE_MAX_CONCURRENCY": "-1"},
+        ):
+            with self.assertRaises(ValidationError):
+                # kwargs 形态是动态键，mypy 无法对 pydantic __init__ 的重载收窄
+                Settings(_env_file=[], **cast("Any", kwargs))
+
+    def test_ai_channels_snapshot_has_no_secret(self) -> None:
+        data = self.client.get("/api/settings/env").json()
+        channels = data["aiChannels"]
+        self.assertEqual(set(channels), {"judge", "gen"})
+        serialized = json.dumps(channels, ensure_ascii=False)
+        for forbidden in ('"api_key"', "sk-", "Bearer"):
+            self.assertNotIn(forbidden, serialized)
+        for entry in channels.values():
+            self.assertEqual(
+                set(entry),
+                {
+                    "active",
+                    "model",
+                    "api_endpoint",
+                    "model_inherited",
+                    "api_base_inherited",
+                    "json_mode",
+                    "reasoning_effort",
+                    "max_concurrency",
+                    "concurrency_state",
+                    "has_api_key",
+                },
+            )
+            self.assertIn(entry["concurrency_state"], ("unset", "inherit", "explicit"))
+        # 未配置时两个角色都不激活：启动快照如实说明回退主通道
+        self.assertFalse(channels["judge"]["active"])
+        self.assertFalse(channels["gen"]["active"])
+
+    def test_ai_channels_show_effective_role_config(self) -> None:
+        """角色配置写入后快照显示生效值；端点去掉凭据与 query。"""
+        from briefdesk.config import config
+
+        original_fields = set(config.model_fields_set)
+        with (
+            patch.object(config, "ai_judge_model", "judge-model"),
+            patch.object(
+                config,
+                "ai_judge_api_base",
+                "https://judge.invalid/v1?token=secret#frag",
+            ),
+            patch.object(config, "ai_judge_max_concurrency", 2),
+            patch.object(config, "__pydantic_fields_set__", set()),
+        ):
+            channels = self.client.get("/api/settings/env").json()["aiChannels"]
+        config.__pydantic_fields_set__ = original_fields
+        judge = channels["judge"]
+        self.assertTrue(judge["active"])
+        self.assertEqual(judge["model"], "judge-model")
+        self.assertFalse(judge["model_inherited"])
+        self.assertEqual(judge["api_endpoint"], "https://judge.invalid/v1")
+        self.assertNotIn("secret", judge["api_endpoint"])
+        self.assertNotIn("?", judge["api_endpoint"])
+        self.assertEqual(judge["concurrency_state"], "explicit")
+        self.assertEqual(judge["max_concurrency"], 2)

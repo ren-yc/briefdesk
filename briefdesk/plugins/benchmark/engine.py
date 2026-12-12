@@ -20,9 +20,9 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
-from briefdesk import ai_ports, telemetry
+from briefdesk import ai_ports, ai_roles, telemetry
+from briefdesk.ai_roles import provider_label
 from briefdesk.config import config
 from briefdesk.db import ItemText, delete_items, get_item_texts_by_ids, insert_item
 from briefdesk.plugins.benchmark.metrics import (
@@ -72,51 +72,30 @@ FROMWEB_SOURCE_LABEL = "cases/*.fromweb.json"  # 网页导出用例的 dataset �
 _TELEMETRY_SOURCE = "bench"
 
 
-def provider_label(api_base: str) -> str:
-    """端点的脱敏归类：只输出 `ollama` / `deepseek` / `custom`，空配置输出空串。
-
-    为什么报告需要这一位：同一个模型名打到本机 ollama 与云端 API 的结果不可互比，
-    而报告此前只记 `model`——两轮看起来同配置、实为不同供应商，事后无从分辨，
-    回归对比就在比较两件不同的事。曾经直接记 `ai_api_base` 又走得太远：完整 URL
-    含主机名与端口（内网自建服务时就是内网拓扑），而报告 JSON 会长期留在用户目录、
-    也可能被贴进 issue，属隐私面。枚举是这两者之间唯一站得住的取舍。
-
-    解析用 `urlsplit`：无 scheme 的写法（`localhost:11434`）会被当成
-    scheme='localhost'、hostname 为 None → 归 `custom`。不猜、不补 scheme——
-    补出来的归类会让读者误信「这就是本机 ollama」。
-    """
-    if not api_base:
-        return ""
-    try:
-        parsed = urlsplit(api_base)
-        port = parsed.port
-    except ValueError:
-        # 端口越界等畸形 URL：降级 custom，绝不让基准因为一行配置而整轮失败
-        return "custom"
-    host = (parsed.hostname or "").lower()
-    if port == 11434 or "ollama" in host:
-        return "ollama"
-    if "deepseek" in host:
-        return "deepseek"
-    return "custom"
-
-
 def _egress_summary(baseline: dict[str, int]) -> dict[str, Any]:
     """出境观测摘要（脱敏）：只落汇总数字与可用性状态位。
 
     各桶逐键减去运行开始时的基线，避免历史调用混进本轮报告；不清空共享遥测。
-    `sdk_retry_observed` 表示本轮至少一次 create 的重试观测完整可用；为 false 时
-    重试次数未知——遥测关闭、钩子没挂上、头不可读或每次读到头时计数都失败，都会
-    落到这个状态，消费方不得把总数读成零。它为 true 只说明「观测链路至少转通过
-    一次」，不保证每个 create 都完整：另有 create 计数失败时，其重试未计入总数，
-    状态位仍为 true，读总数时按「可能偏小」理解。遥测关闭时其余数字为空同样按
-    未知理解。
+    `sdk_retry_observed` 表示本轮**至少一次** create 的重试观测完整可用（既有语义，
+    不改为「全部观测完成」）：为 false 时重试次数未知——遥测关闭、钩子没挂上、
+    头不可读或每次读到头时计数都失败，都会落到这个状态，消费方不得把总数读成零。
+    它为 true 只说明「观测链路至少转通过一次」，不保证每个 create 都完整。
+
+    观测完备性由 `observed_total` 单独表达：它与 `attempt_total` 同为「按显式
+    create 计数」，`observed_total >= attempt_total` 才说明全部发送的重试情况
+    都已观测；否则 `sdk_retry_total` 只是已观测部分，可能偏小。摘要同时拆出
+    本地/远端发送合计——只落汇总数字，不带端点、密钥或身份值。
     """
     counters = telemetry.snapshot().get("counters") or {}
-    attempts = sum(
+    remote_attempts = sum(
         value - baseline.get(key, 0)
         for key, value in counters.items()
-        if key.startswith(("ai.egress.remote_attempt.", "ai.local.attempt."))
+        if key.startswith("ai.egress.remote_attempt.")
+    )
+    local_attempts = sum(
+        value - baseline.get(key, 0)
+        for key, value in counters.items()
+        if key.startswith("ai.local.attempt.")
     )
     retries = sum(
         value - baseline.get(key, 0)
@@ -129,10 +108,56 @@ def _egress_summary(baseline: dict[str, int]) -> dict[str, Any]:
         if key.startswith(("ai.egress.retry_observed.", "ai.local.retry_observed."))
     )
     return {
-        "attempt_total": attempts,
+        "attempt_total": remote_attempts + local_attempts,
+        "remote_attempt_total": remote_attempts,
+        "local_attempt_total": local_attempts,
         "sdk_retry_total": retries,
         "sdk_retry_observed": observed > 0,
+        "observed_total": observed,
     }
+
+
+# 基准替身的角色回执计数前缀：只证明「role 真的传到了替身」，不是出境尝试。
+# 替身没有网络请求，把它记进 ai.egress.* 会让「stub 零出境」的对照假绿。
+_STUB_ROLE_PREFIX = "benchmark.stub.chat."
+
+
+def _ai_error_total(baseline: dict[str, int]) -> int:
+    """本轮 AI 端口错误合计（端口层 `*.error` 桶，逐键减去运行开始基线）。
+
+    用来证明「替身零出境」的看板不是只看一个空数字：同一条观测链路上若有真实
+    发送失败，错误桶必须非零；替身路径的错误桶应保持为零。
+    """
+    counters = telemetry.snapshot().get("counters") or {}
+    total = 0
+    for key, value in counters.items():
+        metric = key.split("|", 1)[0]
+        if not metric.endswith(".error"):
+            continue
+        delta = value - baseline.get(key, 0)
+        if delta > 0:
+            total += delta
+    return total
+
+
+def _stub_role_counts(baseline: dict[str, int]) -> dict[str, int]:
+    """本轮替身收到的角色回执（逐角色减去运行开始基线，避免历史调用混入）。
+
+    遥测计数器键形如 `指标|源`（替身不设源维度 → 空源），因此角色名取竖线前的
+    部分；保留 `|` 会得到 `judge|` 这种看起来像别的角色的键。
+    """
+    counters = telemetry.snapshot().get("counters") or {}
+    counts: dict[str, int] = {}
+    for key, value in counters.items():
+        if not key.startswith(_STUB_ROLE_PREFIX):
+            continue
+        role = key[len(_STUB_ROLE_PREFIX) :].split("|", 1)[0]
+        if not role:
+            continue
+        delta = value - baseline.get(key, 0)
+        if delta > 0:
+            counts[role] = counts.get(role, 0) + delta
+    return counts
 
 
 def benchmark_config_snapshot() -> dict[str, Any]:
@@ -328,6 +353,10 @@ async def _run_merge(case: MergeCase) -> BinaryCaseEval:
                 ]
             )
         except Exception:
+            # 预筛失败仍按生产口径回退到判官，但**错误本身要进报告错误合计**：
+            # 只吞异常会让「嵌入服务挂了、判官照常回」的报告显示零错误，读者
+            # 据此以为该轮观测链路健康。错误桶与发送尝试同属观测摘要。
+            telemetry.record("benchmark.merge.prefilter_embed.error")
             logger.debug("merge 基准预筛嵌入失败，本用例跳过预筛", exc_info=True)
         if vectors is not None and len(vectors) == 2:
             # 余弦计算与生产 `_candidate_cosine` 同口径地容错：坏向量（维度
@@ -613,6 +642,14 @@ def _build_payload(
         # 出境观测摘要：只落汇总数字与状态位，不带端点、密钥或身份值。
         # sdk_retry_observed=false 表示「重试值未知」，消费方不得把它读成零。
         "egress_summary": _egress_summary(egress_baseline or {}),
+        # 角色通道的脱敏生效快照：只有供应商枚举、模型、JSON/effort、预算与
+        # 激活状态；不含 Key/URL/host/port（报告会长期落盘、也可能被贴进 issue）。
+        "ai_roles": ai_roles.role_report_snapshot(config),
+        # 替身角色回执：stub 模式下证明判官/生成调用真的带上了 role。
+        "stub_role_counts": _stub_role_counts(egress_baseline or {}),
+        # AI 端口错误合计：与发送尝试同一条观测链路，供「stub 零出境」对照真实
+        # 发送失败时查看错误桶是否真的转动（避免只看空计数器造零）。
+        "ai_errors": {"total": _ai_error_total(egress_baseline or {})},
         "concurrency": max(1, concurrency),
         "elapsed_sec": total_elapsed,
         "features": {

@@ -153,6 +153,12 @@ class AIProvider(Protocol):
 
     chat 返回供应商响应对象（须满足 ChatResponse 形状）；嵌入能力由
     is_embedding_enabled 门控（EMBED_API_BASE 留空禁用）。
+
+    chat 的 `role/model/api_base/api_key` 是 keyword-only 通道参数（默认空 =
+    主通道）。实现方必须显式迁移签名：端口层只在非空时转发这些键，旧签名的
+    桩在默认调用下不受影响，但角色化调用（dedup 判官 / merge 标题）会传 role
+    ——这也是本协议**有意破坏**第三方实现的地方：不允许用「catch TypeError
+    再删 role 重试」掩盖错接，那会把签名迁移问题吞成静默回主通道。
     """
 
     async def chat(
@@ -163,6 +169,10 @@ class AIProvider(Protocol):
         max_tokens: int,
         timeout: float | None = None,
         max_retries: int | None = None,
+        role: str = "",
+        model: str = "",
+        api_base: str = "",
+        api_key: str = "",
     ) -> ChatResponse: ...
     async def rag_chat(
         self,

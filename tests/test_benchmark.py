@@ -571,8 +571,11 @@ class TestEgressSummary:
         payload, evals = await engine.run_benchmark_cases({})
         assert payload["egress_summary"] == {
             "attempt_total": 0,
+            "remote_attempt_total": 0,
+            "local_attempt_total": 0,
             "sdk_retry_total": 0,
             "sdk_retry_observed": False,
+            "observed_total": 0,
         }
         assert evals == {}
         assert telemetry.snapshot()["counters"] == egress_history
@@ -608,13 +611,19 @@ class TestEgressSummary:
         second, _second_evals = await engine.run_benchmark_cases({"title": [case]})
         assert first["egress_summary"] == {
             "attempt_total": 1,
+            "remote_attempt_total": 1,
+            "local_attempt_total": 0,
             "sdk_retry_total": 1,
             "sdk_retry_observed": True,
+            "observed_total": 1,
         }
         assert second["egress_summary"] == {
             "attempt_total": 4,
+            "remote_attempt_total": 2,
+            "local_attempt_total": 2,
             "sdk_retry_total": 2,
             "sdk_retry_observed": False,
+            "observed_total": 0,
         }
         expected = egress_history.copy()
         expected["ai.egress.remote_attempt.chat.main|"] += 2

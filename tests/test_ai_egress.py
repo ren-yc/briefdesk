@@ -1573,22 +1573,50 @@ def test_egress_summary_uses_header_observation_not_telemetry_switch() -> None:
     """
     summary = bench_engine._egress_summary({})
     assert summary == {
-        "attempt_total": 0, "sdk_retry_total": 0, "sdk_retry_observed": False,
+        "attempt_total": 0,
+        "remote_attempt_total": 0,
+        "local_attempt_total": 0,
+        "sdk_retry_total": 0,
+        "sdk_retry_observed": False,
+        "observed_total": 0,
     }
 
     # 阶段一：只有发送尝试，观测计数未落账 → false（未知不是可观测）
     ai_egress.record_send_attempt(ai_egress.PORT_CHAT, ai_egress.ROLE_MAIN, REMOTE_BASE)
     summary = bench_engine._egress_summary({})
     assert summary == {
-        "attempt_total": 1, "sdk_retry_total": 0, "sdk_retry_observed": False,
+        "attempt_total": 1,
+        "remote_attempt_total": 1,
+        "local_attempt_total": 0,
+        "sdk_retry_total": 0,
+        "sdk_retry_observed": False,
+        "observed_total": 0,
     }
 
     # 阶段二：观测计数落账 → true，零重试成为可信读数
     ai_egress.record_retry_observed(ai_egress.PORT_CHAT, ai_egress.ROLE_MAIN, False)
     summary = bench_engine._egress_summary({})
     assert summary == {
-        "attempt_total": 1, "sdk_retry_total": 0, "sdk_retry_observed": True,
+        "attempt_total": 1,
+        "remote_attempt_total": 1,
+        "local_attempt_total": 0,
+        "sdk_retry_total": 0,
+        "sdk_retry_observed": True,
+        "observed_total": 1,
     }
+
+
+def test_egress_summary_single_observation_is_not_complete() -> None:
+    """2 次发送只观测到 1 次：布尔仍为 true，但 observed_total 不得宣称完整。"""
+    ai_egress.record_send_attempt(ai_egress.PORT_CHAT, ai_egress.ROLE_MAIN, REMOTE_BASE)
+    ai_egress.record_send_attempt(ai_egress.PORT_RAG, ai_egress.ROLE_MAIN, REMOTE_BASE)
+    ai_egress.record_retry_observed(ai_egress.PORT_CHAT, ai_egress.ROLE_MAIN, False)
+    summary = bench_engine._egress_summary({})
+    assert summary["attempt_total"] == 2
+    assert summary["remote_attempt_total"] == 2
+    assert summary["local_attempt_total"] == 0
+    assert summary["sdk_retry_observed"] is True, "布尔维持「至少一次」语义"
+    assert summary["observed_total"] == 1, "完备性由独立计数表达，不改布尔语义"
 
 
 async def test_report_observed_false_when_hook_never_sees_header(

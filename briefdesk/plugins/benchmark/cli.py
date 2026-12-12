@@ -386,13 +386,17 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--concurrency", type=int, default=1, help="用例并发数（默认 1，串行）"
     )
     parser.add_argument(
-        "--model", default=None, help="覆盖 AI_MODEL（评估不同模型时用）"
+        "--model",
+        default=None,
+        help="覆盖 AI_MODEL（评估不同模型时用）；只改主通道，继承主通道的"
+        "判官/生成角色随主变化，显式配置的角色不受影响",
     )
     parser.add_argument(
         "--reasoning-effort",
         choices=REASONING_EFFORT_VALUES,
         default=None,
-        help="覆盖 AI_REASONING_EFFORT（默认沿用 .env / 环境变量；off = 尽力关闭思考）",
+        help="覆盖 AI_REASONING_EFFORT（默认沿用 .env / 环境变量；off = 尽力关闭思考）；"
+        "同上只改主通道",
     )
     parser.add_argument(
         "--dry-run",

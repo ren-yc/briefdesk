@@ -600,7 +600,7 @@ REST 历史回填（**按会话窗口**：`window_start_by_session` 提供各会
   - `SourcePlugin`：消息源，经 `ctx.register_source` 注册 `SourceRuntime`；零源降级启动。
   - `StagePlugin`：管道槽位 enrich → classify → dedup → post_insert，注册表 `briefdesk/stages.py`，骨架 `briefdesk/pipeline.py` 只做编排。
   - `DedupService`：`ctx.dedup` 服务端口，供 merge 阶段同步缓存与 recat 失效钩子（`invalidate_negcache`）。
-  - `AIProvider`：`briefdesk/ai_ports.py` 端口（供应商实现位于 `briefdesk/plugins/ai_provider/`）；classify/dedup/merge 声明依赖 ai_provider，被禁用时随依赖降级，pipeline 骨架对「阶段缺失」整批保留不标记防消息丢失。
+  - `AIProvider`：`briefdesk/ai_ports.py` 端口（供应商实现位于 `briefdesk/plugins/ai_provider/`）；classify/dedup/merge 声明依赖 ai_provider，被禁用时随依赖降级，pipeline 骨架对「阶段缺失」整批保留不标记防消息丢失。`chat` 带 keyword-only 的 `role/model/api_base/api_key`（默认空 = 主通道）：classify 三处用空 role，dedup 判票与 merge 判官传 `judge`，merge 标题生成传 `gen`；五处正式签名（`ai_ports.chat`、`AIProvider` 协议、ai_provider 委托层、engine 模块 `chat`、engine 的 `Provider.chat`）必须一并对齐，第三方旧实现属显式破坏（迁移见 [plugin-dev.md](plugin-dev.md#ai-供应端口与角色通道)）。
   - `WebPlugin`：router + asset_dir（示范插件 `briefdesk/plugins/{calendar,reminders,rag}/`）；核心提供 `GET /api/plugins` 元数据与 `GET /plugin-assets/<name>/` 静态资源，`include_plugin_router` 展开 APIRoute 插到 SPA mount 之前——新版 Starlette 的惰性 `_IncludedRouter` 会被 SPA 兜底截胡。
   - 可选 `SettingsSchemaPlugin`：实现 `settings_schema()` 即可按插件当前配置动态暴露设置字段；`PluginManager` 在插件 setup 成功后经可选的 `settings_instance()` 钩子保存运行实例并下发 `settings_schema(instance, running=...)`，`running=False` 表示没有运行值——旧插件不实现这两个钩子也能工作，只是字段不带运行快照。
 - **双能力插件**：同一插件类可显式继承多个能力协议并同时注册（先例：rag = StagePlugin[post_insert] + WebPlugin，setup 内既 register_stage 又 register_router/register_plugin_assets）。
@@ -749,7 +749,7 @@ Key behaviors:
 
 All via `.env` file, with an additional UI-staged overlay layer (see 「配置解析链」下方). Required: `AI_API_KEY`; `WEFLOW_API_TOKEN`/`WEFLOW_WXID`/`WEFLOW_DB_KEYS` when the `weflow` plugin is enabled; `WEFLOW_LEGACY_API_TOKEN` when the `weflow-legacy` plugin is enabled; `QQFLOW_API_TOKEN`/`QQFLOW_QQ`/`QQFLOW_KEY` when the `qqflow` plugin is enabled (missing any required field of `weflow`/`qqflow` → that plugin self-disables via `PluginDisabledError`). Optional (with defaults):
 
-> 密钥型字段（`AI_API_KEY`/`EMBED_API_KEY`/`WEFLOW_API_TOKEN`/`WEFLOW_IMG_AES_KEY`/`WEFLOW_IMG_XOR_KEY`/`WEFLOW_DB_KEYS`/`WEFLOW_LEGACY_API_TOKEN`/`QQFLOW_API_TOKEN`/`QQFLOW_KEY`/`RAG_API_KEY`）以 pydantic `SecretStr` 持有：`repr()`/`str()`/序列化输出一律为 `**********` 掩码，明文只能在「配置→客户端」边界经 `get_secret_value()` 取用；`tests/test_secrets_hygiene.py` 对全部密钥字段做了防泄露守卫。
+> 密钥型字段（`AI_API_KEY`/`AI_JUDGE_API_KEY`/`AI_GEN_API_KEY`/`EMBED_API_KEY`/`WEFLOW_API_TOKEN`/`WEFLOW_IMG_AES_KEY`/`WEFLOW_IMG_XOR_KEY`/`WEFLOW_DB_KEYS`/`WEFLOW_LEGACY_API_TOKEN`/`QQFLOW_API_TOKEN`/`QQFLOW_KEY`/`RAG_API_KEY`）以 pydantic `SecretStr` 持有：`repr()`/`str()`/序列化输出一律为 `**********` 掩码，明文只能在「配置→客户端」边界经 `get_secret_value()` 取用；`tests/test_secrets_hygiene.py` 对全部密钥字段做了防泄露守卫。
 
 > 默认值的事实来源是 `briefdesk/config.py` 与各插件包的 `config.py`；本节仅为速查，修改代码默认值时须同步本节。
 
@@ -794,6 +794,27 @@ All via `.env` file, with an additional UI-staged overlay layer (see 「配置�
 - **`MAX_CLASSIFY_TOKENS`**：默认 `8192`。Max output tokens per classify call (DeepSeek cap 8192; truncation breaks JSON)。
 - **`AI_PSEUDONYMIZE_NAMES`**：默认 `auto`。出站展示名替换开关：`auto`（默认，只在**生效端点**为远端时替换，本地端点不改写输入）/ `on`（强制替换）/ `off`（强制关闭）；留空等同 `auto`，非法值启动期报错（`config.PSEUDONYMIZE_NAMES_VALUES` 是取值的唯一来源，设置页下拉与校验共用）。
   - 只换展示名（分类 prompt 的群头与发送者、时间提取的发送者、RAG 证据行的人名与群名），正文、类别、编号与 citation 原样外发；这是展示名的形态替换而不是全字段匿名，也不取代手机号/邮箱脱敏。机制与已知边界见[出站假名化与还原](#出站假名化与还原)。
+
+### AI 角色通道（判官 / 生成）
+
+判官与生成两组配置在不填任何字段时逐字节回退主通道；填了才按「参数 > role 级 > 主通道」逐字段生效，并只在激活的角色上多建一层并发许可。
+
+| 声明 | 判官角色（`AI_JUDGE_*`） | 生成角色（`AI_GEN_*`） | 留空语义 |
+|---|---|---|---|
+| 模型 / 端点 / Key | 同名六项 | 同名六项 | 逐项继承主通道 |
+| JSON 模式 | `auto`/`on`/`off` | 同左 | 判官有「条件默认」（见下） |
+| 推理强度 | 同 `AI_REASONING_EFFORT` 取值 | 同左 | 判官有「条件默认」 |
+| 并发上限 | 默认 `0` | 默认 `1` | 空 = 继承主预算 `AI_MAX_CONCURRENCY` |
+
+- **调用点**：dedup 判票与 merge 判官传 `role=judge`，merge 标题生成传 `role=gen`；classify 三处继续空 role。空 role 与保留的 classify 角色没有独立配置段，也没有通道层——CLI/旧调用不因新增字段改变行为。
+- **判官条件默认**：只有**原始**判官模型或端点非空时，留空的 JSON 模式按 `on`、推理强度按 `off`；显式写 `auto` 覆盖该默认。仅 Key/JSON/effort/并发或调用级参数不触发——看回退后的端点会让未配置 judge 的部署在主端点本地化时莫名改变 JSON 与思考开关。
+- **激活与预算**：角色激活条件为非空 role 字段、显式非空 role 并发或调用级三元组；单有 `role=gen` 与模型缺省值 1 不算激活。生成通道激活后峰值 1（慢生成不占满全局预算）；判官默认只受全局层限制。`AI_MAX_CONCURRENCY` 是进程级总预算，判官/生成/主通道/RAG/嵌入合计不超它。
+- **两级许可**：固定先全局后通道、释放反序；两级共享同一个排队 deadline（第二级只拿剩余时间），但请求仍使用完整 timeout。二级超时/取消/SDK 异常都会归还已拿到的全局许可（回归：`tests/test_ai_channel_budget.py`）。
+- **JSON/推理强度按生效值**：`_use_json_object(base, model, key, mode, *, allow_local_auto)` 是不读 config 的纯函数；环回推断只对原始 role 模型/端点非空开放，主通道 auto 启发式零扩大。`_reasoning_kwargs`/`_create_with_effort_fallback` 接受显式生效强度，只有生效 off 在端点 400/422 点名该参数后允许一次 omit 降级，固定强度拒收直接报错。
+- **客户端复用**：生效端点与 Key 都等于主通道（含「只换模型」）时走 `get_ai_client`；只有真正不同的地址/Key 才进备用缓存。
+- **快照**：设置页 `GET /api/settings/env` 的 `aiChannels` 展示生效模型、去掉凭据与 query 的端点、JSON/effort、预算与继承状态（不含 Key，核心侧纯数据解析见 `briefdesk/ai_roles.py`）；基准报告用另一份更严的脱敏快照（只有供应商枚举，无 URL/host/port）。
+- **基准父子进程**：父进程把每个角色的 model/base/json/effort/并发冻结成生效档案（`BRIEFDESK_BENCH_AI_PROFILE`，JSON、不含 Key），连同十个非密钥覆盖键下传；子进程加载 Settings 后先应用档案再解析请求，空串无法表达的「未设置 vs 显式继承」因此不会让父子跑出不同峰值。
+- **已知边界**：两级预算只覆盖单个 Python 进程——服务进程、benchmark 子进程与外部本地模型服务互不共享许可，生成通道的 1 不证明主机显存最坏驻留；标题生成仍在存储锁内执行（见「设计要点与陷阱」）。
 
 ### 去重与嵌入
 
@@ -858,6 +879,8 @@ All via `.env` file, with an additional UI-staged overlay layer (see 「配置�
 - **`BENCHMARK_KEEP_RUNS`**：默认 `5`。benchmark 插件：保留运行产物数，按启动时间从旧到新轮转删除，**最新一次已完成**的运行永不删除（报告页依赖它）。
 - **`BENCHMARK_RUN_TIMEOUT_SECONDS`**：默认 `0`（不限）。benchmark 插件：单次运行总时长上限（秒），非零时仅作兜底，到点终止。
 - **`BENCHMARK_RUN_STALL_SECONDS`**：默认 `600`。benchmark 插件：无进展阈值（秒），以进度文件行数增长为信号；不应低于单用例最坏耗时（分类 120s×3 重试=360s）。放大只在 CLI 直跑传 `--progress-every` 时生效——Web 路径该值恒为 1、不放大。
+- **角色生效档案**：父进程（`supervisor._child_env`）把判官/生成两组配置的原始值以十个非密钥环境键下传，另冻结一份 `BRIEFDESK_BENCH_AI_PROFILE`（JSON、不含 Key，每个角色五字段各带 `unset`/`inherit`/`explicit` 状态）；子进程 `runner` 加载 Settings 后先应用档案再解析请求。档案存在的理由：env 空串只能表达「显式继承」，表达不了「未设置」，而生成角色缺省预算 1 只在激活时生效——混用会让父子跑出不同并发峰值。两把角色 Key 不由父配置解密注入，父环境原有的同名 Key 自然继承。
+- **报告角色快照**：`report.json` 新增 `ai_roles`（供应商枚举、模型、JSON/effort、预算、active，禁 URL/host/port）、`stub_role_counts`（替身收到的 `role` 纯计数回执，不是出境计数）与 `ai_errors`（AI 端口错误合计）；`egress_summary` 同报告保留，并拆出本地/远端发送合计与 `observed_total`。HTML 报告把发送尝试标为「总发送尝试（本地 X、远端 Y）」；`sdk_retry_observed` 只表示「至少一次观测可用」，只有 `observed_total >= attempt_total` 才写「全部发送均被观测」，否则显示「已观测…可能偏小」；遥测关闭时显示未知，未观测到重试头时不把 0 当成已确认的重试次数，历史报告缺字段显示「-」。回归：`tests/test_benchmark_supervisor.py` 的父子档案与峰值对照、`tests/test_benchmark_runner_contract.py` 的 `test_spawned_run_with_ai_stub` 与 `test_spawned_real_provider_unreachable_counts_attempt_and_error`、`tests/test_benchmark_report_layout.py` 的出境头部用例（含部分观测与全部观测）。
 
 ### 时间解析
 
@@ -967,13 +990,13 @@ All via `.env` file, with an additional UI-staged overlay layer (see 「配置�
 | `ai.pseudonym.restore_failed` | 还原失败一次（启发式信号：按字段去重，同一字段不重复计；不代表精确还原覆盖率，前缀后少量 ASCII 字母的自然行文会各计一次） |
 | `ai.egress.blocked.<port>.<role>` | 仅保留指标名，本版没有递增路径 |
 
-`<port>` 取 `chat` / `rag` / `embed`，`<role>` 取 `main` / `judge` / `gen` / `classify`（当前接线只发 `main`），`retry_observed.*` 的通配部分同样为 `<port>.<role>`，口径要点如下。
+`<port>` 取 `chat` / `rag` / `embed`，`<role>` 取 `main` / `judge` / `gen` / `classify`；judge/gen 已接线（dedup 判票、merge 判官与标题生成），classify 保留为空 role 即 `main`，`retry_observed.*` 的通配部分同样为 `<port>.<role>`，口径要点如下。
 
 - 发送尝试按「调用方发起几次显式 create」计：排队失败、替身短路与 create 之前的入参校验都不计，进了 SDK 之后失败（序列化错误、4xx/5xx）照常计一次。
 - SDK 内部重试单列，读请求头 `x-stainless-retry-count` 并兼容不带前缀的 `retry-count`，与逻辑尝试分开，不把内部重试当成新的显式 create（回归：`test_sdk_retry_separate_from_logical_attempt`）。
 - `ai.egress.retry_observed.*` 与 `ai.local.retry_observed.*` 仅在本次 create 读到重试序号头且重试计数从未失败时递增；计数失败既包括包装函数抛错，也包括计数入口自身吞掉的写失败（计数入口返回是否真的落账），失败会锁存，即使后续计数成功也不恢复本次观测可用状态；未完整观测的 create 不递增观测计数，其重试次数可能未完整计入报告（回归：`test_retry_record_failure_latches_observation_unavailable`、`TestSendBoundary::test_hook_failure_never_breaks_the_request`、`TestSendBoundary::test_swallowed_counter_write_failure_never_claims_retry_observed`）。
 - `rag.history_dropped` 按因假名化丢弃非空客户端历史的问答请求计次，本地 `auto` 或 `off` 不递增（回归：`test_restored_history_round_trip_respects_pseudonymization`）。
-- 排队超时与排队取消只进 `ai.queue.*`，不占发送桶——否则「一直排队到被取消」与「真发出去了」在读数上没法区分。
+- 排队超时与排队取消只进 `ai.queue.*`，不占发送桶——否则「一直排队到被取消」与「真发出去了」在读数上没法区分。两级许可的失败都按请求的实际角色分桶（判官在存储锁内排队超时记到 `judge`），端口仍由调用点决定。
 - 关闭遥测（`TELEMETRY_ENABLED=false`）时不写零值键，读数为空表示未知，不能当成「零出境」；基准报告的 `sdk_retry_observed` 仅表示本轮 `retry_observed` 逐键差量之和大于零，即至少一次 create 的重试观测完整可用；即使其他 create 观测失败，该标志仍可能为 `true`，不保证整轮重试总数完整（回归：`test_disabled_telemetry_writes_no_zero_keys`、`test_egress_summary_uses_header_observation_not_telemetry_switch`、`test_empty_run_excludes_historical_egress`）。
 
 ## 设计要点与陷阱
@@ -1033,6 +1056,24 @@ All via `.env` file, with an additional UI-staged overlay layer (see 「配置�
 - **锁内判官的耗时有界**：dedup 判票/strong、merge 判官/标题均传 `max_retries=0`（关掉 SDK 默认 2 次重试）且 `timeout` 同时约束信号量排队与请求本身，单次判官最坏锁内持有 ≈ 2×45s。
 - 启用会话过滤、已处理过滤与 raw_messages 落库统一在 pipeline 入口（`process_all_batches`）完成，每批实时查询（无缓存）；`RealtimeListener.invalidate_session_cache()` 保留为 no-op 兼容调用。
 - `SourceRuntime.refresh_sessions()` 返回 `list[SessionInfo]` 由应用层（main 的 `_refresh_all`）统一写库；`fetch_history(enabled_sessions)` 的启用会话由 `poll_cycle` 查询传入（源不触碰 DB）。回归位置：`tests/test_pipeline.py` 的 `TestRawInsertHoldsStorageLock`。
+
+### 角色通道与两级并发预算
+
+结论：通道层只在角色被配置激活时存在，且二级失败必须归还一级许可，否则全局预算会逐次静默变小。
+
+- **缓存键是 (role, limit)**：同一端点/角色在不同上限下不能共用一个信号量；配置改动后上限变化自然换键，旧实例不再被取用。`close_clients` 清空两级缓存——信号量绑定创建它的事件循环，teardown 后重建插件会起新循环。
+- **固定取得顺序（先全局后通道）与反序释放**：颠倒顺序时两个不同角色的请求可能各持一层互相等待。只有真正的 acquire 成功才 release；没拿到就 release 会凭空放大信号量，并发预算静默变宽且不报错。
+- **共享排队期限、请求完整 timeout**：第二级不能重新拿一份完整 timeout，否则锁内判官最坏持有时长翻倍（本仓用短 timeout 限制锁内最坏持有，见「管道并行与锁」）。排队的 deadline 用 monotonic 计算，请求阶段仍用调用方给的 timeout。
+- **失败必须还许可**：二级超时/取消、SDK 异常都走 `finally`；取消继续向上抛，不吞成成功。回归位置：`tests/test_ai_channel_budget.py` 的 `TestFailureReleases` 与 `TestAcquisitionOrder`；发送边界回归见 `tests/test_ai_client.py` 的 `TestChatSemaphoreWait`。
+- **预算边界**：这些许可只在当前 Python 进程内生效，不跨服务进程/基准子进程/外部模型服务；`AI_MAX_CONCURRENCY` 是全局总量，角色层只是在其之下再加一道上限。
+
+### 标题生成仍在存储锁内
+
+结论：生成通道只解决「模型/预算解耦」，没有把标题生成搬出 merge 的存储锁。
+
+- **现状**：`merge` 阶段在存储锁内完成合并判定与标题重拟，再与卡片更新一起提交；`summarize_title` 已接 `role=gen`，但慢生成仍会占用锁。
+- **为什么不能顺手搬**：把生成移出锁需要「标题生成 → 短锁 UPDATE → 最终文本补嵌与缓存更新」的一致性方案；当前 `after_run` 只补嵌入，不能宣称慢生成已移出锁。
+- **可回滚方式**：清掉角色配置即回到「只有主通道」，重启后两级缓存自然重建；不要以放宽 `timeout` 或去掉 `max_retries=0` 的方式临时规避锁内耗时。
 
 ### 图片与 OCR
 

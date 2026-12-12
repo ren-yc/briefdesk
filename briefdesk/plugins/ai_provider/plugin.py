@@ -24,8 +24,13 @@ class AiProviderPlugin(Plugin, AIProvider):
     async def setup(self, ctx: PluginContext) -> None:
         # 延迟导入：仅加载本插件依赖，且便于测试替换
         from briefdesk import ai_ports
+        from briefdesk.ai_roles import validate_role_field_map
         from briefdesk.plugins.ai_provider import engine as ai_engine
 
+        # 角色→配置字段映射在注册端口之前校验：映射写错时请求解析会静默回主
+        # 通道（拼错的 role 查不到配置段），必须让装配直接失败、根因留在启动
+        # 日志里，而不是等第一次判官调用才发现「专用通道没生效」。
+        validate_role_field_map()
         provider = ai_engine.Provider()
         self._provider = provider
         self._ctx = ctx
@@ -64,15 +69,38 @@ class AiProviderPlugin(Plugin, AIProvider):
         return self._provider
 
     async def chat(
-        self, messages, *, temperature, max_tokens, timeout=None, max_retries=None
+        self,
+        messages,
+        *,
+        temperature,
+        max_tokens,
+        timeout=None,
+        max_retries=None,
+        role="",
+        model="",
+        api_base="",
+        api_key="",
     ):
         provider = self._require_provider()
+        # 只传非空新键：委托层是第三方替换点，空值转发会让旧签名实现 TypeError
+        # ——「空值不传」是端口契约的一部分，委托层不能自行把三元组补成完整包。
+        extras = {
+            name: value
+            for name, value in (
+                ("role", role),
+                ("model", model),
+                ("api_base", api_base),
+                ("api_key", api_key),
+            )
+            if value
+        }
         return await provider.chat(
             messages,
             temperature=temperature,
             max_tokens=max_tokens,
             timeout=timeout,
             max_retries=max_retries,
+            **extras,
         )
 
     async def rag_chat(
