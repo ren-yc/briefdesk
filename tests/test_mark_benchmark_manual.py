@@ -978,6 +978,84 @@ def test_dry_run_prints_content_and_rejects_review_sheet(
     assert not review.exists()
 
 
+def test_staging_partial_write_failure_leaves_no_tmp(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """第二份暂存文件「部分写入后抛错」：登记必须先于写入，失败后不留 .tmp。"""
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])
+    manual_dir = tmp_path / "data" / "manual"
+
+    real_write_bytes = Path.write_bytes
+    calls = {"count": 0}
+
+    def flaky_write_bytes(self: Path, data: bytes) -> int:
+        calls["count"] += 1
+        if calls["count"] == 2:  # 第二份暂存文件：先写一半再失败
+            real_write_bytes(self, data[: max(1, len(data) // 2)])
+            raise OSError("模拟暂存部分写入失败")
+        return real_write_bytes(self, data)
+
+    monkeypatch.setattr(Path, "write_bytes", flaky_write_bytes)
+    code = main(
+        _approve_argv(cases, manual_dir, _ids_file(tmp_path, ["case-cls-1"]))
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "未写入任何目标" in err
+    # 错误文案与实际残留一致：全部暂存文件已清理，目录里没有 .tmp 残留
+    assert "暂存与恢复包已清理" in err
+    assert "残留清理未完成" not in err
+    if manual_dir.exists():
+        assert list(manual_dir.iterdir()) == []
+
+
+def test_recovery_cleanup_failure_reports_residue(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """恢复包创建失败且删除被拒：必须报告真实残留路径，不得宣称已清理。"""
+    import scripts.mark_benchmark_manual as module
+
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])
+    manual_dir = tmp_path / "data" / "manual"
+
+    def failing_manifest(recovery_dir: Path, manifest: list[dict[str, Any]]) -> None:
+        # 半成品 manifest：真实失败形态（已写入部分内容）
+        (recovery_dir / "manifest.json").write_text(
+            '{"targets": [', encoding="utf-8"
+        )
+        raise OSError("模拟 manifest 部分写入失败")
+
+    def refusing_rmtree(path: object, *args: object, **kwargs: object) -> None:
+        raise OSError("模拟删除被拒")
+
+    monkeypatch.setattr(module, "_write_manifest", failing_manifest)
+    monkeypatch.setattr(module.shutil, "rmtree", refusing_rmtree)
+    code = main(
+        _approve_argv(cases, manual_dir, _ids_file(tmp_path, ["case-cls-1"]))
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "未写入任何目标" in err
+    # 不得无条件宣称已清理；必须给出真实残留路径
+    assert "暂存与恢复包已清理" not in err
+    assert "残留清理未完成" in err
+    assert "请手工删除" in err
+    recovery_dirs = list(manual_dir.glob(".rollback-*"))
+    assert len(recovery_dirs) == 1
+    assert str(recovery_dirs[0]) in err
+    # 半成品 manifest 确实还在（报告与现实一致）
+    assert (recovery_dirs[0] / "manifest.json").exists()
+    # 数据目标未写入
+    assert not (manual_dir / "classify.json").exists()
+    assert not (manual_dir / "annotations.log").exists()
+
+
 # ── 输出必须落在用户数据目录内 ──
 
 
@@ -1199,3 +1277,31 @@ def test_main_entry_reconfigures_stdout_stderr(
     code = module.main(["--cases-dir", str(tmp_path / "cases")])
     assert code == 2
     assert "没有可核对的候选" in err.text
+
+
+def test_main_help_on_strict_cp1252_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--help` 走 stdout：严格 cp1252 的真实 TextIOWrapper 下必须自动重配 UTF-8。
+
+    stderr 路径的回归看不到 stdout 漏配；这里直接让 argparse 的帮助文本打印到
+    严格 cp1252 流——只重配 stderr（或完全不重配）时用例会抛 UnicodeEncodeError。
+    """
+    import io
+
+    import scripts.mark_benchmark_manual as module
+
+    out_buffer = io.BytesIO()
+    err_buffer = io.BytesIO()
+    stdout = io.TextIOWrapper(
+        out_buffer, encoding="cp1252", errors="strict", newline="\n"
+    )
+    stderr = io.TextIOWrapper(
+        err_buffer, encoding="cp1252", errors="strict", newline="\n"
+    )
+    monkeypatch.setattr(module.sys, "stdout", stdout)
+    monkeypatch.setattr(module.sys, "stderr", stderr)
+    with pytest.raises(SystemExit) as excinfo:
+        module.main(["--help"])
+    assert excinfo.value.code == 0
+    stdout.flush()
+    text = out_buffer.getvalue().decode("utf-8")
+    assert "人工核对与验收分母标注" in text

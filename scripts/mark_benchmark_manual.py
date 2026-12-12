@@ -67,11 +67,23 @@ class WriteBatchError(Exception):
         cause: OSError,
         rollback_failed: list[Path],
         recovery_dir: Path | None = None,
+        leftovers: list[Path] | None = None,
     ) -> None:
         super().__init__(str(cause))
         self.cause = cause
         self.rollback_failed = rollback_failed
         self.recovery_dir = recovery_dir
+        # 清理阶段失败、且确实仍留在磁盘上的路径（如实报告，不宣称已清理）
+        self.leftovers = leftovers or []
+
+
+class WriteFailure(Exception):
+    """替换前阶段失败（暂存/恢复包创建）；leftovers 为清理未完成的残留路径。"""
+
+    def __init__(self, cause: BaseException, leftovers: list[Path]) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+        self.leftovers = leftovers
 
 
 # ── 路径安全 ──
@@ -501,7 +513,9 @@ def _stage_writes(payloads: list[tuple[Path, bytes]]) -> list[tuple[Path, Path, 
     """把全部目标写成唯一临时文件；返回 (目标, 临时文件, 旧内容或 None)。
 
     暂存阶段就做完全部路径检查与旧内容备份：任何一项失败都在落盘前清理临时
-    文件，不产生半批写入。
+    文件，不产生半批写入。每个临时路径**创建后立即登记**再写入——否则写入
+    中途失败（部分字节已落盘）时该文件不在清理清单里，会残留 `.tmp` 而错误
+    却宣称「已清理」。
     """
     staged: list[tuple[Path, Path, bytes | None]] = []
     try:
@@ -509,20 +523,23 @@ def _stage_writes(payloads: list[tuple[Path, bytes]]) -> list[tuple[Path, Path, 
             _ensure_safe_write_path(path, "输出文件")
             previous = path.read_bytes() if path.exists() else None
             tmp = _unique_temp_path(path)
-            tmp.write_bytes(data)
             staged.append((path, tmp, previous))
-    except (OSError, SafetyError):
-        _discard_staged(staged)
-        raise
+            tmp.write_bytes(data)
+    except (OSError, SafetyError) as cause:
+        leftovers = _discard_staged(staged)
+        raise WriteFailure(cause, leftovers) from cause
     return staged
 
 
-def _discard_staged(staged: list[tuple[Path, Path, bytes | None]]) -> None:
+def _discard_staged(staged: list[tuple[Path, Path, bytes | None]]) -> list[Path]:
+    """清理全部暂存文件；返回清理失败（仍残留）的路径。"""
+    leftovers: list[Path] = []
     for _path, tmp, _previous in staged:
         try:
             tmp.unlink(missing_ok=True)
         except OSError:
-            pass
+            leftovers.append(tmp)
+    return leftovers
 
 
 def _restore_file(path: Path, previous: bytes | None) -> None:
@@ -573,28 +590,36 @@ def _persist_recovery_material(
             entry["pending"] = pending_name
             manifest.append(entry)
         _write_manifest(recovery_dir, manifest)
-    except OSError:
-        shutil.rmtree(recovery_dir, ignore_errors=True)
-        raise
+    except OSError as cause:
+        # 半成品恢复包必须清理；清理失败时把真实残留路径交给调用方报告，
+        # 不能静默宣称已清理。
+        try:
+            shutil.rmtree(recovery_dir)
+        except OSError:
+            raise WriteFailure(cause, [recovery_dir]) from cause
+        raise WriteFailure(cause, []) from cause
     return recovery_dir
 
 
 def _commit_writes(
     staged: list[tuple[Path, Path, bytes | None]], recovery_parent: Path
-) -> None:
+) -> list[Path]:
     """逐个替换目标；任一替换失败回滚已替换文件，避免「写了一半」的状态。
 
     替换前先把旧内容、待提交内容与恢复清单持久化（失败则整体拒绝并清理）；
     回滚成功才清理恢复包。回滚本身也可能失败（磁盘故障、目标被占用）：此时
     保留恢复包、收集未恢复目标并抛 `WriteBatchError`，由调用方如实报告
     「回滚未完成」并给出恢复材料路径——不能无条件宣称已回滚。
+
+    返回值为「收尾清理未完成、仍残留」的路径（成功提交后恢复包删不掉时由
+    调用方警告；失败路径的残留经 `WriteBatchError.leftovers` 报告）。
     """
     try:
         recovery_dir = _persist_recovery_material(staged, recovery_parent)
-    except OSError:
-        # 恢复包半成品已由 _persist_recovery_material 清理；这里清暂存文件，
-        # 保证「替换前拒绝」不留下任何中间产物。
-        _discard_staged(staged)
+    except WriteFailure as failure:
+        # 恢复包半成品已在 _persist_recovery_material 里按实际结果报告；
+        # 这里再清暂存文件并把清理失败并入同一份残留清单。
+        failure.leftovers.extend(_discard_staged(staged))
         raise
     committed: list[tuple[Path, bytes | None]] = []
     try:
@@ -608,13 +633,25 @@ def _commit_writes(
                 _restore_file(path, previous)
             except OSError:
                 rollback_failed.append(path)
+        leftovers = _discard_staged(staged)
         if rollback_failed:
-            raise WriteBatchError(cause, rollback_failed, recovery_dir) from cause
-        shutil.rmtree(recovery_dir, ignore_errors=True)
-        raise WriteBatchError(cause, []) from cause
+            # 回滚未完成：恢复包是刻意保留的恢复材料，不作为清理失败项
+            raise WriteBatchError(
+                cause, rollback_failed, recovery_dir, leftovers
+            ) from cause
+        # 回滚成功：清理恢复包；清理失败必须如实报告残留
+        try:
+            shutil.rmtree(recovery_dir)
+        except OSError:
+            leftovers.append(recovery_dir)
+        raise WriteBatchError(cause, [], None, leftovers) from cause
     else:
-        # 成功收尾：恢复包没有价值，清掉避免在用户数据目录堆积
-        shutil.rmtree(recovery_dir, ignore_errors=True)
+        cleanup_leftovers: list[Path] = []
+        try:
+            shutil.rmtree(recovery_dir)
+        except OSError:
+            cleanup_leftovers.append(recovery_dir)
+        return cleanup_leftovers
     finally:
         _discard_staged(staged)
 
@@ -914,9 +951,24 @@ def main(argv: list[str] | None = None) -> int:
         ).encode("utf-8")
         payloads.append((audit_path, previous_audit + audit_line))
         staged = _stage_writes(payloads)
-        _commit_writes(staged, manual_dir)
+        cleanup_leftovers = _commit_writes(staged, manual_dir)
     except SafetyError as e:
         print(f"错误：{e}", file=sys.stderr)
+        return 2
+    except WriteFailure as e:
+        residual = "、".join(str(path) for path in e.leftovers)
+        if e.leftovers:
+            print(
+                "错误：写入人工核对集失败，未写入任何目标；但以下残留清理未完成"
+                f"（请手工删除）：{residual}；原因：{e.cause}",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"错误：写入人工核对集失败，未写入任何目标（暂存与恢复包已清理）："
+                f"{e.cause}",
+                file=sys.stderr,
+            )
         return 2
     except WriteBatchError as e:
         if e.rollback_failed:
@@ -926,24 +978,43 @@ def main(argv: list[str] | None = None) -> int:
                 if e.recovery_dir is not None
                 else ""
             )
+            residual = (
+                "；另有清理未完成的残留（请手工删除）："
+                + "、".join(str(path) for path in e.leftovers)
+                if e.leftovers
+                else ""
+            )
             print(
                 "错误：写入人工核对集失败，且以下目标回滚未完成"
                 f"（可能残留本次新内容，请手工核对后修复）：{leftovers}"
-                f"{recovery}；原因：{e.cause}",
+                f"{recovery}{residual}；原因：{e.cause}",
                 file=sys.stderr,
             )
         else:
+            residual = (
+                "；但清理未完成，残留（请手工删除）："
+                + "、".join(str(path) for path in e.leftovers)
+                if e.leftovers
+                else ""
+            )
             print(
-                f"错误：写入人工核对集失败，已回滚本次写入：{e.cause}",
+                f"错误：写入人工核对集失败，已回滚本次写入{residual}：{e.cause}",
                 file=sys.stderr,
             )
         return 2
-    except OSError as e:  # 暂存/恢复包阶段（尚未替换任何目标）
+    except OSError as e:  # 替换前读取旧内容等早期失败（尚未暂存任何目标）
         print(
-            f"错误：写入人工核对集失败，未写入任何目标（暂存与恢复包已清理）：{e}",
+            f"错误：写入人工核对集失败，未写入任何目标：{e}",
             file=sys.stderr,
         )
         return 2
+
+    if cleanup_leftovers:
+        print(
+            "警告：数据已写入，但恢复包清理未完成，残留（请手工删除）："
+            + "、".join(str(path) for path in cleanup_leftovers),
+            file=sys.stderr,
+        )
 
     print(f"已标注 {len(ids)} 条用例：")
     for feature, merged, added, updated, unchanged in plans:

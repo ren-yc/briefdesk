@@ -296,3 +296,31 @@ def test_main_entry_reconfigures_stdout_stderr(
     code = module.main(["--cases-dir", str(tmp_path / "cases")])
     assert code == 2
     assert "扫不到 classify 用例文件" in err.text
+
+
+def test_main_help_on_strict_cp1252_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`--help` 走 stdout：严格 cp1252 的真实 TextIOWrapper 下必须自动重配 UTF-8。
+
+    stderr 路径的回归看不到 stdout 漏配；这里直接让 argparse 的帮助文本打印到
+    严格 cp1252 流——只重配 stderr（或完全不重配）时用例会抛 UnicodeEncodeError。
+    """
+    import io
+
+    import scripts.time_echo_report as module
+
+    out_buffer = io.BytesIO()
+    err_buffer = io.BytesIO()
+    stdout = io.TextIOWrapper(
+        out_buffer, encoding="cp1252", errors="strict", newline="\n"
+    )
+    stderr = io.TextIOWrapper(
+        err_buffer, encoding="cp1252", errors="strict", newline="\n"
+    )
+    monkeypatch.setattr(module.sys, "stdout", stdout)
+    monkeypatch.setattr(module.sys, "stderr", stderr)
+    with pytest.raises(SystemExit) as excinfo:
+        module.main(["--help"])
+    assert excinfo.value.code == 0
+    stdout.flush()
+    text = out_buffer.getvalue().decode("utf-8")
+    assert "time 回声点报告" in text
