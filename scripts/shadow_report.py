@@ -116,9 +116,17 @@ def aggregate_files(paths: list[Path]) -> dict[str, Any]:
     for path in paths:
         try:
             summary = summarize_shadow_file(path)
-        except (OSError, UnicodeDecodeError) as e:
+        except Exception as e:  # noqa: BLE001 — 单份报告故障不拖垮整轮汇总
+            # 汇总函数假定每行是对象；日志里混入 `[]` 一类合法 JSON 会在
+            # `entry.get` 处抛 AttributeError，非法 hints/granularity 也可能抛
+            # 类型错误。报告工具只读，逐文件隔离全部异常并把详情留痕，比整轮
+            # 崩溃或静默丢文件都诚实。
             failed_files.append(
-                {"file": path.name, "path": str(path), "error": str(e)}
+                {
+                    "file": path.name,
+                    "path": str(path),
+                    "error": f"{type(e).__name__}: {e}",
+                }
             )
             continue
         per_file.append({"file": path.name, "path": str(path), **summary})

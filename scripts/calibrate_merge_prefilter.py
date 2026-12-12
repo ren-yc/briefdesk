@@ -105,16 +105,31 @@ def metrics_at_threshold(
     }
 
 
-def _floor_to(value: float, digits: int = 4) -> float:
-    """向下取整到给定小数位（推荐阈值写入配置的安全方向）。
+def _config_value(
+    positives: list[float],
+    negatives: list[float],
+    threshold: float,
+    target_tpr: float,
+    digits: int = 4,
+) -> tuple[float, dict[str, Any]]:
+    """给出不超过精确阈值、且实测 TPR 达标的十进制短值（供人工抄写配置）。
 
-    报告里给人抄进 `MERGE_PREFILTER_THRESHOLD` 的数字是十进制的；按常规四舍五入
-    可能把阈值**向上**舍入（如 0.60006 → 0.6001），复制后放行样本变少、实际
-    TPR 跌破目标。向下取整只会让门更宽松（TPR 单调不减），保证抄写值仍满足
-    安全约束。
+    只做「浮点乘法后向下取整」不够：`round(threshold * 10**digits)` 再除回来
+    的双重舍入可能得到比 threshold 略大的浮点值（如 0.10289999999999999 会被
+    算成 0.1029），抄进配置后反而抬高阈值、TPR 跌破目标。这里先用整数格点
+    逼近，再按实测 TPR 逐格下调直到达标——返回值 ≤ 阈值是安全方向，TPR 单调
+    不减，因此结果必然满足约束。
     """
     factor = 10**digits
-    return math.floor(value * factor) / factor
+    scaled = round(threshold * factor)
+    while scaled / factor > threshold:
+        scaled -= 1
+    while True:
+        value = scaled / factor
+        metrics = metrics_at_threshold(positives, negatives, value)
+        if metrics["tpr"] is None or metrics["tpr"] >= target_tpr:
+            return value, metrics
+        scaled -= 1
 
 
 def select_threshold(
@@ -132,10 +147,10 @@ def select_threshold(
     一条，实际 TPR 严格低于目标（例如 200 条正样本、目标 0.995 的目标值因浮点
     表示略大于 199/200）。循环里的比例比较是对浮点边界的最终兜底。
 
-    结果同时带 `config_value`（向下取整到四位小数、可直接抄进配置的值）与
-    `config_metrics`（该抄写值下的真实指标）：抄写值 ≤ 精确阈值，故 TPR 不会
-    因抄写而跌破目标。target_tpr 限定在 (0, 1]：0 会让「最高阈值」失去意义，
-    由 CLI 层校验拒绝。
+    结果同时带 `config_value`（可直接抄进配置的十进制短值）与 `config_metrics`
+    （该抄写值下的实测指标）：抄写值 ≤ 精确阈值且实测 TPR 达标，故抄写不会让
+    安全约束失效。target_tpr 限定在 (0, 1]：0 会让「最高阈值」失去意义，由
+    CLI 层校验拒绝。
     """
     n_pos = len(positives)
     if n_pos == 0:
@@ -149,9 +164,11 @@ def select_threshold(
     threshold = ordered[need - 1]
     result = metrics_at_threshold(positives, negatives, threshold)
     result["target_tpr"] = target_tpr
-    config_value = _floor_to(threshold)
+    config_value, config_metrics = _config_value(
+        positives, negatives, threshold, target_tpr
+    )
     result["config_value"] = config_value
-    result["config_metrics"] = metrics_at_threshold(positives, negatives, config_value)
+    result["config_metrics"] = config_metrics
     return result
 
 

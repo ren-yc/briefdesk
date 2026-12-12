@@ -19,8 +19,9 @@
 - 批量先全部暂存为同目录唯一临时文件、再逐个 `os.replace`，中途失败回滚已替换
   文件——不留「一个功能写了、另一个没写」的半批状态；audit 记录与数据同批提交；
 - 合并写按 id 去重：同 id 重复标注不产生重复用例，源文件字节不变；
-- 输出路径逐条校验：符号链接/仓库工作区内/候选源文件/既有核对集/审计日志目标
-  一律拒绝；`--review-sheet` 不能写进候选目录（避免截断源 fromweb 文件）；
+- 输出只允许落在用户数据目录内；路径逐条校验：符号链接/仓库工作区内/候选源
+  文件/既有核对集/审计日志目标一律拒绝；`--review-sheet` 不能写进候选目录
+  （避免截断源 fromweb 文件）；
 - 每次成功写入把 audit 记录追加到 `<manual-dir>/annotations.log`（JSONL），
   可事后回溯「哪些用例何时被人确认」。
 
@@ -55,6 +56,15 @@ _AUDIT_LOG_NAME = "annotations.log"
 
 class SafetyError(Exception):
     """写入前安全校验失败（拒绝执行，不落任何字节）。"""
+
+
+class WriteBatchError(Exception):
+    """批量写入失败；rollback_failed 列出回滚未完成的目标（可能残留新内容）。"""
+
+    def __init__(self, cause: OSError, rollback_failed: list[Path]) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+        self.rollback_failed = rollback_failed
 
 
 # ── 路径安全 ──
@@ -111,13 +121,29 @@ def _ensure_safe_write_path(path: Path, label: str) -> None:
     ensure_outside_repo(path, label)
 
 
+def _user_data_root() -> Path:
+    from briefdesk import paths
+
+    return paths.user_data_dir()
+
+
+def _ensure_within_data_root(path: Path, label: str) -> None:
+    """输出只允许落在用户数据目录内（真实核对数据不得写到别处再被误提交）。"""
+    root = _user_data_root()
+    if not is_within(path, root):
+        raise SafetyError(
+            f"{label}只允许写入用户数据目录内（{root}），拒绝写入：{path}"
+        )
+
+
 def _ensure_manual_dir_safe(manual_dir: Path, cases_dir: Path) -> None:
-    """人工核对集目录不能与候选目录重合/嵌套（会覆盖同名数据集文件）。"""
+    """人工核对集目录：不得在仓库内、不得与候选目录重合/嵌套、须在用户数据目录内。"""
     ensure_outside_repo(manual_dir, "人工核对集目录")
     if is_within(manual_dir, cases_dir) or is_within(cases_dir, manual_dir):
         raise SafetyError(
             f"人工核对集目录不能与候选目录重合或嵌套，拒绝写入：{manual_dir}"
         )
+    _ensure_within_data_root(manual_dir, "人工核对集目录")
 
 
 # ── 候选读取（只读）──
@@ -459,19 +485,25 @@ def _restore_file(path: Path, previous: bytes | None) -> None:
 
 
 def _commit_writes(staged: list[tuple[Path, Path, bytes | None]]) -> None:
-    """逐个替换目标；任一替换失败回滚已替换文件，避免「写了一半」的状态。"""
+    """逐个替换目标；任一替换失败回滚已替换文件，避免「写了一半」的状态。
+
+    回滚本身也可能失败（磁盘故障、目标被占用）：此时收集未恢复目标并抛
+    `WriteBatchError`，由调用方如实报告「回滚未完成」并列出残留内容——不能
+    无条件宣称已回滚。
+    """
     committed: list[tuple[Path, bytes | None]] = []
     try:
         for path, tmp, previous in staged:
             os.replace(tmp, path)
             committed.append((path, previous))
-    except OSError:
+    except OSError as cause:
+        rollback_failed: list[Path] = []
         for path, previous in reversed(committed):
             try:
                 _restore_file(path, previous)
             except OSError:
-                pass
-        raise
+                rollback_failed.append(path)
+        raise WriteBatchError(cause, rollback_failed) from cause
     finally:
         _discard_staged(staged)
 
@@ -495,6 +527,7 @@ def _ensure_review_sheet_safe(
         raise SafetyError(
             f"核对清单不能写进候选目录（可能截断/覆盖源用例文件）：{review_path}"
         )
+    _ensure_within_data_root(review_path, "核对清单")
     protected = [manual_path(manual_dir, feature) for feature in _FEATURES]
     protected.append(manual_dir / _AUDIT_LOG_NAME)
     protected.extend(meta["path"] for meta in sources.values())
@@ -573,13 +606,13 @@ def main(argv: list[str] | None = None) -> int:
         "--manual-dir",
         type=Path,
         default=None,
-        help="人工核对集目录（缺省：用户数据目录 benchmark/manual-cases）",
+        help="人工核对集目录（缺省：用户数据目录 benchmark/manual-cases；只允许落在用户数据目录内）",
     )
     parser.add_argument(
         "--review-sheet",
         default=None,
         metavar="OUT|-",
-        help="把核对清单写入该文件；`-` 表示 stdout（缺省只打印到 stdout，不写文件）",
+        help="把核对清单写入该文件（须在用户数据目录内）；`-` 表示 stdout；缺省只打印，不写文件",
     )
     parser.add_argument(
         "--approve",
@@ -743,11 +776,23 @@ def main(argv: list[str] | None = None) -> int:
     except SafetyError as e:
         print(f"错误：{e}", file=sys.stderr)
         return 2
-    except OSError as e:
-        print(
-            f"错误：写入人工核对集失败（已回滚本次写入）：{e}",
-            file=sys.stderr,
-        )
+    except WriteBatchError as e:
+        if e.rollback_failed:
+            leftovers = "、".join(str(path) for path in e.rollback_failed)
+            print(
+                "错误：写入人工核对集失败，且以下目标回滚未完成"
+                f"（可能残留本次新内容，请手工核对后修复）：{leftovers}；"
+                f"原因：{e.cause}",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"错误：写入人工核对集失败，已回滚本次写入：{e.cause}",
+                file=sys.stderr,
+            )
+        return 2
+    except OSError as e:  # 暂存阶段（尚未替换任何目标）
+        print(f"错误：写入人工核对集失败，未写入任何目标：{e}", file=sys.stderr)
         return 2
 
     print(f"已标注 {len(ids)} 条用例：")

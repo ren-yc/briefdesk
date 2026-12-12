@@ -96,6 +96,26 @@ def test_select_threshold_highest_under_target() -> None:
             assert metrics_at_threshold(positives, negatives, candidate)["tpr"] < 0.5
 
 
+def test_select_threshold_config_value_survives_float_floor() -> None:
+    """双重舍入回归：十进制短值不能算出比精确阈值略大的浮点。
+
+    0.10289999999999999 若被「乘 10^4 再除回」算成 0.1029（浮点略大于原值），
+    抄进配置会抬高阈值、TPR 跌回 0.99。抄写值必须 ≤ 精确阈值且实测达标。
+    """
+    positives = [0.0, 0.10289999999999999] + [0.9] * 198
+    chosen = select_threshold(positives, [0.5], 0.995)
+    assert chosen is not None
+    assert chosen["config_value"] <= chosen["threshold"]
+    assert chosen["config_metrics"]["tpr"] >= 0.995
+    # 更广泛地扫一遍格点取值：抄写值一律不得抬高阈值
+    grid = [i / 400 for i in range(400)]
+    for target in (0.5, 0.995, 1.0):
+        picked = select_threshold(grid, [0.0], target)
+        assert picked is not None
+        assert picked["config_value"] <= picked["threshold"]
+        assert picked["config_metrics"]["tpr"] >= target
+
+
 def test_select_threshold_handles_empty_positives() -> None:
     assert select_threshold([], [0.5], 0.995) is None
 

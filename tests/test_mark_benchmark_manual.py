@@ -28,6 +28,12 @@ from scripts.mark_benchmark_manual import (
 _REPO = Path(__file__).resolve().parents[1]
 
 
+@pytest.fixture(autouse=True)
+def _isolated_data_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """人工核对集/核对清单只允许写进用户数据目录：把数据根重定向到 tmp。"""
+    monkeypatch.setenv("BRIEFDESK_DATA_DIR", str(tmp_path / "data"))
+
+
 # ── 夹具 ──
 
 
@@ -130,10 +136,8 @@ def _manual_payload(manual_dir: Path, feature: str) -> dict[str, Any]:
 def test_default_inventory_prints_without_writing(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 默认人工核对集/清单路径都从用户数据目录求值：指到 tmp 才能断言「没写」
-    monkeypatch.setenv("BRIEFDESK_DATA_DIR", str(tmp_path / "data"))
+    # 数据根已在 autouse 夹具指到 tmp：默认人工核对集/清单路径都从那里求值
     cases = tmp_path / "cases"
     _write_fromweb(cases, "classify", [_classify_case()])
     _write_fromweb(cases, "dedup", [_dedup_case()])
@@ -160,7 +164,7 @@ def test_review_sheet_written_outside_repo(
 ) -> None:
     cases = tmp_path / "cases"
     _write_fromweb(cases, "classify", [_classify_case()])
-    sheet_path = tmp_path / "review" / "review.md"
+    sheet_path = tmp_path / "data" / "review" / "review.md"
     code = main(
         ["--cases-dir", str(cases), "--review-sheet", str(sheet_path)]
     )
@@ -225,7 +229,7 @@ def test_approve_writes_manual_cases_and_audit(
     _write_fromweb(cases, "dedup", [_dedup_case()])
     before_hash = _sha256(classify_source)
     ids = _ids_file(tmp_path, ["case-cls-1"])
-    manual_dir = tmp_path / "manual"
+    manual_dir = tmp_path / "data" / "manual"
 
     code = main(
         [
@@ -276,7 +280,7 @@ def test_approve_is_idempotent(
     cases = tmp_path / "cases"
     _write_fromweb(cases, "classify", [_classify_case()])
     ids = _ids_file(tmp_path, ["case-cls-1"])
-    manual_dir = tmp_path / "manual"
+    manual_dir = tmp_path / "data" / "manual"
     argv = [
         "--cases-dir",
         str(cases),
@@ -302,7 +306,7 @@ def test_approve_merges_without_dropping_earlier_cases(
 ) -> None:
     cases = tmp_path / "cases"
     _write_fromweb(cases, "classify", [_classify_case("case-a"), _classify_case("case-b")])
-    manual_dir = tmp_path / "manual"
+    manual_dir = tmp_path / "data" / "manual"
     base = ["--cases-dir", str(cases), "--manual-dir", str(manual_dir)]
     assert main([*base, "--approve", str(_ids_file(tmp_path, ["case-a"], name="a.txt"))]) == 0
     capsys.readouterr()
@@ -318,7 +322,7 @@ def test_approve_preserves_classify_categories(
     categories = [{"name": "活动通知", "prompt": "组织活动"}, {"name": "闲聊", "prompt": "无关"}]
     cases = tmp_path / "cases"
     _write_fromweb(cases, "classify", [_classify_case()], categories=categories)
-    manual_dir = tmp_path / "manual"
+    manual_dir = tmp_path / "data" / "manual"
     code = main(
         [
             "--cases-dir",
@@ -341,7 +345,7 @@ def test_approve_all_feature_kinds(
     _write_fromweb(cases, "dedup", [_dedup_case()])
     _write_fromweb(cases, "merge", [_merge_case()])
     _write_fromweb(cases, "title", [_title_case()])
-    manual_dir = tmp_path / "manual"
+    manual_dir = tmp_path / "data" / "manual"
     ids = _ids_file(tmp_path, ["case-cls-1", "case-dd-1", "case-mg-1", "case-tt-1"])
     code = main(
         [
@@ -365,7 +369,7 @@ def test_dry_run_writes_nothing(
 ) -> None:
     cases = tmp_path / "cases"
     _write_fromweb(cases, "classify", [_classify_case()])
-    manual_dir = tmp_path / "manual"
+    manual_dir = tmp_path / "data" / "manual"
     code = main(
         [
             "--cases-dir",
@@ -392,7 +396,7 @@ def test_unknown_ids_reject_whole_batch(
 ) -> None:
     cases = tmp_path / "cases"
     _write_fromweb(cases, "classify", [_classify_case()])
-    manual_dir = tmp_path / "manual"
+    manual_dir = tmp_path / "data" / "manual"
     ids = _ids_file(tmp_path, ["case-cls-1", "ghost-id"])
     code = main(
         [
@@ -418,7 +422,7 @@ def test_invalid_case_rejected_before_write(
     bad["messages"] = []  # ClassifyCase 要求 messages 至少 1 条
     cases = tmp_path / "cases"
     _write_fromweb(cases, "classify", [bad])
-    manual_dir = tmp_path / "manual"
+    manual_dir = tmp_path / "data" / "manual"
     code = main(
         [
             "--cases-dir",
@@ -472,8 +476,8 @@ def test_corrupt_existing_manual_refused(
 ) -> None:
     cases = tmp_path / "cases"
     _write_fromweb(cases, "classify", [_classify_case()])
-    manual_dir = tmp_path / "manual"
-    manual_dir.mkdir()
+    manual_dir = tmp_path / "data" / "manual"
+    manual_dir.mkdir(parents=True)
     broken = manual_dir / "classify.json"
     broken.write_text("{not json", encoding="utf-8")
     before_hash = _sha256(broken)
@@ -588,8 +592,8 @@ def test_symlink_manual_target_rejected(
 ) -> None:
     cases = tmp_path / "cases"
     _write_fromweb(cases, "classify", [_classify_case()])
-    manual_dir = tmp_path / "manual"
-    manual_dir.mkdir()
+    manual_dir = tmp_path / "data" / "manual"
+    manual_dir.mkdir(parents=True)
     target = manual_dir / "classify.json"
     outside = tmp_path / "outside.json"
     try:
@@ -622,7 +626,7 @@ def test_symlink_guard_detects_link_without_privilege(
 
     cases = tmp_path / "cases"
     _write_fromweb(cases, "classify", [_classify_case()])
-    manual_dir = tmp_path / "manual"
+    manual_dir = tmp_path / "data" / "manual"
     target = manual_dir / "classify.json"
     monkeypatch.setattr(PathType, "is_symlink", lambda self: self == target)
     code = main(
@@ -659,7 +663,7 @@ def test_existing_manual_duplicate_ids_refused(
 ) -> None:
     cases = tmp_path / "cases"
     _write_fromweb(cases, "classify", [_classify_case()])
-    manual_dir = tmp_path / "manual"
+    manual_dir = tmp_path / "data" / "manual"
     legacy = manual_dir / "classify.json"
     _write_manual_payload(
         manual_dir, "classify", [_classify_case("case-old"), _classify_case("case-old")]
@@ -686,7 +690,7 @@ def test_existing_manual_invalid_case_refused(
 ) -> None:
     cases = tmp_path / "cases"
     _write_fromweb(cases, "classify", [_classify_case()])
-    manual_dir = tmp_path / "manual"
+    manual_dir = tmp_path / "data" / "manual"
     broken = _classify_case("case-broken")
     broken["messages"] = []  # 非法：ClassifyCase 要求至少一条消息
     legacy = _write_manual_payload(manual_dir, "classify", [broken])
@@ -720,7 +724,7 @@ def test_batch_write_failure_rolls_back(
     cases = tmp_path / "cases"
     _write_fromweb(cases, "classify", [_classify_case()])
     _write_fromweb(cases, "dedup", [_dedup_case()])
-    manual_dir = tmp_path / "manual"
+    manual_dir = tmp_path / "data" / "manual"
     ids = _ids_file(tmp_path, ["case-cls-1", "case-dd-1"])
     real_replace = os.replace
     calls = {"count": 0}
@@ -759,7 +763,7 @@ def test_dry_run_prints_content_and_rejects_review_sheet(
 ) -> None:
     cases = tmp_path / "cases"
     _write_fromweb(cases, "classify", [_classify_case()])
-    manual_dir = tmp_path / "manual"
+    manual_dir = tmp_path / "data" / "manual"
     code = main(
         [
             "--cases-dir",
@@ -792,3 +796,146 @@ def test_dry_run_prints_content_and_rejects_review_sheet(
     assert code == 2
     assert "不能与 --review-sheet" in capsys.readouterr().err
     assert not review.exists()
+
+
+# ── 输出必须落在用户数据目录内 ──
+
+
+def test_manual_dir_outside_data_root_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])
+    outside = tmp_path / "outside-manual"
+    code = main(
+        [
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(outside),
+            "--approve",
+            str(_ids_file(tmp_path, ["case-cls-1"])),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "用户数据目录" in err
+    assert not outside.exists()
+
+
+def test_review_sheet_outside_data_root_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])
+    target = tmp_path / "outside-review.md"
+    code = main(["--cases-dir", str(cases), "--review-sheet", str(target)])
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "用户数据目录" in err
+    assert not target.exists()
+
+
+# ── 回滚准确性 ──
+
+
+def _approve_argv(cases: Path, manual_dir: Path, ids: Path) -> list[str]:
+    return [
+        "--cases-dir",
+        str(cases),
+        "--manual-dir",
+        str(manual_dir),
+        "--approve",
+        str(ids),
+    ]
+
+
+def test_audit_replace_failure_restores_previous_state(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.mark_benchmark_manual as module
+
+    cases = tmp_path / "cases"
+    _write_fromweb(
+        cases, "classify", [_classify_case("case-a"), _classify_case("case-b")]
+    )
+    manual_dir = tmp_path / "data" / "manual"
+    base = _approve_argv(
+        cases, manual_dir, _ids_file(tmp_path, ["case-a"], name="a.txt")
+    )
+    assert main(base) == 0
+    capsys.readouterr()
+    manual_before = _sha256(manual_dir / "classify.json")
+    audit_before = _sha256(manual_dir / "annotations.log")
+
+    real_replace = os.replace
+    calls = {"count": 0}
+
+    def flaky_replace(src: os.PathLike[str], dst: os.PathLike[str]) -> None:
+        calls["count"] += 1
+        if calls["count"] == 2:  # 审计替换失败：数据文件已替换成功
+            raise OSError("模拟审计替换失败")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(module.os, "replace", flaky_replace)
+    code = main(
+        _approve_argv(
+            cases, manual_dir, _ids_file(tmp_path, ["case-b"], name="b.txt")
+        )
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "已回滚" in err
+    # 数据文件与审计日志都回到提交前内容（不留「数据新、审计旧」）
+    assert _sha256(manual_dir / "classify.json") == manual_before
+    assert _sha256(manual_dir / "annotations.log") == audit_before
+
+
+def test_rollback_failure_is_reported(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.mark_benchmark_manual as module
+
+    cases = tmp_path / "cases"
+    _write_fromweb(
+        cases, "classify", [_classify_case("case-a"), _classify_case("case-b")]
+    )
+    manual_dir = tmp_path / "data" / "manual"
+    assert (
+        main(
+            _approve_argv(
+                cases, manual_dir, _ids_file(tmp_path, ["case-a"], name="a.txt")
+            )
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    real_replace = os.replace
+    calls = {"count": 0}
+
+    def flaky_replace(src: os.PathLike[str], dst: os.PathLike[str]) -> None:
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("模拟审计替换失败")
+        real_replace(src, dst)
+
+    def failing_restore(path: Path, previous: bytes | None) -> None:
+        raise OSError("模拟恢复失败")
+
+    monkeypatch.setattr(module.os, "replace", flaky_replace)
+    monkeypatch.setattr(module, "_restore_file", failing_restore)
+    code = main(
+        _approve_argv(
+            cases, manual_dir, _ids_file(tmp_path, ["case-b"], name="b.txt")
+        )
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    # 回滚失败不能宣称已回滚：必须点名残留目标
+    assert "回滚未完成" in err
+    assert "classify.json" in err

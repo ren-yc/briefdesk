@@ -256,6 +256,28 @@ def test_main_mixed_unreadable_warns(
     assert len(payload["failed_files"]) == 1
 
 
+def test_aggregate_files_skips_structurally_bad_file(tmp_path: Path) -> None:
+    # 合法 JSON 但非对象：既有汇总函数在 entry.get 处抛 AttributeError，
+    # 报告层必须逐文件隔离，不能整轮崩溃
+    bad = tmp_path / "shadow-20260101.jsonl"
+    bad.write_text("[]\n", encoding="utf-8")
+    good = _write_shadow(tmp_path / "shadow-20260102.jsonl", [_row()])
+    report = aggregate_files([bad, good])
+    assert len(report["files"]) == 1
+    assert report["failed_files"][0]["file"] == "shadow-20260101.jsonl"
+    assert "AttributeError" in report["failed_files"][0]["error"]
+    assert report["totals"]["messages"]["total"] == 1
+
+
+def test_main_all_structurally_bad_exit_two(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "shadow-20260101.jsonl").write_text("[]\n", encoding="utf-8")
+    code = main(["--dir", str(tmp_path)])
+    assert code == 2
+    assert "全部不可读" in capsys.readouterr().err
+
+
 def test_main_human_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     directory = tmp_path / "shadow"
     directory.mkdir()
