@@ -199,6 +199,10 @@ class DedupResult:
     is_duplicate: bool
     similar_to_id: str = ""
     candidate: DedupCandidate | None = None  # 判定时点的对照候选（观察插件用）
+    # False = 判官票全部失败/无法解析、只能保守判不重复：这不是「确定不同」，
+    # 观察与训练侧不得把它当成负例期望（回归见 tests/test_dedup.py 的
+    # TestAskAiFailureIsolation）。
+    judgment_known: bool = True
 
 
 @dataclass
@@ -223,6 +227,8 @@ class DedupCheck:
     title: str  # 判定时使用的卡片标题
     is_duplicate: bool
     candidate: DedupCandidate | None = None
+    # 同 DedupResult.judgment_known：False 时观察方应跳过（未知结果不能当负例）。
+    judgment_known: bool = True
 
 
 @dataclass

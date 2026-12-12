@@ -11,6 +11,8 @@ from scripts.eval_denominators import (
     acceptance_denominator,
     check_disjoint,
     collect_cases,
+    comparison_denominator,
+    load_training_ids,
     main,
     summarize,
 )
@@ -219,3 +221,221 @@ def test_main_acceptance_only_filters(
     out = capsys.readouterr().out
     assert code == 0
     assert "指纹互斥校验通过" in out
+
+
+# ── 对照实验分母（origin=recorder，剔除入训同源）──
+
+
+def test_comparison_denominator_selects_recorder_and_excludes() -> None:
+    cases: list[dict[str, object]] = [
+        {"id": "r-train", "origin": "recorder", "batch_fingerprint": "fp-train"},
+        {"id": "r-id", "origin": "recorder", "batch_fingerprint": "fp-eval"},
+        {"id": "r-keep", "origin": "recorder", "batch_fingerprint": "fp-eval2"},
+        {"id": "man", "origin": "manual", "batch_fingerprint": "fp-clean"},
+        {"id": "cards", "origin": "cards", "batch_fingerprint": ""},
+    ]
+    kept = comparison_denominator(
+        cases,
+        exclude_fingerprints={"fp-train"},
+        exclude_ids={"r-id"},
+    )
+    assert [case["id"] for case in kept] == ["r-keep"]
+    # 不提供剔除清单时保留全部 recorder 用例（调用方打印警告）
+    assert len(comparison_denominator(cases)) == 3
+    # 空指纹不参与比对（无法证明同源，也不能凭空值判泄漏）
+    assert [case["id"] for case in comparison_denominator([{"id": "x", "origin": "recorder"}])] == ["x"]
+
+
+def test_collect_cases_keeps_same_id_across_origins(tmp_path: Path) -> None:
+    # store 的合并键是 (origin, id)，同一 id 的 cards 与 recorder 用例合法共存。
+    # 默认去重键 (feature, id) 保持既有验收采集口径（首个胜出）；对照模式把
+    # origin 纳入键，避免后出现的 recorder 来源被当成重复丢掉。
+    _write_dataset(
+        tmp_path / "cases" / "classify.fromweb.json",
+        "classify",
+        [
+            {"id": "same-id", "origin": "cards", "batch_fingerprint": "fp-cards"},
+            {"id": "same-id", "origin": "recorder", "batch_fingerprint": "fp-rec"},
+        ],
+    )
+    default_cases, _seen, _bad = collect_cases([tmp_path / "cases"])
+    assert [case["origin"] for case in default_cases] == ["cards"]
+    cases, _seen, _bad = collect_cases([tmp_path / "cases"], keep_origins=True)
+    assert sorted(str(case["origin"]) for case in cases) == ["cards", "recorder"]
+    kept = comparison_denominator(cases)
+    assert [(case["origin"], case["batch_fingerprint"]) for case in kept] == [
+        ("recorder", "fp-rec")
+    ]
+
+
+def test_acceptance_dedupe_baseline_unchanged(tmp_path: Path) -> None:
+    # 回归位：对照模式的跨来源保留不能改变验收口径。基线按 (feature, id)
+    # 去重、cards 在前时 manual 同 id 被丢掉 → 验收分母为空、exit 2。
+    _write_dataset(
+        tmp_path / "cases" / "dedup.json",
+        "dedup",
+        [
+            {"id": "same-id", "origin": "cards", "batch_fingerprint": "fp-cards"},
+            {"id": "same-id", "origin": "manual", "batch_fingerprint": "fp-manual"},
+        ],
+    )
+    cases = collect_cases([tmp_path / "cases"])[0]
+    assert acceptance_denominator(cases) == []
+    code = main(["--cases-dir", str(tmp_path / "cases"), "--acceptance-only"])
+    assert code == 2
+
+
+def test_load_training_ids_variants(tmp_path: Path) -> None:
+    cli = Path(tmp_path / "ids.jsonl")
+    cli.write_text(
+        '{"task": "filter", "provenance": {"case_id": "case-a"}}\n'
+        '{"id": "case-b"}\n'
+        "plain-case-c\n",
+        encoding="utf-8",
+    )
+    assert load_training_ids(f"@{cli}") == {"case-a", "case-b", "plain-case-c"}
+    assert load_training_ids("x,y") == {"x", "y"}
+
+
+def test_load_training_ids_keeps_json_scalar_lines(tmp_path: Path) -> None:
+    # 回归位：纯 ID 行若恰好是合法 JSON 标量（true/false/null/数字），
+    # json.loads 得到非 str/非 dict 值——曾被静默丢弃。这些字符串本身符合
+    # 受支持的手写 ID 形状（逗号参数也保留它们），同一入训 ID 改用 @文件
+    # 提供时不得重新进入对照分母。
+    id_file = tmp_path / "ids.txt"
+    id_file.write_text(
+        "true\nfalse\nnull\n12345\ncase-b\n", encoding="utf-8"
+    )
+    assert load_training_ids(f"@{id_file}") == {
+        "true",
+        "false",
+        "null",
+        "12345",
+        "case-b",
+    }
+
+
+def test_load_training_ids_u2028_keeps_record_boundary(tmp_path: Path) -> None:
+    # 回归位：训练记录正文含 U+2028 时，splitlines 会把一条完整 JSONL 记录
+    # 切成碎片，provenance.case_id 不在任何碎片里——该 ID 静默漏出排除集合，
+    # 同源评测用例重新进入对照分母。
+    record = {
+        "task": "filter",
+        "input": {"content": "第一行\u2028第二行"},
+        "provenance": {"case_id": "case-a"},
+    }
+    id_file = tmp_path / "training.jsonl"
+    id_file.write_text(
+        json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    assert load_training_ids(f"@{id_file}") == {"case-a"}
+
+
+def test_main_comparison_only_exports_jsonl(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write_dataset(
+        tmp_path / "cases" / "classify.fromweb.json",
+        "classify",
+        [
+            {"id": "r1", "origin": "recorder", "batch_fingerprint": "fp-train"},
+            {"id": "r2", "origin": "recorder", "batch_fingerprint": "fp-eval"},
+            {"id": "r3", "origin": "recorder", "batch_fingerprint": "fp-eval2"},
+            {"id": "man", "origin": "manual", "batch_fingerprint": "fp-clean"},
+        ],
+    )
+    ids_file = tmp_path / "training-ids.jsonl"
+    ids_file.write_text(
+        '{"provenance": {"case_id": "r3"}}\n', encoding="utf-8"
+    )
+    out = tmp_path / "out"
+    code = main(
+        [
+            "--cases-dir", str(tmp_path / "cases"),
+            "--comparison-only",
+            "--training-fingerprints", "fp-train",
+            "--training-ids", f"@{ids_file}",
+            "--out", str(out),
+        ]
+    )
+    printed = capsys.readouterr().out
+    assert code == 0
+    assert "对照实验分母" in printed
+    path = out / "comparison_denominator.jsonl"
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert rows == [
+        {
+            "feature": "classify",
+            "id": "r2",
+            "origin": "recorder",
+            "batch_fingerprint": "fp-eval",
+        }
+    ]
+
+
+def test_main_comparison_only_empty_exit_two(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write_dataset(
+        tmp_path / "cases" / "dedup.json",
+        "dedup",
+        [{"id": "man", "origin": "manual", "batch_fingerprint": "fp-clean"}],
+    )
+    out = tmp_path / "out"
+    code = main(
+        [
+            "--cases-dir", str(tmp_path / "cases"),
+            "--comparison-only",
+            "--out", str(out),
+        ]
+    )
+    printed = capsys.readouterr().out
+    assert code == 2
+    assert "对照实验分母为空" in printed
+    assert not (out / "comparison_denominator.jsonl").exists()
+
+
+def test_acceptance_semantics_untouched_by_comparison_flag(
+    tmp_path: Path,
+) -> None:
+    # 回归位：对照实验分母的加入不得改变验收分母的筛选与退出码
+    _write_dataset(
+        tmp_path / "cases" / "dedup.json",
+        "dedup",
+        [
+            {"id": "m1", "origin": "manual", "batch_fingerprint": "fp-clean"},
+            {"id": "r1", "origin": "recorder", "batch_fingerprint": "fp-leak"},
+        ],
+    )
+    code = main(
+        [
+            "--cases-dir", str(tmp_path / "cases"),
+            "--acceptance-only",
+            "--training-fingerprints", "fp-leak",
+        ]
+    )
+    assert code == 0
+    # 验收分母为空仍是 exit 2（原有语义）
+    code = main(
+        [
+            "--cases-dir", str(tmp_path / "cases"),
+            "--acceptance-only",
+        ]
+    )
+    assert code == 0  # 有 1 条 manual：非空
+
+
+def test_incompatible_flag_combinations_exit_two(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write_dataset(
+        tmp_path / "cases" / "dedup.json",
+        "dedup",
+        [{"id": "r1", "origin": "recorder", "batch_fingerprint": "fp"}],
+    )
+    cases_dir = str(tmp_path / "cases")
+    assert main(["--cases-dir", cases_dir, "--acceptance-only", "--comparison-only"]) == 2
+    assert main(["--cases-dir", cases_dir, "--out", str(tmp_path / "x.jsonl")]) == 2
+    assert main(["--cases-dir", cases_dir, "--training-ids", "x"]) == 2
+    out = capsys.readouterr().out
+    assert "两套口径" in out or "必须与 --comparison-only" in out

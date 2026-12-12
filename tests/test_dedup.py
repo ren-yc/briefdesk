@@ -1761,6 +1761,8 @@ class TestAskAiFailureIsolation:
         ):
             result = await engine.check_dedup("篮球社招新", "新生2群", q_emb=[0.5, 0.6])
         assert not result.is_duplicate
+        # 全部候选失败 = 判官结论未知：观察/训练侧不能把它当确定负例
+        assert result.judgment_known is False
 
     async def test_majority_vote_excludes_failed_candidate_weight(self):
         """两候选一败一 SAME：失败票剔除后，剩余 SAME 票正常计权命中。"""
@@ -1803,6 +1805,8 @@ class TestAskAiFailureIsolation:
         ):
             result = await engine.check_dedup("篮球社招新", "新生2群", q_emb=[0.1, 0.2])
         assert not result.is_duplicate
+        # strong 短路判定失败后回落多数票、最终无有效票：结论未知
+        assert result.judgment_known is False
         merge_mock.assert_not_awaited()
 
     async def test_weak_mode_all_failed_conservative(self):
@@ -1823,6 +1827,22 @@ class TestAskAiFailureIsolation:
         ):
             result = await engine.check_dedup("羽毛球社招新", "新生2群", q_emb=[1.0, 0.0])
         assert not result.is_duplicate
+        # weak 复核把失败票当反对票：全员失败 = 结论未知，不是确定负例
+        assert result.judgment_known is False
+
+    async def test_explicit_different_votes_keep_judgment_known(self):
+        """明确 DIFF 票（无失败票）是确定负例：judgment_known=True 才可导出。"""
+        engine = self._engine(
+            [("d1", "篮球社招新", "内容甲"), ("d2", "篮球社团招新啦", "内容乙")]
+        )
+        chat_mock = AsyncMock(side_effect=[self._resp(False), self._resp(False)])
+        with (
+            patch("briefdesk.plugins.dedup.engine.chat", new=chat_mock),
+            patch("briefdesk.plugins.dedup.engine.merge_source_group", new=AsyncMock()),
+        ):
+            result = await engine.check_dedup("篮球社招新", "新生2群", q_emb=[0.5, 0.6])
+        assert not result.is_duplicate
+        assert result.judgment_known is True
 
 class DegradedChannelLogGateTest(unittest.IsolatedAsyncioTestCase):
     """检索通道降级的三个一次性闸门：首条 WARNING/INFO 可见，其后降 DEBUG。

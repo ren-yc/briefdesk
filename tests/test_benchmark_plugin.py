@@ -697,6 +697,27 @@ class TestCrossPathIdentity:
         )
         assert rec_case["id"] != cards_cases[0]["id"]
 
+    def test_unknown_dedup_judgment_not_exported(self):
+        """判官结论未知（judgment_known=False）不得导出为 expected.same=false。
+
+        管道在判官票全部失败时保守判「不重复」，但这是未知结论而非确定负例；
+        导出成负例会把未知当训练真值（回归见本用例）。
+        """
+        cand = DedupCandidate(
+            item_id="db1", title="标题-db1", source_quote="内容",
+            source="bench", image_urls=[],
+        )
+        unknown = DedupCheck(
+            msg=self._msg("msg-db2", "内容"), title="标题-db2",
+            is_duplicate=False, candidate=cand, judgment_known=False,
+        )
+        assert bench_recorder.build_dedup_case(unknown) is None
+        known = DedupCheck(
+            msg=self._msg("msg-db2", "内容"), title="标题-db2",
+            is_duplicate=False, candidate=cand,
+        )
+        assert bench_recorder.build_dedup_case(known) is not None
+
     def test_title_identity_diverges_across_builders(self):
         row = self._row("db2", "活动通知", "内容", key_info="价格, 运费")
         cards_cases = bench_store.build_title_cases_from_rows([row])
