@@ -133,6 +133,47 @@ def test_scan_file_records_out_of_range_index(tmp_path: Path) -> None:
     assert any("越界" in error for error in result["errors"])
 
 
+def test_scan_file_preserves_original_case_indexes(tmp_path: Path) -> None:
+    """非对象元素不能被静默过滤：错误位置要保留原数组下标。
+
+    `[null, 坏对象, 好对象]` 若先删掉 null 再校验，坏对象会被报成 cases[0]
+    （实际在 cases[1]），main 打印的定位与源文件不符；非对象本身也必须作为
+    错误留痕，不能悄悄消失。
+    """
+    path = tmp_path / "classify.json"
+    path.write_text(
+        json.dumps(
+            {
+                "feature": "classify",
+                "cases": [
+                    None,
+                    {"id": "broken"},
+                    _case(
+                        "case-ok",
+                        timestamp="2026-04-05 14:30",
+                        expected=[
+                            {
+                                "index": 0,
+                                "category": "活动通知",
+                                "start": "2026-04-05",
+                            }
+                        ],
+                    ),
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    result = scan_file(path)
+    assert result["cases"] == 1
+    assert [echo["case_id"] for echo in result["echoes"]] == ["case-ok"]
+    errors = "\n".join(result["errors"])
+    assert "cases[0] <非对象>" in errors
+    assert "cases[1] broken" in errors
+    assert "cases[0] broken" not in errors
+
+
 def test_scan_file_skips_out_of_range_timestamp(tmp_path: Path) -> None:
     # 手工录入/转换产物里的超界时间戳换算不出本地日期：跳过并留痕，不崩
     path = _write_classify(

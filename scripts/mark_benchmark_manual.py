@@ -6,14 +6,22 @@
 从 fromweb 里删改用例会和导出合并键打架、造成重复计数。确认用例复制到独立目录
 `<manual-dir>/<feature>.json`，基准验收与分母统计都指向它：
 
-    briefdesk benchmark --cases-dir <manual-dir>
+    python -m briefdesk.plugins.benchmark.cli --feature <features> --cases-dir <manual-dir>
     python scripts/eval_denominators.py --cases-dir <manual-dir> --acceptance-only
 
 安全边界：
 - 默认动作只读盘点，把核对清单打印到 stdout，**不写任何文件**；
-- 写入必须显式 `--approve <ids-file>`（每行一个 id，`#` 开头为注释），不提供
-  `--all`/范围式批量标记——验收分母的掺假风险全压在「人逐条确认」这一环；
-- ids 文件出现未知 id 时整批拒绝并列出（部分写入会让人以为全都标完了）；
+- 写入必须显式 `--approve <ids-file>`（每行一个 id；行首 `#` 为注释，`#` 出现
+  在其它位置按字面 id 保留），不提供 `--all`/范围式批量标记——验收分母的掺假
+  风险全压在「人逐条确认」这一环；
+- 同一 id 在候选中出现多次（cards/recorder 对同批数据会生成相同 id、内容不同）
+  视为歧义：清单单独列出，审批提到这些 id 一律整批拒绝——ids 文件只有裸 id，
+  无法确定核对的是哪一条，标注错来源会让验收分母失真；
+- 清单为每条候选记录内容摘要；ids 文件写成 `<id> sha256:<摘要>` 时审批逐条
+  比对——核对后网页重新导出会用同 id 覆盖期望，摘要不一致即整批拒绝并要求
+  重新核对（只看 batch_fingerprint 不够：它按 id 集派生，看不到内容变化）；
+- ids 文件出现未知 id、歧义 id、内容摘要不一致时整批拒绝并列出（部分写入会让
+  人以为全都标完了）；
 - 写入前逐条过 `store.validate_case`；既有核对集先完整校验（坏项/重复 id 拒绝
   合并覆盖，不静默丢弃重建）；
 - 批量先全部暂存为同目录唯一临时文件、再逐个 `os.replace`，中途失败回滚已替换
@@ -22,6 +30,10 @@
 - 输出只允许落在用户数据目录内；路径逐条校验：符号链接/仓库工作区内/候选源
   文件/既有核对集/审计日志目标一律拒绝；`--review-sheet` 不能写进候选目录
   （避免截断源 fromweb 文件）；
+- 核对清单与人工核对集都用同目录唯一临时文件 + `os.replace` 提交：不截断与
+  目标共享 inode 的硬链接（清单目标被硬链到工作区文件时，直接 `write_text`
+  会连带改写工作区文件）；暂存/替换失败回滚，回滚自身失败时报告未恢复目标与
+  恢复材料路径，回滚临时文件清理失败也要点名残留，不能静默丢；
 - 每次成功写入把 audit 记录追加到 `<manual-dir>/annotations.log`（JSONL），
   可事后回溯「哪些用例何时被人确认」。
 
@@ -32,8 +44,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -53,6 +67,10 @@ _MANUAL_DESCRIPTION = (
     "人工核对用例（逐条人工确认后由网页导出候选复制而来，标注 origin=manual）"
 )
 _AUDIT_LOG_NAME = "annotations.log"
+# ids 文件里可选的「内容摘要」尾标：`<id> sha256:<16 位十六进制>`。
+# 十六进制长度与 batch_fingerprint 一致（16 位），人眼抄写成本低；非对抗场景
+# 只用于发现「核对后候选被重新导出覆盖」，不做密码学承诺。
+_DIGEST_RE = re.compile(r"^(?P<id>.+?)\s+(?P<digest>sha256:[0-9a-f]{16})$")
 
 
 class SafetyError(Exception):
@@ -212,22 +230,52 @@ def _ensure_targets_not_source_aliases(
 # ── 候选读取（只读）──
 
 
+def case_content_digest(case: dict[str, Any]) -> str:
+    """用例内容摘要：规范化 JSON 的 sha256 前 16 位。
+
+    核对清单把摘要打印在每条候选旁；ids 文件里写 `<id> sha256:<摘要>` 时审批
+    会重算比对。规范化（键排序、紧凑分隔符）让摘要只随内容变化、不随文件
+    缩进或键顺序变化——网页重新导出若用同 id 覆盖了 expected，摘要必变。
+    回归见 tests/test_mark_benchmark_manual.py 的
+    test_approve_rejects_changed_content_after_review 与
+    test_review_sheet_records_content_digest。
+    """
+    material = json.dumps(
+        case, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+
+
+def _candidate_label(feature: str, case: dict[str, Any]) -> str:
+    """候选来源标识：功能 + origin，歧义 id 的报错里能说清是哪一条。"""
+    origin = case.get("origin")
+    return f"{feature}（origin={origin or '未标'}）"
+
+
 def load_candidates(
     cases_dir: Path,
 ) -> tuple[
     dict[str, tuple[str, dict[str, Any]]],
     dict[str, dict[str, Any]],
     list[str],
+    dict[str, list[str]],
 ]:
     """读取 `<cases-dir>/<feature>.fromweb.json` 候选用例。
 
-    返回 (id → (feature, 用例), feature → 数据集元信息, 警告列表)。id 跨功能
-    重复时保留首个并警告：ids 文件只有裸 id，歧义无法安全消解。坏文件跳过并
-    警告（一个坏文件不该让其余候选用例失明），但没有任何候选时由调用方报错退出。
+    返回 (id → (feature, 用例), feature → 数据集元信息, 警告列表, 歧义 id 表)。
+    同一 id 在候选中出现多次时保留首个并记入歧义表：cards 与 recorder 导出对
+    同一批消息会生成相同 id 但保存不同期望（导出文件按 `(origin, id)` 保留两条），
+    ids 文件只有裸 id，审批无法判断人核对的是哪一条——提到歧义 id 必须整批拒绝，
+    否则会把未经核对的那条标成 manual。回归见
+    tests/test_mark_benchmark_manual.py 的
+    test_ambiguous_id_rejected_by_approval 与
+    test_load_candidates_tracks_ambiguous_ids。坏文件跳过并警告（一个坏文件不该
+    让其余候选用例失明），但没有任何候选时由调用方报错退出。
     """
     candidates: dict[str, tuple[str, dict[str, Any]]] = {}
     sources: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
+    ambiguous: dict[str, list[str]] = {}
     for feature in _FEATURES:
         path = cases_dir / f"{feature}.fromweb.json"
         if not path.exists():
@@ -253,13 +301,17 @@ def load_candidates(
                 warnings.append(f"{path.name} 里有缺 id 的用例，已跳过")
                 continue
             if case_id in candidates:
+                if case_id not in ambiguous:
+                    first_feature, first_case = candidates[case_id]
+                    ambiguous[case_id] = [_candidate_label(first_feature, first_case)]
+                ambiguous[case_id].append(_candidate_label(feature, entry))
                 warnings.append(
-                    f"id {case_id} 在多个候选文件中重复"
-                    f"（{candidates[case_id][0]} / {feature}），保留首个"
+                    f"id {case_id} 在候选中重复（{' / '.join(ambiguous[case_id])}），"
+                    "保留首个；ids 文件提到该 id 会整批拒绝（裸 id 无法消歧）"
                 )
                 continue
             candidates[case_id] = (feature, entry)
-    return candidates, sources, warnings
+    return candidates, sources, warnings, ambiguous
 
 
 # ── 核对清单（默认动作；只读）──
@@ -336,13 +388,26 @@ def _input_preview(feature: str, case: dict[str, Any]) -> str:
 def build_review_sheet(
     candidates: dict[str, tuple[str, dict[str, Any]]],
     sources: dict[str, dict[str, Any]],
+    *,
+    cases_dir: Path | None = None,
+    ambiguous: dict[str, list[str]] | None = None,
 ) -> str:
-    """生成人工核对清单（Markdown 文本；只读，不落盘）。"""
+    """生成人工核对清单（Markdown 文本；只读，不落盘）。
+
+    `cases_dir` 非空时把实际候选目录写进审批命令：用 `--cases-dir` 生成的清单
+    照抄命令审批时，不带上该目录会去翻默认目录、白名单里的 id 反被判未知；
+    `ambiguous` 非空时单独列出重复 id，审批提到它们会整批拒绝，避免核对的是
+    一条、标注的是另一条（回归见 test_review_sheet_lists_ambiguous_ids 与
+    test_review_sheet_includes_cases_dir_in_approval_command）。
+    """
     by_feature: dict[str, list[tuple[str, dict[str, Any]]]] = {
         feature: [] for feature in _FEATURES
     }
     for case_id, (feature, case) in candidates.items():
         by_feature[feature].append((case_id, case))
+    approve_cmd = "python scripts/mark_benchmark_manual.py --approve <ids-file>"
+    if cases_dir is not None:
+        approve_cmd += f' --cases-dir "{cases_dir}"'
     lines: list[str] = [
         "# Benchmark 人工核对清单",
         "",
@@ -360,14 +425,35 @@ def build_review_sheet(
     lines.extend(
         [
             "",
-            "核对后把要保留的用例 id 每行一个写进 ids 文件（`#` 开头为注释），再执行：",
+            (
+                "核对后把要保留的用例 id 每行一个写进 ids 文件（行首 `#` 为注释，"
+                "`#` 出现在其它位置按字面 id 保留）；可把 id 与该条的「摘要」写在"
+                "同一行（`<id> sha256:<摘要>`），审批时逐条核对摘要，候选内容被"
+                "重新导出覆盖则整批拒绝，再执行："
+            ),
             "",
             "```bash",
-            "python scripts/mark_benchmark_manual.py --approve <ids-file>",
+            approve_cmd,
             "```",
             "",
         ]
     )
+    if ambiguous:
+        lines.extend(
+            [
+                "## 歧义 id（不可审批）",
+                "",
+                (
+                    "以下 id 在候选中出现多次（不同来源或内容），ids 文件只有裸 id、"
+                    "无法确定核对的是哪一条；审批提到它们会整批拒绝。请先在网页"
+                    "清理候选、或按来源区分后重新导出："
+                ),
+                "",
+            ]
+        )
+        for case_id, labels in ambiguous.items():
+            lines.append(f"- `{case_id}` — {' / '.join(labels)}")
+        lines.append("")
     for feature in _FEATURES:
         items = by_feature[feature]
         if not items:
@@ -379,6 +465,7 @@ def build_review_sheet(
             lines.append(f"- `{case_id}` — {note}")
             lines.append(f"  - 期望：{_expected_summary(feature, case)}")
             lines.append(f"  - 输入：{_input_preview(feature, case) or '（空）'}")
+            lines.append(f"  - 摘要：`sha256:{case_content_digest(case)}`")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -386,18 +473,46 @@ def build_review_sheet(
 # ── ids 文件与人工核对集 ──
 
 
-def parse_ids_file(path: Path) -> list[str]:
-    """解析 ids 文件：每行一个 id，`#` 起至行尾为注释；保序去重。"""
+def parse_ids_file(
+    path: Path, known_ids: set[str] | None = None
+) -> list[tuple[str, str | None]]:
+    """解析 ids 文件：每行一个 id（行首 `#` 为注释）；可附 `sha256:<摘要>`。
+
+    返回 (id, 摘要或 None) 列表，保序去重。两条明确的解析规则：
+
+    - 只有**行首** `#` 是注释。以前把 `#` 起至行尾都当注释，id 里的 `#`（如
+      `case-a#2`）会被截成另一个合法 id（`case-a`）并被标注错用例；现在其它
+      位置的 `#` 按字面保留，行尾 `# 注释` 会变成未知 id 整批拒绝，不会静默
+      改标别的用例。回归见 test_parse_ids_file_full_line_comments_and_hash_ids
+      与 test_approve_id_with_hash_marks_literal_case。
+    - 行尾 `sha256:<16 位十六进制>` 是内容摘要，不是 id 的一部分。整行本身若
+      恰是已知 id（`known_ids`），按字面 id 处理，避免把合法 id 拆成摘要。
+      同一 id 出现多次但摘要不一致时拒绝：无法确定核对的是哪一版。
+    """
     text = path.read_text(encoding="utf-8-sig")
-    ids: list[str] = []
-    seen: set[str] = set()
+    entries: dict[str, str | None] = {}
     for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0].strip()
-        if not line or line in seen:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
             continue
-        seen.add(line)
-        ids.append(line)
-    return ids
+        case_id = line
+        digest: str | None = None
+        if known_ids is None or line not in known_ids:
+            matched = _DIGEST_RE.match(line)
+            if matched:
+                case_id = matched.group("id").strip()
+                digest = matched.group("digest")
+        if not case_id:
+            continue
+        if case_id in entries:
+            if entries[case_id] != digest:
+                raise SafetyError(
+                    f"ids 文件里 id {case_id} 出现多次且内容摘要不一致，"
+                    "无法确定核对的是哪一版，拒绝审批：请重新核对后重写 ids 文件"
+                )
+            continue
+        entries[case_id] = digest
+    return list(entries.items())
 
 
 def build_manual_case(feature: str, source_case: dict[str, Any]) -> dict[str, Any]:
@@ -449,11 +564,11 @@ def _validate_existing_cases(
         )
 
 
-def read_manual_cases(manual_dir: Path, feature: str) -> list[dict[str, Any]]:
-    """读既有手工核对集（缺失返回空）；坏文件/坏用例拒绝合并覆盖。"""
+def _read_manual_payload(manual_dir: Path, feature: str) -> dict[str, Any] | None:
+    """读既有人工核对集原始 JSON（缺失返回 None；坏文件/结构非法拒绝合并覆盖）。"""
     path = manual_path(manual_dir, feature)
     if not path.exists():
-        return []
+        return None
     try:
         raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
@@ -461,11 +576,36 @@ def read_manual_cases(manual_dir: Path, feature: str) -> list[dict[str, Any]]:
             f"既有手工核对集不可读，拒绝合并覆盖（请手工修复或先备份后删除）："
             f"{path}（{e}）"
         ) from e
-    cases = raw.get("cases") if isinstance(raw, dict) else None
-    if not isinstance(cases, list):
+    if not isinstance(raw, dict) or not isinstance(raw.get("cases"), list):
         raise SafetyError(f"既有手工核对集结构非法（缺 cases 数组）：{path}")
-    _validate_existing_cases(feature, cases, path)
+    return raw
+
+
+def read_manual_cases(manual_dir: Path, feature: str) -> list[dict[str, Any]]:
+    """读既有手工核对集（缺失返回空）；坏文件/坏用例拒绝合并覆盖。"""
+    raw = _read_manual_payload(manual_dir, feature)
+    if raw is None:
+        return []
+    cases = raw["cases"]
+    _validate_existing_cases(feature, cases, manual_path(manual_dir, feature))
     return [dict(case) for case in cases]
+
+
+def read_manual_categories(manual_dir: Path, feature: str) -> list[Any] | None:
+    """读既有核对集声明的类别配置（缺失/非列表返回 None）。
+
+    候选导出不带 categories（网页导出只写 feature/description/cases），合并写时
+    只取本次候选配置会让既有自定义类别配置凭空消失，下次评测按默认类别跑、
+    期望类别对不上。保留规则：候选未声明 → 沿用既有；两边都声明且配置不同 →
+    拒绝合并（避免在未核对的类别配置下继续评测旧用例）。回归见
+    test_approve_preserves_existing_categories_when_candidate_omits 与
+    test_approve_conflicting_categories_rejected。
+    """
+    raw = _read_manual_payload(manual_dir, feature)
+    if raw is None:
+        return None
+    categories = raw.get("categories")
+    return categories if isinstance(categories, list) else None
 
 
 def merge_manual_cases(
@@ -496,6 +636,37 @@ def merge_manual_cases(
     return [by_id[case_id] for case_id in order], added, updated, unchanged
 
 
+# ── 类别配置与待写数据集校验 ──
+
+
+def _declared_categories(meta: dict[str, Any] | None) -> list[Any] | None:
+    """候选数据集声明的类别配置（非空列表才算声明；缺失/空返回 None）。"""
+    if not meta:
+        return None
+    categories = meta.get("categories")
+    return categories if isinstance(categories, list) and categories else None
+
+
+def _validate_dataset_payload(payload: dict[str, Any], path: Path) -> None:
+    """按基准加载链的顶层模型校验待写数据集（写盘前最后一道闸）。
+
+    用例主体在合并前已逐条校验，但 `categories` 等顶层字段此前只检查「是非空
+    列表」：`"categories": [null]` 能过这项检查、被写入，下次基准加载直接失败。
+    这里用加载侧同一个 `DatasetFile` 校验，非法即整批拒绝、不写数据与 audit
+    （回归见 test_approve_rejects_invalid_categories_payload）。
+    """
+    from pydantic import ValidationError
+
+    from briefdesk.plugins.benchmark.schema import DatasetFile
+
+    try:
+        DatasetFile.model_validate(payload)
+    except ValidationError as e:
+        raise SafetyError(
+            f"待写入数据集未通过基准加载模型校验，拒绝写入（{path}）：\n{e}"
+        ) from e
+
+
 # ── 批量原子写（暂存 → 替换 → 失败回滚）──
 
 
@@ -507,6 +678,31 @@ def _unique_temp_path(target: Path) -> Path:
     )
     os.close(fd)
     return Path(name)
+
+
+def _write_bytes_atomic(
+    path: Path, data: bytes, leftovers: list[Path] | None = None
+) -> None:
+    """同目录临时文件写好后 `os.replace` 目标：不截断共享 inode 的硬链接。
+
+    直接 `write_text` 会改写目标 inode，目标若被硬链到工作区文件（`--review-sheet`
+    的路径只校验目录归属，挡不住这种别名），写清单会连带改写工作区文件。替换
+    目录项只更新目标这个名字，其它硬链接仍指向旧 inode。
+    写入/替换失败时清理自己创建的临时文件；清理也失败时把临时路径追加到
+    `leftovers`，让调用方如实报告（回归见 test_rollback_temp_file_cleanup_failure_reported
+    与 test_review_sheet_hardlink_does_not_truncate_other_link）。
+    """
+    tmp = _unique_temp_path(path)
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            if leftovers is not None:
+                leftovers.append(tmp)
+        raise
 
 
 def _stage_writes(payloads: list[tuple[Path, bytes]]) -> list[tuple[Path, Path, bytes | None]]:
@@ -542,14 +738,19 @@ def _discard_staged(staged: list[tuple[Path, Path, bytes | None]]) -> list[Path]
     return leftovers
 
 
-def _restore_file(path: Path, previous: bytes | None) -> None:
-    """把目标恢复到提交前内容（不存在则删除）。"""
+def _restore_file(
+    path: Path, previous: bytes | None, leftovers: list[Path] | None = None
+) -> None:
+    """把目标恢复到提交前内容（不存在则删除）。
+
+    恢复走同目录临时文件 + 替换；替换失败时清理自己创建的临时文件，清理也失败
+    才记入 `leftovers`——回滚失败的错误必须如实点名残留临时文件，不能让「回滚
+    未完成」的提示漏掉它（回归见 test_rollback_temp_file_cleanup_failure_reported）。
+    """
     if previous is None:
         path.unlink(missing_ok=True)
         return
-    tmp = _unique_temp_path(path)
-    tmp.write_bytes(previous)
-    os.replace(tmp, path)
+    _write_bytes_atomic(path, previous, leftovers)
 
 
 def _write_manifest(recovery_dir: Path, manifest: list[dict[str, Any]]) -> None:
@@ -568,8 +769,15 @@ def _persist_recovery_material(
     暂存文件后，旧内容/待提交内容就只存在于已消失的内存里。替换前先落恢复包，
     回滚未完成时保留并让调用方把路径报给操作者，是「不谎称已回滚」的前提。
     复制/写清单失败时清理半成品包并把异常抛给调用方（尚未替换任何目标）。
+    恢复目录创建失败同样走 `WriteFailure`：暂存文件由 `_commit_writes` 统一
+    清理并报告残留，不能抛出裸 `OSError` 让调用方误以为「暂存已清理」——目录
+    配额耗尽正是 `/tmp` 或数据目录满时最常见的失败形态（回归见
+    test_recovery_dir_creation_failure_cleans_staged）。
     """
-    recovery_dir = Path(tempfile.mkdtemp(prefix=".rollback-", dir=parent))
+    try:
+        recovery_dir = Path(tempfile.mkdtemp(prefix=".rollback-", dir=parent))
+    except OSError as cause:
+        raise WriteFailure(cause, []) from cause
     try:
         manifest: list[dict[str, Any]] = []
         for index, (path, tmp, previous) in enumerate(staged):
@@ -628,12 +836,15 @@ def _commit_writes(
             committed.append((path, previous))
     except OSError as cause:
         rollback_failed: list[Path] = []
+        # 回滚自己的临时文件清理失败也要报告（不能只报「回滚未完成」却把
+        # `.tmp` 留在用户数据目录里说不清来源）。
+        rollback_leftovers: list[Path] = []
         for path, previous in reversed(committed):
             try:
-                _restore_file(path, previous)
+                _restore_file(path, previous, rollback_leftovers)
             except OSError:
                 rollback_failed.append(path)
-        leftovers = _discard_staged(staged)
+        leftovers = rollback_leftovers + _discard_staged(staged)
         if rollback_failed:
             # 回滚未完成：恢复包是刻意保留的恢复材料，不作为清理失败项
             raise WriteBatchError(
@@ -713,13 +924,16 @@ def _default_review_sheet() -> Path:
 def _print_inventory(
     candidates: dict[str, tuple[str, dict[str, Any]]],
     sources: dict[str, dict[str, Any]],
+    ambiguous: dict[str, list[str]],
     review_sheet: str | None,
     *,
     cases_dir: Path,
     manual_dir: Path,
 ) -> int:
     """默认动作：生成核对清单并只打印（不写任何文件，除非显式 --review-sheet）。"""
-    sheet = build_review_sheet(candidates, sources)
+    sheet = build_review_sheet(
+        candidates, sources, cases_dir=cases_dir, ambiguous=ambiguous
+    )
     if review_sheet is None or review_sheet == "-":
         print(sheet)
         if review_sheet is None:
@@ -734,11 +948,20 @@ def _print_inventory(
     except SafetyError as e:
         print(f"错误：{e}", file=sys.stderr)
         return 2
-    review_path.parent.mkdir(parents=True, exist_ok=True)
+    # 临时文件 + 替换而不是 write_text：目标可能被硬链到工作区文件，
+    # write_text 会截断共享 inode、连带改写工作区。父目录创建（mkdtemp 前的
+    # mkdir）也放在受控错误路径里：父路径是普通文件时不该抛 traceback。
+    leftovers: list[Path] = []
     try:
-        review_path.write_text(sheet, encoding="utf-8")
+        _write_bytes_atomic(review_path, sheet.encode("utf-8"), leftovers)
     except OSError as e:
-        print(f"错误：核对清单写入失败：{e}", file=sys.stderr)
+        residual = (
+            "；残留清理未完成（请手工删除）："
+            + "、".join(str(path) for path in leftovers)
+            if leftovers
+            else ""
+        )
+        print(f"错误：核对清单写入失败：{e}{residual}", file=sys.stderr)
         return 2
     print(f"核对清单已写入：{review_path}")
     return 0
@@ -789,7 +1012,8 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=None,
         metavar="IDS_FILE",
-        help="显式确认：ids 文件每行一个 id（# 开头为注释）；不提供批量/范围标记",
+        help="显式确认：ids 文件每行一个 id（行首 # 为注释；行尾可附 sha256:<摘要>）；"
+        "不提供批量/范围标记",
     )
     parser.add_argument(
         "--dry-run",
@@ -808,7 +1032,7 @@ def main(argv: list[str] | None = None) -> int:
     cases_dir = args.cases_dir or paths.benchmark_cases_dir()
     manual_dir = args.manual_dir or _default_manual_dir()
 
-    candidates, sources, warnings = load_candidates(cases_dir)
+    candidates, sources, warnings, ambiguous = load_candidates(cases_dir)
     for warning in warnings:
         print(f"警告：{warning}", file=sys.stderr)
     if not candidates:
@@ -823,6 +1047,7 @@ def main(argv: list[str] | None = None) -> int:
         code = _print_inventory(
             candidates,
             sources,
+            ambiguous,
             args.review_sheet,
             cases_dir=cases_dir,
             manual_dir=manual_dir,
@@ -834,13 +1059,15 @@ def main(argv: list[str] | None = None) -> int:
     # ── 显式标注：先做完全部校验，再批量暂存/提交 ──
     try:
         _ensure_manual_dir_safe(manual_dir, cases_dir)
-        ids = parse_ids_file(args.approve)
+        # 传入已知 id：整行恰是已知 id 时按字面处理，不把 id 拆成「id + 摘要」。
+        entries = parse_ids_file(args.approve, known_ids=set(candidates))
     except SafetyError as e:
         print(f"错误：{e}", file=sys.stderr)
         return 2
     except (OSError, UnicodeDecodeError) as e:
         print(f"错误：ids 文件不可读：{args.approve}（{e}）", file=sys.stderr)
         return 2
+    ids = [case_id for case_id, _digest in entries]
     if not ids:
         print(f"错误：ids 文件为空（{args.approve}）——没有要标注的用例", file=sys.stderr)
         return 2
@@ -852,6 +1079,51 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         for case_id in unknown:
+            print(f"  - {case_id}", file=sys.stderr)
+        if any("#" in case_id for case_id in unknown):
+            print(
+                "提示：`#` 只有在行首才是注释；行尾的 `# 注释` 现在按字面 id 处理，"
+                "请核对 ids 文件格式。",
+                file=sys.stderr,
+            )
+        return 1
+
+    # 歧义 id：候选里同 id 有多条（cards/recorder 同批同 id、内容不同），裸 id
+    # 无法判断人核对的是哪一条。标注错来源会让验收分母失真，只能整批拒绝。
+    ambiguous_ids = [case_id for case_id in ids if case_id in ambiguous]
+    if ambiguous_ids:
+        print(
+            f"错误：ids 文件包含 {len(ambiguous_ids)} 个歧义 id（同一 id 对应多个"
+            "候选来源，裸 id 无法确定核对的是哪一条），整批拒绝（未写入任何文件）：",
+            file=sys.stderr,
+        )
+        for case_id in ambiguous_ids:
+            print(f"  - {case_id}：{' / '.join(ambiguous[case_id])}", file=sys.stderr)
+        return 1
+
+    # 内容摘要校验：核对后网页重新导出会用同 id 覆盖期望，只比 id 会把没核对过
+    # 的新期望标成 manual。没带摘要的 id 无法比对，至少要把风险提示出来。
+    missing_digest = [case_id for case_id, digest in entries if digest is None]
+    if missing_digest:
+        print(
+            "警告：以下 id 未附内容摘要（行尾 `sha256:<摘要>`），无法确认核对后"
+            "候选内容没有被重新导出覆盖；建议从核对清单整行复制 "
+            f"「id sha256:<摘要>」：{'、'.join(missing_digest)}",
+            file=sys.stderr,
+        )
+    changed = [
+        case_id
+        for case_id, digest in entries
+        if digest is not None
+        and digest != f"sha256:{case_content_digest(candidates[case_id][1])}"
+    ]
+    if changed:
+        print(
+            f"错误：{len(changed)} 条候选内容与核对时的摘要不一致（核对后网页可能"
+            "重新导出覆盖了期望），整批拒绝（未写入任何文件）——请重新核对：",
+            file=sys.stderr,
+        )
+        for case_id in changed:
             print(f"  - {case_id}", file=sys.stderr)
         return 1
 
@@ -875,11 +1147,17 @@ def main(argv: list[str] | None = None) -> int:
     features = [feature for feature in _FEATURES if incoming[feature]]
     sources_used = sorted(f"{candidates[case_id][0]}.fromweb.json" for case_id in ids)
     # 先读齐所有既有核对集（坏文件/坏用例在这里暴露，避免写了前一个功能才发现
-    # 后一个不可读，留下半批写入）。
+    # 后一个不可读，留下半批写入）。classify 另读既有类别配置：网页导出不写
+    # categories，合并时只能靠既有文件保留自定义类别。
     try:
         existing_by_feature = {
             feature: read_manual_cases(manual_dir, feature) for feature in features
         }
+        existing_categories = (
+            read_manual_categories(manual_dir, "classify")
+            if "classify" in features
+            else None
+        )
     except SafetyError as e:
         print(f"错误：{e}", file=sys.stderr)
         return 2
@@ -892,6 +1170,20 @@ def main(argv: list[str] | None = None) -> int:
         plans.append((feature, merged, added, updated, unchanged))
 
     audit_path = manual_dir / _AUDIT_LOG_NAME
+    output_targets = [manual_path(manual_dir, feature) for feature in features]
+    output_targets.append(audit_path)
+    # 预演不落盘，但必须和正式写入共享同一套目标检查：读既有集时悬空符号链接
+    # 会被当作「文件不存在」，预演会打印一份去掉 --dry-run 就必然失败的计划；
+    # 目标与源文件是同一实体时同理（回归见
+    # test_dry_run_rejects_target_aliasing_source）。
+    try:
+        for target in output_targets:
+            _ensure_safe_write_path(target, "输出文件")
+        _ensure_targets_not_source_aliases(output_targets, _source_paths(cases_dir))
+    except SafetyError as e:
+        print(f"错误：{e}", file=sys.stderr)
+        return 2
+
     if args.dry_run:
         for feature, merged, added, updated, unchanged in plans:
             print(
@@ -908,15 +1200,6 @@ def main(argv: list[str] | None = None) -> int:
 
     # 数据文件与 audit 记录进同一批：任一步失败整体回滚，不留「数据写了、
     # 审计没写」的不一致状态。审计采用整文件替换（读旧内容 + 追加一行）。
-    # 落盘前先做「输出目标 vs 源用例文件」的实体别名判定：源文件若是指向
-    # 输出目标的符号链接/硬链接，替换输出会同时改写源文件读到的字节。
-    output_targets = [manual_path(manual_dir, feature) for feature in features]
-    output_targets.append(audit_path)
-    try:
-        _ensure_targets_not_source_aliases(output_targets, _source_paths(cases_dir))
-    except SafetyError as e:
-        print(f"错误：{e}", file=sys.stderr)
-        return 2
     try:
         if audit_path.exists():
             previous_audit = audit_path.read_bytes()
@@ -926,18 +1209,32 @@ def main(argv: list[str] | None = None) -> int:
             previous_audit = b""
         payloads: list[tuple[Path, bytes]] = []
         for feature, merged, _added, _updated, _unchanged in plans:
-            meta = sources.get(feature) or {}
             payload: dict[str, Any] = {
                 "feature": feature,
                 "description": _MANUAL_DESCRIPTION,
                 "cases": merged,
             }
-            # classify 数据集可声明自定义类别；候选源里若声明了就一并带过去，
-            # 否则基准会按默认类别跑，与导出时的期望类别对不上。
-            categories = meta.get("categories")
-            if feature == "classify" and isinstance(categories, list) and categories:
-                payload["categories"] = categories
-            payloads.append((manual_path(manual_dir, feature), _json_payload_bytes(payload)))
+            if feature == "classify":
+                # 网页导出不写 categories；候选没声明时保留既有类别配置，
+                # 两边都声明且不一致则拒绝整批——在未核对的类别配置下继续
+                # 评测旧用例，等于让指标对错口径。
+                incoming_categories = _declared_categories(sources.get(feature))
+                if incoming_categories is not None:
+                    if (
+                        existing_categories is not None
+                        and existing_categories != incoming_categories
+                    ):
+                        raise SafetyError(
+                            "候选导出的类别配置与既有人工核对集不一致，拒绝合并"
+                            "（请人工核对后统一类别配置，或先备份并删除旧核对集）："
+                            f"{manual_path(manual_dir, feature)}"
+                        )
+                    payload["categories"] = incoming_categories
+                elif existing_categories is not None:
+                    payload["categories"] = existing_categories
+            target_path = manual_path(manual_dir, feature)
+            _validate_dataset_payload(payload, target_path)
+            payloads.append((target_path, _json_payload_bytes(payload)))
         audit_entry = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "ids": ids,
@@ -945,6 +1242,11 @@ def main(argv: list[str] | None = None) -> int:
             "features": features,
             "sources": sources_used,
             "written_files": [str(manual_path(manual_dir, feature)) for feature in features],
+            # 不只看 id：记下本次批准时各候选的内容摘要，事后可核对「当时批准的
+            # 是哪个版本的期望」。
+            "content_digests": {
+                case_id: case_content_digest(candidates[case_id][1]) for case_id in ids
+            },
         }
         audit_line = (
             json.dumps(audit_entry, ensure_ascii=False) + "\n"
@@ -1024,7 +1326,18 @@ def main(argv: list[str] | None = None) -> int:
             f"文件内共 {len(merged)} 条 → {manual_path(manual_dir, feature)}"
         )
     print(f"audit 记录已追加：{audit_path}")
-    print(f"验收跑法：briefdesk benchmark --cases-dir {manual_dir}")
+    # 验收跑法必须用真正的评测入口：`briefdesk benchmark` 走服务启动逻辑、不跑
+    # 评测；评测 CLI 缺省 `--feature all` 会去加载不存在的数据集（只批准分类
+    # 用例时目录里只有 classify.json），因此按目录里实际存在的人工核对集生成
+    # --feature 列表，输出可直接粘贴执行（回归见
+    # test_approve_writes_manual_cases_and_audit 的 CLI --dry-run 校验）。
+    accepted_features = [
+        feature for feature in _FEATURES if manual_path(manual_dir, feature).exists()
+    ] or features
+    print(
+        "验收跑法：python -m briefdesk.plugins.benchmark.cli "
+        f'--feature {" ".join(accepted_features)} --cases-dir "{manual_dir}"'
+    )
     print(
         "分母统计：python scripts/eval_denominators.py "
         f"--cases-dir {manual_dir} --acceptance-only"

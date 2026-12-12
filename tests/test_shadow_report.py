@@ -125,6 +125,65 @@ def test_aggregate_files_sums_three_dimensions(tmp_path: Path) -> None:
     assert len(report["files"]) == 2
 
 
+def test_unicode_line_separators_inside_json_string_do_not_split_record(
+    tmp_path: Path,
+) -> None:
+    """JSON 字符串内的 U+2028/U+2029/U+0085 不能当行边界拆记录。
+
+    这些字符在 JSON 字符串里合法，生产端 `ensure_ascii=False` 会原样写出；
+    按 `str.splitlines()` 拆行会把一条合法记录劈成两段非法 JSON，整份文件被
+    误计失败、命令退出 2。
+    """
+    row = _row()
+    row["source"] = "a\u2028b\u2029c\u0085d"
+    path = tmp_path / "shadow-20260101.jsonl"
+    path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+    report = aggregate_files([path])
+    assert report["failed_files"] == []
+    assert report["records"] == 1
+    assert report["totals"]["messages"]["total"] == 1
+
+
+def test_records_and_totals_share_one_validated_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """校验后日志被追加时，记录数与汇总数必须来自同一份快照。
+
+    影子采集在应用运行中持续追加当日日志；若校验与汇总各读一次文件，会组合出
+    「有效记录 1 条、消息总数 2 条」的假一致报告并返回成功。这里在校验返回后
+    立刻追加一条记录，模拟两次读取之间的写入。
+    """
+    import scripts.shadow_report as module
+
+    path = _write_shadow(tmp_path / "shadow-20260101.jsonl", [_row()])
+    real_validate = module._validate_shadow_file
+
+    def _validate_then_append(target: Path) -> list[dict[str, object]]:
+        entries = real_validate(target)
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(_row(), ensure_ascii=False) + "\n")
+        return entries
+
+    monkeypatch.setattr(module, "_validate_shadow_file", _validate_then_append)
+    report = module.aggregate_files([path])
+    assert report["records"] == 1
+    assert report["totals"]["messages"]["total"] == 1
+
+
+def test_local_summary_matches_package_summarizer(tmp_path: Path) -> None:
+    """本地快照汇总与包内 `summarize_shadow_file` 的口径必须一致。
+
+    为让计数与汇总共用同一份快照，脚本按包内口径本地汇总已解析记录；两份实现
+    一旦漂移，报告数就会与包内 diff 报告不一致，故逐文件对拍。
+    """
+    from briefdesk.temporal.shadow import summarize_shadow_file
+    from scripts.shadow_report import _summarize_entries, _validate_shadow_file
+
+    for path in _files(tmp_path):
+        entries = _validate_shadow_file(path)
+        assert _summarize_entries(entries) == summarize_shadow_file(path)
+
+
 def test_derived_rates(tmp_path: Path) -> None:
     derived = aggregate_files(_files(tmp_path))["derived"]
     assert derived["messages"]["agree_rate"] == pytest.approx(0.25)

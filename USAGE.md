@@ -172,9 +172,9 @@ OCR 依赖为**可选**（`pip install -e ".[ocr]"`）：
 
 仓库脚本只读本地数据，输出到用户数据目录或标准输出，不联网、不自动改配置。
 
-- **人工核对集与验收分母**：`python scripts/mark_benchmark_manual.py` 默认只读盘点用户数据目录 `benchmark/cases/<feature>.fromweb.json` 候选并打印核对清单（不写任何文件）；逐条核对后把要保留的 id 每行一个写入 ids 文件（`#` 开头为注释），再执行 `python scripts/mark_benchmark_manual.py --approve <ids-file>`，确认用例会复制到独立目录 `benchmark/manual-cases/<feature>.json`（只允许写在用户数据目录内）并标注 `origin=manual`，源 fromweb 文件不改。基准验收用 `briefdesk benchmark --cases-dir <manual-cases>`，分母统计用 `python scripts/eval_denominators.py --cases-dir <manual-cases> --acceptance-only`。
+- **人工核对集与验收分母**：`python scripts/mark_benchmark_manual.py` 默认只读盘点用户数据目录 `benchmark/cases/<feature>.fromweb.json` 候选并打印核对清单（不写任何文件；`--review-sheet` 才写，采用同目录临时文件 + 替换，不截断硬链接）；清单为每条候选附内容摘要与来源，核对后把要保留的 id 每行一个写入 ids 文件——行首 `#` 为注释、其它位置的 `#` 按字面 id 保留，建议整行复制清单里的 `<id> sha256:<摘要>`（审批逐条比对摘要，核对后候选被重新导出覆盖会整批拒绝）；同一 id 在候选中出现多次（cards/recorder 同批同 id）视为歧义、审批整批拒绝。再执行 `python scripts/mark_benchmark_manual.py --approve <ids-file>`，确认用例会复制到独立目录 `benchmark/manual-cases/<feature>.json`（只允许写在用户数据目录内）并标注 `origin=manual`，源 fromweb 文件不改。基准验收用 `python -m briefdesk.plugins.benchmark.cli --feature <目录中存在的功能> --cases-dir <manual-cases>`（如只有分类数据传 `--feature classify`），分母统计用 `python scripts/eval_denominators.py --cases-dir <manual-cases> --acceptance-only`。
 - **影子采集与汇总**：以进程环境变量 `TEMPORAL_SHADOW=on` 启动应用，时间解析器会把 sysc 与规则解析的逐字段差异写入 `temporal_shadow/` 每日日志；用 `python scripts/shadow_report.py` 查看消息级/线索级/值级统计与强线索漏检排行（只读，影子结果不生效）。
-- **合并预筛阈值标定**：`python scripts/calibrate_merge_prefilter.py` 读取 `telemetry/cosine_truth-*.jsonl` 的余弦-真值明细，输出余弦分位、阈值-指标表，以及「保 TPR、取最高阈值」的安全下限候选；样本不足时拒绝给建议。脚本不写配置，确认后手工设置 `MERGE_PREFILTER_THRESHOLD`。
+- **合并预筛阈值标定**：`python scripts/calibrate_merge_prefilter.py` 读取 `telemetry/cosine_truth-*.jsonl` 的余弦-真值明细，输出余弦分位、阈值-指标表，以及「保 TPR、取最高阈值」的安全下限候选；样本不足时拒绝给建议。脚本不写配置，确认后手工设置 `MERGE_PREFILTER_THRESHOLD`。推荐阈值只对关闭预筛（`MERGE_PREFILTER_THRESHOLD < 0`）期间采集的日志成立；若采集时预筛已启用，日志只含旧门限放行的候选，推荐值与 TPR 是旧门放宽样本上的条件比例，不能当作完整总体的安全依据——要标定完整总体，请临时关闭预筛后单独采集日志。
 - **time 回声点报告**：`python scripts/time_echo_report.py` 列出 classify 期望时间恰好等于消息自身发送时间的用例（date-only 与分钟级分开统计），用于发现需要重标的测量缺陷；只读，不改任何期望值。
 
 ## 常见问题

@@ -102,7 +102,12 @@ def scan_file(path: Path) -> dict[str, Any]:
     if not isinstance(raw, dict) or not isinstance(raw.get("cases"), list):
         result["errors"].append("结构非法（缺 cases 数组）")
         return result
-    raw_cases = [case for case in raw["cases"] if isinstance(case, dict)]
+    # 直接把原始数组交给校验器：它自己会把非对象元素记成 `cases[i] <非对象>`
+    # 错误，并保留原数组下标。旧写法先过滤掉非对象再校验，会压缩下标——
+    # `[null, 坏对象, 好对象]` 里的坏对象被报成 cases[0]（实际在 cases[1]），
+    # main 打印的定位与源文件不符（回归见
+    # test_scan_file_preserves_original_case_indexes）。
+    raw_cases: list[Any] = raw["cases"]
     cases, errors = parse_cases_with_errors("classify", raw_cases)
     result["errors"].extend(errors)
     result["cases"] = len(cases)

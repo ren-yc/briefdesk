@@ -3,7 +3,9 @@
 数据来源：进程以 `TEMPORAL_SHADOW=on` 启动后，时间解析器的影子采集把
 「sysc 产出 vs 规则解析产出」的逐字段 diff 追加到用户数据目录
 `temporal_shadow/shadow-YYYYMMDD.jsonl`（只记录不生效）。本脚本逐文件复用
-`briefdesk.temporal.shadow.summarize_shadow_file` 的既有口径，再做跨文件聚合：
+`briefdesk.temporal.shadow.summarize_shadow_file` 的既有口径（为让计数与汇总
+共用同一份已校验快照，按该口径本地汇总已解析记录，见 `_summarize_entries`），
+再做跨文件聚合：
 
 - 消息级：总数 / 精确一致 / 分歧 / 两侧皆空 / sysc 独有 / 解析独有 / sysc 失败；
 - 线索级：强/弱线索条数、强线索未覆盖数、按 `pattern_id` 的漏检排行（解析器
@@ -189,18 +191,26 @@ def validate_shadow_entry(entry: Any) -> str | None:
     return None
 
 
-def _validate_shadow_file(path: Path) -> int:
-    """逐行校验影子日志；返回有效记录行数（空日志/全空白行返回 0）。
+def _validate_shadow_file(path: Path) -> list[dict[str, Any]]:
+    """逐行校验影子日志；返回校验通过的记录（空日志/全空白行返回空列表）。
 
-    任何坏行/非法结构都让整份文件计失败；返回行数用于区分「空日志」（没有任何
-    记录，不能算成功统计）与「有效记录但两侧皆空」的消息。
+    任何坏行/非法结构都让整份文件计失败；返回的记录列表既用于计数（``len``）
+    也用于汇总——单次读文件得到同一份快照，避免校验后采集进程又追加记录，
+    使「有效记录数」与「消息总数」来自两次不同读取。空列表用于区分「空日志」
+    （没有任何记录，不能算成功统计）与「有效记录但两侧皆空」的消息。
     """
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
         raise ShadowDataError(f"文件不可读：{e}") from e
-    records = 0
-    for lineno, raw_line in enumerate(text.splitlines(), 1):
+    # 只按物理换行 \n 拆记录：str.splitlines() 还会在 U+2028/U+2029/U+0085 等
+    # Unicode 行边界拆行，而这些字符可以合法出现在 JSON 字符串里（生产端
+    # ensure_ascii=False 会原样写出）。按 splitlines 拆会把一条合法记录劈成两段
+    # 非法 JSON、整份文件被误计失败（回归见
+    # test_unicode_line_separators_inside_json_string_do_not_split_record）。
+    # read_text 的通用换行已把 \r\n / \r 归一为 \n，按 "\n" 拆分即物理行。
+    records: list[dict[str, Any]] = []
+    for lineno, raw_line in enumerate(text.split("\n"), 1):
         line = raw_line.strip()
         if not line:
             continue
@@ -211,8 +221,89 @@ def _validate_shadow_file(path: Path) -> int:
         error = validate_shadow_entry(entry)
         if error is not None:
             raise ShadowDataError(f"第 {lineno} 行：{error}")
-        records += 1
+        records.append(entry)
     return records
+
+
+def _summarize_entries(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """在已校验快照上做与 `summarize_shadow_file` 同口径的三段汇总。
+
+    为什么不用包内 `summarize_shadow_file(path)`：它自己重新打开文件，而影子
+    采集进程在运行中持续追加当日日志——校验与汇总各读一次会看到不同内容，
+    报告可能同时写出「有效记录 1 条」与「消息总数 2 条」却返回成功（回归见
+    test_records_and_totals_share_one_validated_snapshot）。这里只消费
+    `_validate_shadow_file` 同一份解析结果；与包内汇总器的口径等价由
+    test_local_summary_matches_package_summarizer 钉住，两份口径一旦漂移该用例
+    变红。
+    """
+    total = len(entries)
+    both_empty = 0
+    sysc_only = 0
+    parser_only = 0
+    agree_exact = 0
+    disagree = 0
+    sysc_failed = 0
+    strong_hints = 0
+    weak_hints = 0
+    strong_unresolved = 0
+    missed_by_pattern: dict[str, int] = {}
+    granularity: dict[str, int] = {
+        "sysc_date": 0,
+        "sysc_minute": 0,
+        "parser_date": 0,
+        "parser_minute": 0,
+    }
+    for entry in entries:
+        if entry.get("sysc_failed"):
+            sysc_failed += 1
+        sysc = entry["sysc"]
+        parser = entry["parser"]
+        missing = entry["missing_in_parser"]
+        extra = entry["extra_in_parser"]
+        if not sysc and not parser:
+            both_empty += 1
+        elif not missing and not extra:
+            agree_exact += 1
+        elif sysc and not parser:
+            sysc_only += 1
+        elif parser and not sysc:
+            parser_only += 1
+        else:
+            disagree += 1
+        for hint in entry["hints"]:
+            if hint.get("kind") == "strong":
+                strong_hints += 1
+                if not hint.get("resolved"):
+                    strong_unresolved += 1
+                    pattern_id = str(hint.get("pattern_id", "?"))
+                    missed_by_pattern[pattern_id] = (
+                        missed_by_pattern.get(pattern_id, 0) + 1
+                    )
+            else:
+                weak_hints += 1
+        side = entry["granularity"]
+        granularity["sysc_date"] += side["sysc"]["date"]
+        granularity["sysc_minute"] += side["sysc"]["minute"]
+        granularity["parser_date"] += side["parser"]["date"]
+        granularity["parser_minute"] += side["parser"]["minute"]
+    return {
+        "messages": {
+            "total": total,
+            "agree_exact": agree_exact,
+            "disagree": disagree,
+            "both_empty": both_empty,
+            "sysc_only": sysc_only,
+            "parser_only": parser_only,
+            "sysc_failed": sysc_failed,
+        },
+        "hints": {
+            "strong": strong_hints,
+            "weak": weak_hints,
+            "strong_unresolved": strong_unresolved,
+            "missed_by_pattern": dict(sorted(missed_by_pattern.items())),
+        },
+        "granularity": granularity,
+    }
 
 
 def aggregate_files(paths: list[Path]) -> dict[str, Any]:
@@ -220,10 +311,9 @@ def aggregate_files(paths: list[Path]) -> dict[str, Any]:
 
     单文件不可读、结构非法或没有任何有效记录时只计入 failed_files 并继续——
     一个坏日志不该让其余日期的影子数据失明；成功文件数为 0 时由调用方按
-    「无可用输入」退出 2。
+    「无可用输入」退出 2。计数与汇总都取自 `_validate_shadow_file` 的同一份
+    快照，不重复打开日志。
     """
-    from briefdesk.temporal.shadow import summarize_shadow_file
-
     per_file: list[dict[str, Any]] = []
     failed_files: list[dict[str, Any]] = []
     totals = _empty_totals()
@@ -231,12 +321,12 @@ def aggregate_files(paths: list[Path]) -> dict[str, Any]:
     records = 0
     for path in paths:
         try:
-            file_records = _validate_shadow_file(path)
-            if file_records == 0:
+            entries = _validate_shadow_file(path)
+            if not entries:
                 raise ShadowDataError(
                     "文件没有任何有效记录（空日志或全空白行）"
                 )
-            summary = summarize_shadow_file(path)
+            summary = _summarize_entries(entries)
         except Exception as e:  # noqa: BLE001 — 单份报告故障不拖垮整轮汇总
             # 结构校验已覆盖「合法 JSON 但字段类型不对」；这里兜底汇总器的
             # 其它运行时异常。报告工具只读，逐文件隔离并把详情留痕，比整轮
@@ -249,7 +339,7 @@ def aggregate_files(paths: list[Path]) -> dict[str, Any]:
                 }
             )
             continue
-        records += file_records
+        records += len(entries)
         per_file.append({"file": path.name, "path": str(path), **summary})
         for key in _MESSAGE_KEYS:
             totals["messages"][key] += summary["messages"][key]

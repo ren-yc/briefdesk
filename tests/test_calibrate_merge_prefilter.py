@@ -271,6 +271,45 @@ def test_load_truth_rows_counts_bad_lines(tmp_path: Path) -> None:
     assert info["bad_lines"] == 4
 
 
+def test_load_truth_rows_survives_json_integer_digit_limit(tmp_path: Path) -> None:
+    """超长整数行只计坏行，不中断整轮标定。
+
+    CPython 3.11+ 对单个十进制整数默认限 4300 位，超出时 json 解码内部抛裸
+    ValueError 而不是 JSONDecodeError；只接后者会让一行坏数据终止整轮标定，
+    后续正常行与其它文件全部不进入报告。
+    """
+    path = tmp_path / "cosine_truth-20260101.jsonl"
+    path.write_text(
+        '{"boot": "b", "seq": 1, "cosine": ' + "1" * 5000 + ', "verdict": true}\n'
+        '{"boot": "b", "seq": 2, "cosine": 0.9, "verdict": true}\n'
+        '{"boot": "b", "seq": 3, "cosine": 0.4, "verdict": false}\n',
+        encoding="utf-8",
+    )
+    info = load_truth_rows([path])
+    assert len(info["rows"]) == 2
+    assert info["bad_lines"] == 1
+
+
+def test_load_truth_rows_survives_huge_integer_cosine(tmp_path: Path) -> None:
+    """超双精度范围的整数余弦按坏行跳过，不中断整轮标定。
+
+    `10**309` 只有 310 位十进制（未触发 json 的整数位数上限），能正常解码并
+    通过类型收窄；但 float() 转换抛 OverflowError。不接住时一行坏数据就让后续
+    正常行与文件全部缺失。
+    """
+    huge = "1" + "0" * 309
+    path = tmp_path / "cosine_truth-20260101.jsonl"
+    path.write_text(
+        '{"boot": "b", "seq": 1, "cosine": ' + huge + ', "verdict": true}\n'
+        '{"boot": "b", "seq": 2, "cosine": 0.9, "verdict": true}\n'
+        '{"boot": "b", "seq": 3, "cosine": 0.4, "verdict": false}\n',
+        encoding="utf-8",
+    )
+    info = load_truth_rows([path])
+    assert len(info["rows"]) == 2
+    assert info["bad_lines"] == 1
+
+
 def test_load_truth_rows_clamps_out_of_range_cosine(tmp_path: Path) -> None:
     # 余弦相似度理论范围 [-1, 1]：浮点误差造成的越界按边界收敛，避免推荐阈值
     # 落到配置校验拒绝的区间
@@ -386,6 +425,31 @@ def test_main_json_recommendation_satisfies_tpr(
     expected = select_threshold(positives, negatives, 0.995)
     assert expected is not None
     assert recommended["threshold"] == pytest.approx(expected["threshold"])
+
+
+def test_report_declares_recommendation_precondition(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """推荐值必须声明采集前提：日志不含旧门限，启用预筛期间的样本只是子集。
+
+    若日志采集时预筛已启用，低于旧门限的候选不会落盘，此时 TPR≈1 只是「旧门
+    放宽样本上的条件比例」而非完整总体安全依据；脚本无法反推旧门限，只能在
+    JSON 与人读报告里显式声明推荐值只对关闭预筛期间采集的日志成立。
+    """
+    _write_large_truth(tmp_path)
+    code = main(["--telemetry-dir", str(tmp_path), "--json"])
+    assert code == 0
+    report = json.loads(capsys.readouterr().out)
+    precondition = report["recommendation_precondition"]
+    assert "关闭预筛" in precondition
+    assert "旧门限放行" in precondition
+    assert "条件比例" in precondition
+
+    code = main(["--telemetry-dir", str(tmp_path)])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "采集前提" in out
+    assert "关闭预筛" in out
 
 
 def test_main_human_report_mentions_no_config_write(

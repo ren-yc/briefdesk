@@ -13,6 +13,13 @@
 对照数据，**绝不写配置、不自动改 `MERGE_PREFILTER_THRESHOLD`**，确认后由人手工
 写入启动配置。样本不足时拒绝给建议（小样本的分位不稳定，阈值会随补齐样本漂移）。
 
+采集前提：日志不含旧门限值，脚本无法判断候选是否已被旧预筛过滤过。若采集期间
+预筛已启用，低于旧门限的候选根本不会落盘，样本只代表「旧门放行」的子集，推荐值
+与 TPR 只是旧门放宽样本上的条件比例，不代表完整总体。因此 JSON
+（`recommendation_precondition` 字段）与人读报告都显式声明：推荐值只对关闭预筛
+期间采集的日志成立；不要用启用预筛期间的日志拍完整总体阈值，也不要由数据反推
+旧门限。
+
 去重：按行内 `(boot, seq)` 二元组去重（boot 是进程启动批次号、seq 进程内自增，
 重启后 seq 复用，只有两者联合才唯一）。缺其中一者的历史行无法对账，按独立行
 计入而不是丢弃——真值样本本来就稀缺，静默丢样本比少去重更伤标定。
@@ -49,6 +56,16 @@ _ROC_STEP = 0.01
 # 目标 TPR 的对照三档：同时给出 99%/99.5%/99.9% 的可行阈值，让「收紧到 99.9%
 # 要多放多少候选过门」有数据可看，而不是只信一个默认值。
 _REFERENCE_TARGETS: tuple[float, ...] = (0.99, 0.995, 0.999)
+# 日志不含采集期的旧门限值，脚本无法反推（也不该猜）：若采集期间
+# MERGE_PREFILTER_THRESHOLD 已启用，低于旧门限的候选不会落盘，样本只代表「旧门
+# 放行」的子集——此时 TPR≈1 只是旧门放宽样本上的条件比例，不能当作完整总体的
+# 安全依据。因此 JSON 与人读报告都显式声明推荐值的适用范围（回归见
+# test_report_declares_recommendation_precondition）。
+_RECOMMENDATION_PRECONDITION = (
+    "推荐阈值只对关闭预筛（MERGE_PREFILTER_THRESHOLD < 0）期间采集的日志成立；"
+    "若日志采集时预筛已启用，样本只含旧门限放行的候选，TPR 只是「旧门放宽样本上"
+    "的条件比例」，不能当作完整总体的安全依据。"
+)
 
 
 def percentile(sorted_values: list[float], pct: float) -> float:
@@ -193,11 +210,11 @@ def load_truth_rows(paths: list[Path]) -> dict[str, Any]:
     """读取并清洗余弦-真值明细。
 
     返回 {"rows": [(cosine, verdict)], "files", "unreadable_files", "bad_lines",
-    "duplicate_rows", "skipped_non_bool_verdict"}。坏行 = JSON 解析失败 / 非对象 /
-    cosine 缺失或非有限数；`verdict` 非 bool 的行单列计数（这是「判定未知」的
-    合法记录，不是坏行）。`(boot, seq)` 齐全的行参与跨重启去重，缺任一者的行
-    按独立样本计入。整份文件读不出来（IO/编码错误）计入 unreadable_files 并
-    跳过——一个坏文件不该让其余日期的标定数据失明。
+    "duplicate_rows", "skipped_non_bool_verdict"}。坏行 = JSON 解析失败（含超长
+    整数触发的 ValueError）/ 非对象 / cosine 缺失、溢出或非有限数；`verdict` 非
+    bool 的行单列计数（这是「判定未知」的合法记录，不是坏行）。`(boot, seq)` 齐全
+    的行参与跨重启去重，缺任一者的行按独立样本计入。整份文件读不出来（IO/编码
+    错误）计入 unreadable_files 并跳过——一个坏文件不该让其余日期的标定数据失明。
     """
     rows: list[tuple[float, bool]] = []
     seen: set[tuple[str, int]] = set()
@@ -219,7 +236,12 @@ def load_truth_rows(paths: list[Path]) -> dict[str, Any]:
                 continue
             try:
                 entry = json.loads(line)
-            except json.JSONDecodeError:
+            except ValueError:
+                # json.JSONDecodeError 是 ValueError 子类，原有坏行处理不变；额外
+                # 接住 ValueError 是因为 CPython 3.11+ 的整数位数上限（默认 4300
+                # 位）在 json 解码内部抛裸 ValueError——只接 JSONDecodeError 时，
+                # 一行超长整数会中断整轮标定，后续正常行与文件全部不进入报告
+                # （回归见 test_load_truth_rows_survives_json_integer_digit_limit）。
                 bad_lines += 1
                 continue
             if not isinstance(entry, dict):
@@ -241,7 +263,11 @@ def load_truth_rows(paths: list[Path]) -> dict[str, Any]:
                 continue
             try:
                 cosine = float(cosine_raw)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
+                # OverflowError：310 位以上的整数能通过 JSON 解码与类型收窄，但
+                # 超出双精度可表示范围时 float() 抛 OverflowError（不是
+                # ValueError）；不接住会让一行坏数据中断整轮标定（回归见
+                # test_load_truth_rows_survives_huge_integer_cosine）。
                 bad_lines += 1
                 continue
             if not math.isfinite(cosine):
@@ -333,6 +359,7 @@ def build_report(
         "threshold_table": _threshold_table(positives, negatives),
         "roc": _roc_curve(positives, negatives),
         "recommended": None,
+        "recommendation_precondition": _RECOMMENDATION_PRECONDITION,
         "alternatives": [],
         "notes": [
             "只读：本脚本不写配置、不自动改 MERGE_PREFILTER_THRESHOLD，确认后手工写入启动配置。",
@@ -434,6 +461,10 @@ def format_report(report: dict[str, Any]) -> str:
                 "（阈值必须 ≥ 0 才启用），应保持关闭并继续积累样本；上面的 FPR/精确率/"
                 "放行占比是数据侧理论值，不是已启用门限的实际指标。"
             )
+        # 推荐值旁边直接写采集前提：人读报告若只给 TPR 数字，很容易把「旧门放行
+        # 样本上的条件比例」误读成完整总体的安全依据（回归见
+        # test_report_declares_recommendation_precondition）。
+        lines.append(f"  ⚠ 采集前提：{_RECOMMENDATION_PRECONDITION}")
         lines.append("三档目标对照: " + "；".join(
             f"TPR≥{item['target_tpr']:.3%} → 阈值 "
             + ("—" if item["config_value"] is None else f"{item['config_value']:.4f}")
