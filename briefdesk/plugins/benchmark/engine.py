@@ -353,6 +353,10 @@ async def _run_merge(case: MergeCase) -> BinaryCaseEval:
                 ]
             )
         except Exception:
+            # 预筛失败仍按生产口径回退到判官，但**错误本身要进报告错误合计**：
+            # 只吞异常会让「嵌入服务挂了、判官照常回」的报告显示零错误，读者
+            # 据此以为该轮观测链路健康。错误桶与发送尝试同属观测摘要。
+            telemetry.record("benchmark.merge.prefilter_embed.error")
             logger.debug("merge 基准预筛嵌入失败，本用例跳过预筛", exc_info=True)
         if vectors is not None and len(vectors) == 2:
             # 余弦计算与生产 `_candidate_cosine` 同口径地容错：坏向量（维度

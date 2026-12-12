@@ -127,6 +127,25 @@ def _role_field_names() -> tuple[str, ...]:
     )
 
 
+def _reset_role_fields(stack: ExitStack) -> None:
+    """把全部角色配置字段恢复成模型默认值。
+
+    `config` 单例在 import 期就捕获了宿主环境（含项目 .env）里的角色配置；
+    用例若不先清基线，「全未设置」场景会读到宿主值而假失败。显式来源集合由
+    各用例单独覆盖，这里只还原值。
+    """
+    from briefdesk import ai_roles
+    from briefdesk.config import Settings, config
+
+    for mapping in ai_roles.ROLE_FIELDS.values():
+        for field_name in mapping.values():
+            stack.enter_context(
+                patch.object(
+                    config, field_name, Settings.model_fields[field_name].default
+                )
+            )
+
+
 def _settings_from_child_env(env: dict[str, str]):
     """按子进程的真实加载方式构造 Settings：只注入 _child_env 里的配置键。"""
     from briefdesk.config import Settings
@@ -490,6 +509,7 @@ class SupervisorTest(unittest.IsolatedAsyncioTestCase):
             # 子进程用同一套解析重算，档案里记 inherit 而不是把 on/off 写死。
             "ai_judge_model": "judge-m",
             "ai_judge_api_base": "",
+            "ai_judge_api_key": SecretStr(""),
             "ai_judge_json_mode": "",
             "ai_judge_reasoning_effort": "",
             "ai_judge_max_concurrency": 2,
@@ -497,12 +517,14 @@ class SupervisorTest(unittest.IsolatedAsyncioTestCase):
             # 读成显式继承，把缺省 1 变成继承主预算）。
             "ai_gen_model": "",
             "ai_gen_api_base": "",
+            "ai_gen_api_key": SecretStr(""),
             "ai_gen_json_mode": "",
             "ai_gen_reasoning_effort": "",
             "ai_gen_max_concurrency": 1,
         }
         original_fields = set(config.model_fields_set)
         with ExitStack() as stack:
+            _reset_role_fields(stack)
             for name, value in overrides.items():
                 stack.enter_context(patch.object(config, name, value))
             # pydantic 的 setattr 会把被写字段记进 fields_set（显式并发来源是激活
@@ -581,6 +603,7 @@ class SupervisorTest(unittest.IsolatedAsyncioTestCase):
         }
         original_fields = set(config.model_fields_set)
         with ExitStack() as stack:
+            _reset_role_fields(stack)
             for name, value in main_config.items():
                 stack.enter_context(patch.object(config, name, value))
             stack.enter_context(
@@ -634,6 +657,7 @@ class SupervisorTest(unittest.IsolatedAsyncioTestCase):
         }
         original_fields = set(config.model_fields_set)
         with ExitStack() as stack:
+            _reset_role_fields(stack)
             for name, value in main_config.items():
                 stack.enter_context(patch.object(config, name, value))
             stack.enter_context(
@@ -706,6 +730,7 @@ class SupervisorTest(unittest.IsolatedAsyncioTestCase):
         for name, role_overrides, provided, call_model, expected in cases:
             original_fields = set(config.model_fields_set)
             with ExitStack() as stack:
+                _reset_role_fields(stack)
                 for key, value in {**main_config, **role_overrides}.items():
                     stack.enter_context(patch.object(config, key, value))
                 stack.enter_context(

@@ -73,7 +73,9 @@ def _role_config(**overrides: object):
 
 
 @pytest.fixture(autouse=True)
-def _clean_engine_state():
+def _clean_engine_state(monkeypatch):
+    """清引擎缓存，并临时强制遥测开启：指标断言的成败不应随宿主开关漂移。"""
+    monkeypatch.setattr(config, "telemetry_enabled", True)
     engine._channel_sems.clear()
     engine._alt_clients.clear()
     engine._effort_rejected.clear()
@@ -588,8 +590,10 @@ class TestFailureReleases:
             channel_sem = engine._channel_semaphore(
                 engine._resolve_channel(role="gen")
             )
+            # 在配置块内取全局层：退出后宿主 AI_MAX_CONCURRENCY=0 会让
+            # get_ai_semaphore() 返回 None，断言会随宿主环境假失败。
+            global_sem = engine.get_ai_semaphore()
         assert channel_sem is not None and channel_sem._value == 1
-        global_sem = engine.get_ai_semaphore()
         assert global_sem is not None and global_sem._value == 4
 
     async def test_close_clients_resets_two_levels(self) -> None:

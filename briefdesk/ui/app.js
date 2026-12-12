@@ -715,6 +715,10 @@ function bindSettingsFormEvents() {
       const chip = e.target.closest(".env-chip");
       if (chip) chip.classList.toggle("checked", e.target.checked);
     });
+    // 显式编辑意图（见 _envExplicitEdits）：input 覆盖数字/文本输入，
+    // change 覆盖下拉与勾选；两者都委托在面板容器上。
+    $envItems.addEventListener("input", _markEnvExplicitEdit);
+    $envItems.addEventListener("change", _markEnvExplicitEdit);
   }
   if ($envSecrets) {
     $envSecrets.addEventListener("click", (e) => {
@@ -4476,6 +4480,18 @@ async function saveAllSettings() {
 // （重启应用才生效，统一保存流程的第一段见 stagePendingEnvChanges），
 // 密钥走系统钥匙串（POST/DELETE /api/settings/secrets），服务端不回传明文。
 let envData = null;
+// 用户显式编辑过的启动配置键：数值控件显示的是「当前生效值」，用户把角色并发
+// 明确改成与展示相同的数字（如显示缺省 1、输入 1）时，仅靠新旧值比较会被当成
+// 「未修改」丢弃，生成通道就永远不会被「仅并发」激活。保存后/重绘时清空。
+const _envExplicitEdits = new Set();
+
+function _markEnvExplicitEdit(e) {
+  const target = e && e.target;
+  if (!target || typeof target.matches !== "function") return;
+  if (!target.matches("[data-env-key]")) return;
+  const key = target.dataset && target.dataset.envKey;
+  if (key) _envExplicitEdits.add(key);
+}
 
 async function loadEnvConfig() {
   envData = await getJson("/api/settings/env").catch(() => null);
@@ -4719,6 +4735,7 @@ function _patchEnvItem(key, fresh) {
   if (!envData || !fresh) return;
   const item = envData.items.find(i => i.key === key);
   if (!item) return;
+  _envExplicitEdits.delete(key); // 该行已重绘，旧编辑意图不再适用
   Object.assign(item, fresh); // staged / source
   const group = _groupByPlugin(envData.items.filter(i => !i.hidden))
     .find(g => g.items.some(i => i.key === key));
@@ -4787,6 +4804,9 @@ function renderEnvConfig() {
     return;
   }
   if ($path) $path.textContent = "暂存文件：" + envData.filePath;
+  // 整面重绘即回到服务端权威状态：旧的显式编辑意图一并清掉（打开面板直接保存
+  // 不得把未修改的展示值写进暂存）。
+  _envExplicitEdits.clear();
   if ($channels) $channels.innerHTML = _envAiChannelsHtml();
   if ($items) $items.innerHTML = _envItemsHtml();
   if ($secrets) $secrets.innerHTML = _envSecretsHtml();
@@ -4873,6 +4893,13 @@ function _collectEnvChanges() {
           if (newVal !== oldVal) changes[key] = "";
           continue;
         }
+      }
+      // 显式输入与展示值相同也要提交：角色并发框展示的是当前生效值（生成通道
+      // 未激活时显示缺省 1），用户明确输入 1 是想「固定/激活该通道的并发」；
+      // 只按新旧值比较会把它当未修改丢弃，通道永远无法被「仅并发」激活。
+      if (item.allowEmptyInherit && newVal === oldVal && _envExplicitEdits.has(key)) {
+        changes[key] = String(newVal);
+        continue;
       }
       if (newVal === oldVal) continue;
     }

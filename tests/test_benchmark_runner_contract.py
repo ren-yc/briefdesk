@@ -433,10 +433,29 @@ class RunnerStubSpawnTest(unittest.TestCase):
                 timeout=300,
                 # EMBED_API_BASE 置空：嵌入去重关掉，判重缓存才不会去建向量——
                 # 只跳过 chat 并不等于离线，开发机的 .env 往往配了嵌入端点。
+                # 遥测与角色字段显式钉住：宿主项目 .env 的
+                # TELEMETRY_ENABLED=false / AI_GEN_MODEL=custom 会让零值断言与
+                # 「未激活角色」快照随机器漂移。
                 env={
                     **os.environ,
                     "PYTHONIOENCODING": "utf-8",
                     "EMBED_API_BASE": "",
+                    "TELEMETRY_ENABLED": "true",
+                    "AI_PSEUDONYMIZE_NAMES": "off",
+                    "AI_JUDGE_MODEL": "",
+                    "AI_JUDGE_API_BASE": "",
+                    "AI_JUDGE_API_KEY": "",
+                    "AI_JUDGE_JSON_MODE": "",
+                    "AI_JUDGE_REASONING_EFFORT": "",
+                    # 空串 = 显式继承，不会像 "0"/"1" 那样构成「显式非空并发」
+                    # 而误把角色激活（激活条件是显式非空值）。
+                    "AI_JUDGE_MAX_CONCURRENCY": "",
+                    "AI_GEN_MODEL": "",
+                    "AI_GEN_API_BASE": "",
+                    "AI_GEN_API_KEY": "",
+                    "AI_GEN_JSON_MODE": "",
+                    "AI_GEN_REASONING_EFFORT": "",
+                    "AI_GEN_MAX_CONCURRENCY": "",
                 },
             )
             self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
@@ -457,11 +476,12 @@ class RunnerStubSpawnTest(unittest.TestCase):
             self.assertGreaterEqual(counts.get("judge", 0), 1, counts)
             self.assertEqual(payload["egress_summary"]["attempt_total"], 0)
             self.assertEqual(payload["ai_errors"]["total"], 0)
-            # 角色快照来自父进程下传的生效档案：未配置 → 未激活，不建通道预算
+            # 角色快照来自子进程读到的环境：全部角色键为空 → 未激活；并发字段
+            # 显式空表示继承主预算（不是 unset，因为 env 里确实提供了空值）。
             self.assertFalse(payload["ai_roles"]["judge"]["active"])
             self.assertFalse(payload["ai_roles"]["gen"]["active"])
             self.assertEqual(
-                payload["ai_roles"]["gen"]["concurrency_state"], "unset"
+                payload["ai_roles"]["gen"]["concurrency_state"], "inherit"
             )
             self.assertNotIn("://", json.dumps(payload["ai_roles"], ensure_ascii=False))
 

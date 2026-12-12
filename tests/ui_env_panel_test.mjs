@@ -1186,3 +1186,62 @@ function makeNumberRow(key, value, { badInput = false } = {}) {
   assert.ok(!channelsHtml.includes("api_key"), "快照不得渲染 Key 字段名");
   assert.ok(!channelsHtml.includes("judge-key"), "快照不得渲染 Key 值");
 }
+
+// ── 15. 显式编辑意图：数值与展示值相同也要能被用户「固定」──
+// 生成通道未激活时并发框显示缺省 1（当前生效值）。用户明确输入 1 想的是
+// 「用 1 激活该通道」，只按新旧值比较会当成未修改丢弃；而打开面板直接保存
+// 仍不得把未修改的展示值写进暂存。
+{
+  setEnvData({
+    filePath: "C:/tmp/settings.env",
+    pluginOptions: [],
+    items: [
+      {
+        key: "AI_GEN_MAX_CONCURRENCY",
+        type: "number",
+        allowEmptyInherit: true,
+        label: "生成通道并发上限",
+        plugin: "",
+        staged: null,
+        current: 1,
+      },
+    ],
+    secrets: [],
+  });
+  sandbox.renderEnvConfig(); // 整面重绘清空显式编辑意图
+  const row = makeNumberRow("AI_GEN_MAX_CONCURRENCY", "1");
+  getElement("env-items").querySelectorAll = () => [row];
+
+  const realPut = sandbox.putJson;
+  const calls = [];
+  sandbox.putJson = async (url, payload) => {
+    calls.push({ url, payload });
+    return { items: {} };
+  };
+  try {
+    // 打开后直接保存：没有任何显式编辑 → 不提交未修改字段
+    assert.equal(await sandbox.stagePendingEnvChanges(), "skipped");
+    assert.deepEqual(calls, [], "未修改的数值不得进入 payload");
+
+    // 显式输入与展示相同的 1 → 必须进 payload（表达「固定/激活该通道并发」）
+    sandbox._markEnvExplicitEdit({
+      target: {
+        dataset: { envKey: "AI_GEN_MAX_CONCURRENCY" },
+        matches: (sel) => sel === "[data-env-key]",
+      },
+    });
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(sandbox._collectEnvChanges())),
+      { AI_GEN_MAX_CONCURRENCY: "1" },
+      "显式输入与展示值相同时也应算改动",
+    );
+    assert.equal(await sandbox.stagePendingEnvChanges(), "committed");
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(calls)),
+      [{ url: "/api/settings/env", payload: { items: { AI_GEN_MAX_CONCURRENCY: "1" } } }],
+      "显式输入 1 的保存请求必须携带该字段",
+    );
+  } finally {
+    sandbox.putJson = realPut;
+  }
+}
