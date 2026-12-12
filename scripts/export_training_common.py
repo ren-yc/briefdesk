@@ -198,10 +198,12 @@ class FingerprintLeakError(TrainingExportError):
 def configure_stdio() -> None:
     """入口把 stdout/stderr 重配为 UTF-8：非 ASCII 进度输出在 ANSI 控制台不崩。"""
     for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
-        except (AttributeError, OSError):  # pragma: no cover — 流不支持重配
-            pass
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):  # pragma: no cover — 流不支持重配
+                pass
 
 
 def utc_now_iso() -> str:
