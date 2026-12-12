@@ -934,6 +934,19 @@ class Provider(AIProvider):
         api_base: str = "",
         api_key: str = "",
     ) -> ChatResponse:
+        # 与委托层同样的空值过滤：注册 Provider 是真实调用入口，若把空串也转发给
+        # 模块 chat，把模块 chat 换成旧签名桩后默认调用就会 TypeError——「空值不
+        # 下传」是五处签名的共同契约，只在委托层过滤不算对齐。
+        extras = {
+            name: value
+            for name, value in (
+                ("role", role),
+                ("model", model),
+                ("api_base", api_base),
+                ("api_key", api_key),
+            )
+            if value
+        }
         return cast(
             ChatResponse,
             await chat(
@@ -942,10 +955,7 @@ class Provider(AIProvider):
                 max_tokens=max_tokens,
                 timeout=timeout,
                 max_retries=max_retries,
-                role=role,
-                model=model,
-                api_base=api_base,
-                api_key=api_key,
+                **extras,
             ),
         )
 

@@ -331,3 +331,73 @@ def test_section_meta_carries_cases_and_elapsed() -> None:
     assert "测试用时" not in meta
     # 缺用例数时与终端同口径显示「-」，不补 0
     assert "用例 -" in _section_meta({"dataset": "cases/dedup.json"}, {})
+
+
+def _payload_with_egress(**overrides) -> dict:
+    """在完整报告 payload 上挂出境摘要与遥测状态，供头部分支断言复用。"""
+    payload = _payload()
+    payload["egress_summary"] = {
+        "attempt_total": 1,
+        "sdk_retry_total": 0,
+        "sdk_retry_observed": True,
+    }
+    payload["config"]["telemetry_enabled"] = True
+    for key, value in overrides.items():
+        if key in ("egress_summary", "telemetry_enabled"):
+            continue
+        payload[key] = value
+    if "egress_summary" in overrides:
+        payload["egress_summary"] = overrides["egress_summary"]
+    if "telemetry_enabled" in overrides:
+        payload["config"]["telemetry_enabled"] = overrides["telemetry_enabled"]
+    return payload
+
+
+def test_egress_header_labels_local_and_remote_together() -> None:
+    """合计含本地发送，不能把「总发送尝试 1」写成「远端尝试 1」。
+
+    失败模式：报告头把本地端点的一次发送显示成「远端尝试 1」，读者据此以为
+    真名/正文出境过。标签必须覆盖本地与远端两种来源。
+    """
+    from briefdesk.plugins.benchmark.html_report import build_html_report
+
+    payload = _payload_with_egress()
+    html_text = build_html_report(payload)
+    assert "总发送尝试 1" in html_text
+    assert "含本地与远端" in html_text
+    assert "远端尝试 1" not in html_text
+    # 观测完整时数字才可信
+    assert "SDK 重试 0（观测完整）" in html_text
+
+
+def test_egress_header_reports_unknown_when_telemetry_disabled() -> None:
+    """遥测关闭时计数为空表示未知，不得显示成已确认的零。"""
+    from briefdesk.plugins.benchmark.html_report import build_html_report
+
+    payload = _payload_with_egress(
+        telemetry_enabled=False,
+        egress_summary={
+            "attempt_total": 0,
+            "sdk_retry_total": 0,
+            "sdk_retry_observed": False,
+        },
+    )
+    html_text = build_html_report(payload)
+    assert "未知（遥测关闭" in html_text
+    assert "总发送尝试 0" not in html_text
+
+
+def test_egress_header_keeps_retry_unknown_when_not_observed() -> None:
+    """未观测到重试头时不能把 0 次重试当成已确认结果。"""
+    from briefdesk.plugins.benchmark.html_report import build_html_report
+
+    payload = _payload_with_egress(
+        egress_summary={
+            "attempt_total": 1,
+            "sdk_retry_total": 0,
+            "sdk_retry_observed": False,
+        }
+    )
+    html_text = build_html_report(payload)
+    assert "SDK 重试未知" in html_text
+    assert "SDK 重试 0" not in html_text

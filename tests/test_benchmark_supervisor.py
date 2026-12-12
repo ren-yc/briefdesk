@@ -208,11 +208,14 @@ async def _peak_with_current_config(
     engine._channel_sems.clear()
     engine._ai_semaphore = None
     gate = asyncio.Event()
+    entered = asyncio.Event()
     state = {"active": 0, "peak": 0}
 
     async def create(**_kwargs: object) -> SimpleNamespace:
         state["active"] += 1
         state["peak"] = max(state["peak"], state["active"])
+        if state["active"] >= expected_peak:
+            entered.set()
         try:
             await gate.wait()
         finally:
@@ -246,17 +249,14 @@ async def _peak_with_current_config(
             )
             for _ in range(calls)
         ]
-        for _ in range(400):
-            await asyncio.sleep(0.005)
-            if state["active"] >= expected_peak:
-                break
-        await asyncio.sleep(0.05)
-        peak = state["peak"]
+        # 会合由「进入 create 的计数达到预期峰值」事件驱动；峰值在全部任务结束
+        # 之后读取，避免只验证释放 gate 前的初始观察窗口。
+        await asyncio.wait_for(entered.wait(), 5.0)
         gate.set()
         await asyncio.gather(*tasks)
     engine._channel_sems.clear()
     engine._ai_semaphore = None
-    return peak
+    return state["peak"]
 
 
 async def test_supervisor_cleanup_timeout_still_restores_state(tmp_path, monkeypatch):

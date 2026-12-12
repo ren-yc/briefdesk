@@ -11,7 +11,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any, cast
@@ -97,9 +97,12 @@ def _response() -> SimpleNamespace:
 
 def _fake_client(
     gate: asyncio.Event | None = None,
+    on_enter: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[SimpleNamespace, dict[str, Any]]:
     """create 桩：可选 gate（None 立即返回；否则等事件）与调用/同时在场上限计数。
 
+    on_enter 在每次进入 create、更新 active/peak 之后回调——并发峰值用例用它
+    驱动「已达到预期峰值」的事件，不用固定 sleep 赌调度。
     返回 (client, state)。state 记录 calls、peak（同时进入 create 的最大数量）与
     每次 create 的 kwargs（用于断言请求 timeout 未被排队期限改写）。
     """
@@ -110,6 +113,8 @@ def _fake_client(
         state["calls"] += 1
         state["peak"] = max(state["peak"], state["active"])
         state["kwargs"].append(kwargs)
+        if on_enter is not None:
+            on_enter(state)
         try:
             if gate is not None:
                 await gate.wait()
@@ -185,10 +190,21 @@ class TestActivation:
 
 class TestPeakConcurrency:
     async def _peak(self, *, role: str, expected_peak: int, calls: int = 4) -> int:
-        """让 n 个并发调用在 create 里会合，返回实测同时在场峰值。"""
+        """让并发调用在 create 里会合，返回**任务全部结束后**的完整峰值。
+
+        会合由「进入 create 的计数达到预期峰值」事件驱动，不用固定 sleep：
+        CI 慢时固定等待会漏记峰值，快时又白等；峰值在 gather 之后读取，避免只
+        验证释放 gate 之前的初始观察窗口。
+        """
         engine._ai_semaphore = None
         gate = asyncio.Event()
-        client, state = _fake_client(gate)
+        entered = asyncio.Event()
+
+        def _mark(state: dict[str, Any]) -> None:
+            if state["active"] >= expected_peak:
+                entered.set()
+
+        client, state = _fake_client(gate, on_enter=_mark)
         alt = Mock(return_value=client)
         with (
             patch.object(engine, "get_ai_client", return_value=client),
@@ -202,18 +218,11 @@ class TestPeakConcurrency:
                 )
                 for _ in range(calls)
             ]
-            # 等峰值的下限（最多 expected_peak 个被允许进入 create），再留出
-            # 余量让本应进入的那些也跑到 gate 前——不能用固定 sleep 赌调度。
-            for _ in range(400):
-                await asyncio.sleep(0.005)
-                if state["active"] >= expected_peak:
-                    break
-            await asyncio.sleep(0.05)
-            peak = state["peak"]
+            await asyncio.wait_for(entered.wait(), 5.0)
             gate.set()
             await asyncio.gather(*tasks)
         assert state["calls"] == calls
-        return peak
+        return state["peak"]
 
     async def test_global_and_role_caps_compose(self) -> None:
         # 通道上限 1：全局 4 但生成通道同时只放 1 个
@@ -522,19 +531,31 @@ class TestFailureReleases:
         channel_sem = asyncio.Semaphore(1)
         await channel_sem.acquire()
         client, state = _fake_client()
+        # 明确证明「第二级 acquire 已开始」再取消：sleep 推断在慢机器上会先取消
+        # 掉还在全局等待的任务，测不到二级取消归还一级的路径。
+        second_wait_started = asyncio.Event()
+        original_acquire = engine._acquire_queued
+
+        async def acquire_spy(sem, port, role, deadline):
+            if sem is channel_sem:
+                second_wait_started.set()
+            return await original_acquire(sem, port, role, deadline)
+
         with (
             _role_config(ai_judge_model="judge-model", ai_judge_max_concurrency=1),
             patch.object(engine, "get_ai_semaphore", return_value=global_sem),
             patch.object(engine, "_channel_semaphore", return_value=channel_sem),
+            patch.object(engine, "_acquire_queued", acquire_spy),
             patch.object(engine, "get_ai_client", return_value=client),
         ):
             task = asyncio.create_task(
                 engine.chat([], role="judge", temperature=0.1, max_tokens=8)
             )
-            await asyncio.sleep(0.02)
+            await asyncio.wait_for(second_wait_started.wait(), 5.0)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
+        # 峰值证据：取消发生在二级等待中，请求未发出
         assert state["calls"] == 0
         counters = telemetry.snapshot().get("counters") or {}
         assert (

@@ -517,3 +517,29 @@ class TestSignatures:
                 )
         assert create.await_count == 1
         assert create.call_args.kwargs["model"] == "judge-model"
+
+    async def test_registered_provider_filters_empty_kwargs_for_old_module_chat(
+        self,
+    ) -> None:
+        """注册 Provider 直接调用时也不得把空四键转发给模块 chat。
+
+        失败模式：委托层已过滤、注册 Provider 漏过滤——把模块 chat 换成旧签名
+        桩后，默认调用会 TypeError。显式非空的 role 仍应转发（那正是第三方实现
+        需要显式迁移的破坏点，不能被吞成静默回主通道）。
+        """
+        from briefdesk.plugins.ai_provider.engine import Provider
+
+        recorded: list[dict] = []
+
+        async def legacy_chat(messages, *, temperature, max_tokens, timeout=None,
+                              max_retries=None):
+            recorded.append({"temperature": temperature, "max_tokens": max_tokens})
+            return SimpleNamespace(choices=[])
+
+        with patch.object(engine, "chat", legacy_chat):
+            await Provider().chat([], temperature=0.1, max_tokens=8)
+            with pytest.raises(TypeError):
+                await Provider().chat(
+                    [], temperature=0.1, max_tokens=8, role="judge"
+                )
+        assert recorded == [{"temperature": 0.1, "max_tokens": 8}]

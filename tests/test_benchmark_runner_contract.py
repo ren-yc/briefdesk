@@ -20,6 +20,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from briefdesk import ai_ports
@@ -453,12 +454,119 @@ class RunnerStubSpawnTest(unittest.TestCase):
             counts = payload["stub_role_counts"]
             self.assertGreaterEqual(counts.get("judge", 0), 1, counts)
             self.assertEqual(payload["egress_summary"]["attempt_total"], 0)
+            self.assertEqual(payload["ai_errors"]["total"], 0)
             # 角色快照来自父进程下传的生效档案：未配置 → 未激活，不建通道预算
             self.assertFalse(payload["ai_roles"]["judge"]["active"])
             self.assertFalse(payload["ai_roles"]["gen"]["active"])
             self.assertEqual(
                 payload["ai_roles"]["gen"]["concurrency_state"], "unset"
             )
+            self.assertNotIn("://", json.dumps(payload["ai_roles"], ensure_ascii=False))
+
+        # 发送正控：在**同一套引擎与计数代码**上模拟一次远端 SDK 发送，证明出境
+        # 计数入口真的会转动——只断言替身回执非零推不出这个结论（回归：施工单
+        # 要求 stub 零值必须有启用遥测的真实发送正控）。
+        from briefdesk import telemetry
+        from briefdesk.plugins.ai_provider import engine
+
+        baseline = dict(telemetry.snapshot().get("counters") or {})
+        probe = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=AsyncMock(
+                        return_value=SimpleNamespace(
+                            choices=[
+                                SimpleNamespace(
+                                    message=SimpleNamespace(content="ok"),
+                                    finish_reason="stop",
+                                )
+                            ]
+                        )
+                    )
+                )
+            )
+        )
+        probe.with_options = lambda **_kwargs: probe
+        with patch.object(engine, "get_ai_client", return_value=probe):
+            asyncio.run(
+                engine.chat(
+                    [{"role": "user", "content": "虚构请求"}],
+                    role="judge",
+                    temperature=0.1,
+                    max_tokens=8,
+                )
+            )
+        counters = telemetry.snapshot().get("counters") or {}
+        remote_delta = counters.get(
+            "ai.egress.remote_attempt.chat.judge|", 0
+        ) - baseline.get("ai.egress.remote_attempt.chat.judge|", 0)
+        self.assertEqual(remote_delta, 1, "真实远端发送正控应把远端尝试桶加一")
+
+
+class RunnerRealSendSpawnTest(unittest.TestCase):
+    """同一子进程链路里的真实引擎发送正控：不可达本地端点也计入尝试与错误桶。
+
+    替身路径不经过供应商引擎，零出境与零错误只能证明「没接网络」；这里用真实
+    供应商打一个必然连接失败的本地端点，证明子进程里的发送尝试与 AI 错误桶确实
+    可观测，再与 stub 的零值对照。
+    """
+
+    def test_spawned_real_provider_unreachable_counts_attempt_and_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cases_dir = base / "cases"
+            cases_dir.mkdir()
+            (cases_dir / "dedup.json").write_text(
+                json.dumps(_AI_DATASET, ensure_ascii=False), encoding="utf-8"
+            )
+            run_dir = base / "run"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "briefdesk.plugins.benchmark.runner",
+                    "--run-dir",
+                    str(run_dir),
+                    "--db",
+                    str(base / "scratch.sqlite"),
+                    "--features",
+                    "dedup",
+                    "--source",
+                    "file",
+                    "--cases-dir",
+                    str(cases_dir),
+                    "--ai-provider",
+                    "real",
+                ],
+                check=False,
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=300,
+                env={
+                    **os.environ,
+                    "PYTHONIOENCODING": "utf-8",
+                    "EMBED_API_BASE": "",
+                    # 本机 1 端口必然拒连：失败快、不依赖联网，但请求确实发起了
+                    "AI_API_BASE": "http://127.0.0.1:1/v1",
+                    "AI_API_KEY": "probe-key",
+                    "TELEMETRY_ENABLED": "true",
+                },
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+            self.assertNotIn("TypeError", proc.stderr)
+            payload = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+            self.assertGreaterEqual(
+                payload["egress_summary"]["attempt_total"], 1,
+                "真实引擎发起过发送，尝试计数必须大于零",
+            )
+            self.assertGreaterEqual(
+                payload["ai_errors"]["total"], 1,
+                "连接失败必须落进 AI 错误桶；全零说明错误计数链路没接上",
+            )
+            self.assertEqual(payload["stub_role_counts"], {})
             self.assertNotIn("://", json.dumps(payload["ai_roles"], ensure_ascii=False))
 
 

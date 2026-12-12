@@ -21,7 +21,7 @@
 ### 变更
 
 - 出境与排队指标的角色维度真正生效：判官/生成的发送尝试、排队超时与取消按 `judge`/`gen` 分桶（此前只发 `main`）；端口层只在参数非空时向供应商转发新键。回归：`test_dedup_judge_carries_item_source`、`test_second_wait_cancel_releases_global`。
-- 基准报告增脱敏角色快照 `ai_roles`（供应商枚举、模型、JSON/effort、预算、激活状态，不含 URL/host/port）与替身角色回执 `stub_role_counts`（纯计数，不计出境）；HTML 报告消费两者并对历史报告缺字段显示「-」。回归：`test_spawned_run_with_ai_stub`、`test_snapshot_has_no_endpoint_leak`。
+- 基准报告增脱敏角色快照 `ai_roles`（供应商枚举、模型、JSON/effort、预算、激活状态，不含 URL/host/port）与替身角色回执 `stub_role_counts`（纯计数，不计出境），并给出 `ai_errors` 错误合计；HTML 报告把发送尝试标为「总发送尝试（含本地与远端）」，遥测关闭或未观测到 SDK 重试时显示未知而不是零，并对历史报告缺字段显示「-」。回归：`test_spawned_run_with_ai_stub`、`test_spawned_real_provider_unreachable_counts_attempt_and_error`、`test_snapshot_has_no_endpoint_leak`、`test_egress_header_labels_local_and_remote_together`、`test_egress_header_reports_unknown_when_telemetry_disabled`。
 - 基准父子进程改为冻结「生效角色档案」：十个非密钥环境键 + `BRIEFDESK_BENCH_AI_PROFILE`（JSON、不含 Key），子进程加载配置后先应用档案再解析请求，避免空串把「未设置」读成「显式继承」、让父子生成通道预算不一致；两把角色 Key 不从父配置解密注入。回归：`test_child_env_carries_effective_benchmark_config`、`test_child_profile_roundtrips_effective_roles`。
 - 标题生成接生成通道后仍在存储锁内执行：只做模型/预算解耦，锁外迁移需要「生成 → 短锁更新 → 补嵌与缓存更新」的一致方案；`--model` / `--reasoning-effort` 仍只覆盖主通道，显式配置的角色不受影响。回归：`test_role_effort_uses_effective_value`、`test_title_rewrite_carries_source`。
 

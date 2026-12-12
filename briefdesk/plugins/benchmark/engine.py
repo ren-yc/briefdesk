@@ -111,6 +111,24 @@ def _egress_summary(baseline: dict[str, int]) -> dict[str, Any]:
 _STUB_ROLE_PREFIX = "benchmark.stub.chat."
 
 
+def _ai_error_total(baseline: dict[str, int]) -> int:
+    """本轮 AI 端口错误合计（端口层 `*.error` 桶，逐键减去运行开始基线）。
+
+    用来证明「替身零出境」的看板不是只看一个空数字：同一条观测链路上若有真实
+    发送失败，错误桶必须非零；替身路径的错误桶应保持为零。
+    """
+    counters = telemetry.snapshot().get("counters") or {}
+    total = 0
+    for key, value in counters.items():
+        metric = key.split("|", 1)[0]
+        if not metric.endswith(".error"):
+            continue
+        delta = value - baseline.get(key, 0)
+        if delta > 0:
+            total += delta
+    return total
+
+
 def _stub_role_counts(baseline: dict[str, int]) -> dict[str, int]:
     """本轮替身收到的角色回执（逐角色减去运行开始基线，避免历史调用混入）。
 
@@ -614,6 +632,9 @@ def _build_payload(
         "ai_roles": ai_roles.role_report_snapshot(config),
         # 替身角色回执：stub 模式下证明判官/生成调用真的带上了 role。
         "stub_role_counts": _stub_role_counts(egress_baseline or {}),
+        # AI 端口错误合计：与发送尝试同一条观测链路，供「stub 零出境」对照真实
+        # 发送失败时查看错误桶是否真的转动（避免只看空计数器造零）。
+        "ai_errors": {"total": _ai_error_total(egress_baseline or {})},
         "concurrency": max(1, concurrency),
         "elapsed_sec": total_elapsed,
         "features": {

@@ -121,19 +121,41 @@ def _role_text(payload: dict[str, Any], role: str) -> str:
 
 
 def _egress_text(payload: dict[str, Any]) -> str:
-    """出境摘要的单行展示；遥测关闭/旧报告时明确写「未知」，不写成零。"""
+    """发送尝试与 SDK 重试的单行展示；未知状态绝不用数字零表达。
+
+    三个必须区分的事实：
+
+    - `attempt_total` 是**本地 + 远端**的合计，标签不能写成「远端尝试」；
+    - 遥测关闭时计数为空，显示「未知」而不是「0」；
+    - `sdk_retry_observed=false` 时重试次数未完成观测，不能把 0 当成已确认的
+      零重试；只有在观测完整时数字才可信。
+    """
     summary = payload.get("egress_summary")
     if not isinstance(summary, dict):
         return "-"
-    text = (
-        f"远端尝试 {summary.get('attempt_total')} · "
-        f"SDK 重试 {summary.get('sdk_retry_total')}"
+    config = payload.get("config")
+    telemetry_enabled = (
+        config.get("telemetry_enabled") if isinstance(config, dict) else None
     )
+    if telemetry_enabled is False:
+        return "未知（遥测关闭：未记录发送尝试与 SDK 重试）"
+    attempts = summary.get("attempt_total")
+    attempts_text = (
+        f"总发送尝试 {attempts}（含本地与远端）"
+        if isinstance(attempts, int)
+        else "总发送尝试未知"
+    )
+    retries = summary.get("sdk_retry_total")
     observed = summary.get("sdk_retry_observed")
-    if observed is True:
-        text += "（可信）"
-    elif observed is False:
-        text += "（未知：遥测关闭或钩子未生效）"
+    if observed is True and isinstance(retries, int):
+        retry_text = f"SDK 重试 {retries}（观测完整）"
+    else:
+        # 未观测到重试头或钩子未生效：重试次数未知，不能显示数字
+        retry_text = "SDK 重试未知（未观测到重试头）"
+    text = f"{attempts_text} · {retry_text}"
+    if telemetry_enabled is None:
+        # 旧报告缺该字段：能显示已有计数，但可用性无法由报告本身确认
+        text += " · 遥测状态未知"
     stub_counts = payload.get("stub_role_counts")
     if isinstance(stub_counts, dict) and stub_counts:
         text += " · 替身回执 " + "、".join(
