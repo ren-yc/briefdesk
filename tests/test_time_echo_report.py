@@ -133,6 +133,24 @@ def test_scan_file_records_out_of_range_index(tmp_path: Path) -> None:
     assert any("越界" in error for error in result["errors"])
 
 
+def test_scan_file_skips_out_of_range_timestamp(tmp_path: Path) -> None:
+    # 手工录入/转换产物里的超界时间戳换算不出本地日期：跳过并留痕，不崩
+    path = _write_classify(
+        tmp_path,
+        [
+            _case(
+                "case-huge",
+                timestamp=10**18,
+                expected=[{"index": 0, "category": "活动通知", "start": "2026-04-05"}],
+            )
+        ],
+    )
+    result = scan_file(path)
+    assert result["skipped_bad_timestamp"] == 1
+    assert result["checked"] == 0
+    assert any("超出可换算范围" in error for error in result["errors"])
+
+
 def test_scan_file_bad_json_does_not_raise(tmp_path: Path) -> None:
     path = tmp_path / "classify.json"
     path.write_text("{not json", encoding="utf-8")

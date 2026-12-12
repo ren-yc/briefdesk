@@ -90,6 +90,7 @@ def scan_file(path: Path) -> dict[str, Any]:
         "cases": 0,
         "checked": 0,
         "skipped_no_timestamp": 0,
+        "skipped_bad_timestamp": 0,
         "echoes": [],
         "errors": [],
     }
@@ -120,7 +121,16 @@ def scan_file(path: Path) -> dict[str, Any]:
                 # 消息无时间戳（0 = 未知）：无法判定回声，按「未核对」跳过
                 result["skipped_no_timestamp"] += 1
                 continue
-            forms = timestamp_forms(message.timestamp)
+            try:
+                forms = timestamp_forms(message.timestamp)
+            except (OverflowError, OSError, ValueError):
+                # 时间戳超出平台可表示范围（数据集手工录入/转换产物常见）：
+                # 换算不出本地日期就不可能判回声，按坏时间戳跳过并留痕。
+                result["skipped_bad_timestamp"] += 1
+                result["errors"].append(
+                    f"用例 {case.id}: 时间戳超出可换算范围 {message.timestamp}"
+                )
+                continue
             for field, value in points:
                 result["checked"] += 1
                 kind = echo_kind(value, forms)
@@ -159,6 +169,8 @@ def _file_line(entry: dict[str, Any]) -> str:
     )
     if entry["skipped_no_timestamp"]:
         line += f"；无时间戳跳过 {entry['skipped_no_timestamp']} 条期望"
+    if entry["skipped_bad_timestamp"]:
+        line += f"；时间戳越界跳过 {entry['skipped_bad_timestamp']} 条期望"
     if entry["errors"]:
         line += f"；问题 {len(entry['errors'])} 处"
     return line
@@ -202,6 +214,11 @@ def format_report(report: dict[str, Any]) -> str:
         f"（{_fmt_pct(totals['ratio'])}）"
         f"：date-only {totals['echo_date']} / 分钟级 {totals['echo_minute']}"
     )
+    if totals["skipped_no_timestamp"] or totals["skipped_bad_timestamp"]:
+        lines.append(
+            f"跳过：无时间戳 {totals['skipped_no_timestamp']} 条期望 / "
+            f"时间戳越界 {totals['skipped_bad_timestamp']} 条期望"
+        )
     return "\n".join(lines)
 
 
@@ -250,6 +267,7 @@ def build_report(dirs: list[Path], files: list[Path]) -> dict[str, Any]:
         "echo_total": echo_date + echo_minute,
         "ratio": _ratio(echo_date + echo_minute, checked),
         "skipped_no_timestamp": sum(entry["skipped_no_timestamp"] for entry in data),
+        "skipped_bad_timestamp": sum(entry["skipped_bad_timestamp"] for entry in data),
     }
     return {
         "dirs": [str(directory) for directory in dirs],

@@ -14,11 +14,18 @@
 - 写入必须显式 `--approve <ids-file>`（每行一个 id，`#` 开头为注释），不提供
   `--all`/范围式批量标记——验收分母的掺假风险全压在「人逐条确认」这一环；
 - ids 文件出现未知 id 时整批拒绝并列出（部分写入会让人以为全都标完了）；
-- 写入前逐条过 `store.validate_case`，任一条非法整批拒绝；
+- 写入前逐条过 `store.validate_case`；既有核对集先完整校验（坏项/重复 id 拒绝
+  合并覆盖，不静默丢弃重建）；
+- 批量先全部暂存为同目录唯一临时文件、再逐个 `os.replace`，中途失败回滚已替换
+  文件——不留「一个功能写了、另一个没写」的半批状态；audit 记录与数据同批提交；
 - 合并写按 id 去重：同 id 重复标注不产生重复用例，源文件字节不变；
-- 目标路径落在仓库工作区内一律拒绝写入（真实评测数据不得进 git）；
+- 输出路径逐条校验：符号链接/仓库工作区内/候选源文件/既有核对集/审计日志目标
+  一律拒绝；`--review-sheet` 不能写进候选目录（避免截断源 fromweb 文件）；
 - 每次成功写入把 audit 记录追加到 `<manual-dir>/annotations.log`（JSONL），
   可事后回溯「哪些用例何时被人确认」。
+
+并发口径：本脚本面向单操作者（一个人逐条核对后标注），没有跨进程锁；多实例
+同时标注时后提交者可能覆盖先提交者的合并结果。需要并发时先在外部串行化。
 """
 
 from __future__ import annotations
@@ -27,6 +34,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -49,24 +57,67 @@ class SafetyError(Exception):
     """写入前安全校验失败（拒绝执行，不落任何字节）。"""
 
 
+# ── 路径安全 ──
+
+
 def repo_root() -> Path:
     """仓库工作区根（脚本位于 <repo>/scripts/ 下）。"""
     return Path(__file__).resolve().parent.parent
 
 
-def is_within_repo(path: Path) -> bool:
-    """路径（解析符号链接后）是否落在仓库工作区内。"""
+def is_within(path: Path, parent: Path) -> bool:
+    """path（解析符号链接后）是否等于 parent 或落在其下。"""
     try:
-        path.resolve().relative_to(repo_root().resolve())
-    except ValueError:
+        path.resolve().relative_to(parent.resolve())
+    except (ValueError, OSError):
         return False
     return True
+
+
+def is_within_repo(path: Path) -> bool:
+    """路径（解析符号链接后）是否落在仓库工作区内。"""
+    return is_within(path, repo_root())
 
 
 def ensure_outside_repo(path: Path, label: str) -> None:
     """输出路径落在仓库内一律拒绝：真实评测数据与核对清单不得进 git。"""
     if is_within_repo(path):
         raise SafetyError(f"{label}落在仓库工作区内，拒绝写入：{path}")
+
+
+def _same_path(left: Path, right: Path) -> bool:
+    """两个路径是否指向同一位置（解析符号链接；存在时再比 inode/文件）。"""
+    try:
+        if left.resolve() == right.resolve():
+            return True
+    except OSError:
+        pass
+    try:
+        return left.exists() and right.exists() and left.samefile(right)
+    except OSError:
+        return False
+
+
+def _ensure_safe_write_path(path: Path, label: str) -> None:
+    """写入目标的逐条检查：符号链接、目录、仓库工作区三类一律拒绝。
+
+    符号链接可以指向仓库文件或源 fromweb 文件，`write_text`/`os.replace` 会
+    穿透链接改写目标——只检查输出目录本身挡不住这类覆盖。
+    """
+    if path.is_symlink():
+        raise SafetyError(f"{label}是符号链接，拒绝写入：{path}")
+    if path.exists() and path.is_dir():
+        raise SafetyError(f"{label}是目录，拒绝写入：{path}")
+    ensure_outside_repo(path, label)
+
+
+def _ensure_manual_dir_safe(manual_dir: Path, cases_dir: Path) -> None:
+    """人工核对集目录不能与候选目录重合/嵌套（会覆盖同名数据集文件）。"""
+    ensure_outside_repo(manual_dir, "人工核对集目录")
+    if is_within(manual_dir, cases_dir) or is_within(cases_dir, manual_dir):
+        raise SafetyError(
+            f"人工核对集目录不能与候选目录重合或嵌套，拒绝写入：{manual_dir}"
+        )
 
 
 # ── 候选读取（只读）──
@@ -243,7 +294,7 @@ def build_review_sheet(
     return "\n".join(lines).rstrip() + "\n"
 
 
-# ── ids 文件与人工核对集写入 ──
+# ── ids 文件与人工核对集 ──
 
 
 def parse_ids_file(path: Path) -> list[str]:
@@ -275,8 +326,42 @@ def manual_path(manual_dir: Path, feature: str) -> Path:
     return manual_dir / f"{feature}.json"
 
 
+def _validate_existing_cases(
+    feature: str, cases: list[Any], path: Path
+) -> None:
+    """既有核对集逐条校验：缺 id/重复 id/主体非法一律拒绝合并覆盖。
+
+    静默过滤（旧实现会丢掉缺 id 的条目）等于在用户不知情时删数据；把非法项
+    原样写回又会让基准加载链在后端报错。这里选择整批拒绝，让用户先处理文件。
+    """
+    from briefdesk.plugins.benchmark.store import parse_cases_with_errors
+
+    seen: set[str] = set()
+    for index, case in enumerate(cases):
+        if not isinstance(case, dict):
+            raise SafetyError(
+                f"既有手工核对集第 {index} 条不是对象，拒绝合并覆盖：{path}"
+            )
+        case_id = case.get("id")
+        if not isinstance(case_id, str) or not case_id:
+            raise SafetyError(
+                f"既有手工核对集第 {index} 条缺合法 id，拒绝合并覆盖：{path}"
+            )
+        if case_id in seen:
+            raise SafetyError(
+                f"既有手工核对集存在重复 id {case_id}，拒绝合并覆盖：{path}"
+            )
+        seen.add(case_id)
+    _parsed, errors = parse_cases_with_errors(feature, cases)
+    if errors:
+        raise SafetyError(
+            "既有手工核对集用例校验失败，拒绝合并覆盖："
+            + f"{path}\n" + "\n".join(errors)
+        )
+
+
 def read_manual_cases(manual_dir: Path, feature: str) -> list[dict[str, Any]]:
-    """读既有手工核对集（缺失返回空）；坏文件拒绝合并覆盖而不是静默重建。"""
+    """读既有手工核对集（缺失返回空）；坏文件/坏用例拒绝合并覆盖。"""
     path = manual_path(manual_dir, feature)
     if not path.exists():
         return []
@@ -290,11 +375,8 @@ def read_manual_cases(manual_dir: Path, feature: str) -> list[dict[str, Any]]:
     cases = raw.get("cases") if isinstance(raw, dict) else None
     if not isinstance(cases, list):
         raise SafetyError(f"既有手工核对集结构非法（缺 cases 数组）：{path}")
-    return [
-        dict(case)
-        for case in cases
-        if isinstance(case, dict) and isinstance(case.get("id"), str) and case["id"]
-    ]
+    _validate_existing_cases(feature, cases, path)
+    return [dict(case) for case in cases]
 
 
 def merge_manual_cases(
@@ -325,55 +407,100 @@ def merge_manual_cases(
     return [by_id[case_id] for case_id in order], added, updated, unchanged
 
 
-def write_manual_file(
-    manual_dir: Path,
-    feature: str,
-    cases: list[dict[str, Any]],
-    *,
-    categories: object = None,
-) -> Path:
-    """原子写 `<manual-dir>/<feature>.json`（tmp + os.replace）。"""
-    payload: dict[str, Any] = {
-        "feature": feature,
-        "description": _MANUAL_DESCRIPTION,
-        "cases": cases,
-    }
-    # classify 数据集可声明自定义类别；候选源里若声明了就一并带过去，否则基准
-    # 会按默认类别跑，与导出时的期望类别对不上。
-    if feature == "classify" and isinstance(categories, list) and categories:
-        payload["categories"] = categories
-    path = manual_path(manual_dir, feature)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+# ── 批量原子写（暂存 → 替换 → 失败回滚）──
+
+
+def _unique_temp_path(target: Path) -> Path:
+    """目标同目录下的唯一临时文件（避免多实例共用固定 `.tmp` 互相覆盖）。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
     )
+    os.close(fd)
+    return Path(name)
+
+
+def _stage_writes(payloads: list[tuple[Path, bytes]]) -> list[tuple[Path, Path, bytes | None]]:
+    """把全部目标写成唯一临时文件；返回 (目标, 临时文件, 旧内容或 None)。
+
+    暂存阶段就做完全部路径检查与旧内容备份：任何一项失败都在落盘前清理临时
+    文件，不产生半批写入。
+    """
+    staged: list[tuple[Path, Path, bytes | None]] = []
+    try:
+        for path, data in payloads:
+            _ensure_safe_write_path(path, "输出文件")
+            previous = path.read_bytes() if path.exists() else None
+            tmp = _unique_temp_path(path)
+            tmp.write_bytes(data)
+            staged.append((path, tmp, previous))
+    except (OSError, SafetyError):
+        _discard_staged(staged)
+        raise
+    return staged
+
+
+def _discard_staged(staged: list[tuple[Path, Path, bytes | None]]) -> None:
+    for _path, tmp, _previous in staged:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _restore_file(path: Path, previous: bytes | None) -> None:
+    """把目标恢复到提交前内容（不存在则删除）。"""
+    if previous is None:
+        path.unlink(missing_ok=True)
+        return
+    tmp = _unique_temp_path(path)
+    tmp.write_bytes(previous)
     os.replace(tmp, path)
-    return path
 
 
-def append_audit(
+def _commit_writes(staged: list[tuple[Path, Path, bytes | None]]) -> None:
+    """逐个替换目标；任一替换失败回滚已替换文件，避免「写了一半」的状态。"""
+    committed: list[tuple[Path, bytes | None]] = []
+    try:
+        for path, tmp, previous in staged:
+            os.replace(tmp, path)
+            committed.append((path, previous))
+    except OSError:
+        for path, previous in reversed(committed):
+            try:
+                _restore_file(path, previous)
+            except OSError:
+                pass
+        raise
+    finally:
+        _discard_staged(staged)
+
+
+def _json_payload_bytes(payload: dict[str, Any]) -> bytes:
+    return (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+# ── 清单输出与默认目录 ──
+
+
+def _ensure_review_sheet_safe(
+    review_path: Path,
+    cases_dir: Path,
     manual_dir: Path,
-    *,
-    ids: list[str],
-    features: list[str],
-    sources: list[str],
-    written: list[str],
-) -> Path:
-    """追加一条标注 audit 记录（JSONL；不含消息正文）。"""
-    log_path = manual_dir / _AUDIT_LOG_NAME
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    entry = {
-        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "ids": ids,
-        "count": len(ids),
-        "features": features,
-        "sources": sources,
-        "written_files": written,
-    }
-    with log_path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    return log_path
+    sources: dict[str, dict[str, Any]],
+) -> None:
+    """核对清单目标不能覆盖源 fromweb 文件/既有核对集/审计日志。"""
+    _ensure_safe_write_path(review_path, "核对清单")
+    if is_within(review_path, cases_dir):
+        raise SafetyError(
+            f"核对清单不能写进候选目录（可能截断/覆盖源用例文件）：{review_path}"
+        )
+    protected = [manual_path(manual_dir, feature) for feature in _FEATURES]
+    protected.append(manual_dir / _AUDIT_LOG_NAME)
+    protected.extend(meta["path"] for meta in sources.values())
+    for item in protected:
+        if _same_path(review_path, item):
+            raise SafetyError(f"核对清单路径与受保护文件重合，拒绝写入：{item}")
 
 
 def _default_manual_dir() -> Path:
@@ -396,8 +523,11 @@ def _print_inventory(
     candidates: dict[str, tuple[str, dict[str, Any]]],
     sources: dict[str, dict[str, Any]],
     review_sheet: str | None,
+    *,
+    cases_dir: Path,
+    manual_dir: Path,
 ) -> int:
-    """默认动作：生成核对清单并只打印（不写任何文件）。"""
+    """默认动作：生成核对清单并只打印（不写任何文件，除非显式 --review-sheet）。"""
     sheet = build_review_sheet(candidates, sources)
     if review_sheet is None or review_sheet == "-":
         print(sheet)
@@ -409,7 +539,7 @@ def _print_inventory(
         return 0
     review_path = Path(review_sheet)
     try:
-        ensure_outside_repo(review_path, "核对清单")
+        _ensure_review_sheet_safe(review_path, cases_dir, manual_dir, sources)
     except SafetyError as e:
         print(f"错误：{e}", file=sys.stderr)
         return 2
@@ -421,6 +551,9 @@ def _print_inventory(
         return 2
     print(f"核对清单已写入：{review_path}")
     return 0
+
+
+# ── CLI ──
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -458,12 +591,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="与 --approve 连用：只打印将写入的内容与计数，不落盘",
+        help="只打印将写入的内容与计数，不落盘（与 --approve 连用）",
     )
     args = parser.parse_args(argv)
 
     if args.approve is not None and args.review_sheet is not None:
         print("错误：--approve 与 --review-sheet 不能同时使用", file=sys.stderr)
+        return 2
+    if args.dry_run and args.review_sheet is not None:
+        print("错误：--dry-run 不能与 --review-sheet 连用（预演不落盘）", file=sys.stderr)
         return 2
 
     cases_dir = args.cases_dir or paths.benchmark_cases_dir()
@@ -481,19 +617,24 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.approve is None:
-        code = _print_inventory(candidates, sources, args.review_sheet)
+        code = _print_inventory(
+            candidates,
+            sources,
+            args.review_sheet,
+            cases_dir=cases_dir,
+            manual_dir=manual_dir,
+        )
         if args.dry_run:
             print("提示：--dry-run 未与 --approve 连用，没有待写入内容。", file=sys.stderr)
         return code
 
-    # ── 显式标注：先做完全部校验，再原子落盘 ──
+    # ── 显式标注：先做完全部校验，再批量暂存/提交 ──
     try:
-        ensure_outside_repo(manual_dir, "人工核对集目录")
+        _ensure_manual_dir_safe(manual_dir, cases_dir)
+        ids = parse_ids_file(args.approve)
     except SafetyError as e:
         print(f"错误：{e}", file=sys.stderr)
         return 2
-    try:
-        ids = parse_ids_file(args.approve)
     except (OSError, UnicodeDecodeError) as e:
         print(f"错误：ids 文件不可读：{args.approve}（{e}）", file=sys.stderr)
         return 2
@@ -529,11 +670,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     features = [feature for feature in _FEATURES if incoming[feature]]
-    sources_used = sorted(
-        f"{candidates[case_id][0]}.fromweb.json" for case_id in ids
-    )
-    # 先读齐所有既有核对集（坏文件在这里暴露，避免写了前一个功能才发现后一个
-    # 不可读，留下半批写入），再统一落盘——每个文件原子替换，整批先校验后写。
+    sources_used = sorted(f"{candidates[case_id][0]}.fromweb.json" for case_id in ids)
+    # 先读齐所有既有核对集（坏文件/坏用例在这里暴露，避免写了前一个功能才发现
+    # 后一个不可读，留下半批写入）。
     try:
         existing_by_feature = {
             feature: read_manual_cases(manual_dir, feature) for feature in features
@@ -542,58 +681,83 @@ def main(argv: list[str] | None = None) -> int:
         print(f"错误：{e}", file=sys.stderr)
         return 2
 
+    plans: list[tuple[str, list[dict[str, Any]], int, int, int]] = []
+    for feature in features:
+        merged, added, updated, unchanged = merge_manual_cases(
+            existing_by_feature[feature], incoming[feature]
+        )
+        plans.append((feature, merged, added, updated, unchanged))
+
+    audit_path = manual_dir / _AUDIT_LOG_NAME
     if args.dry_run:
-        for feature in features:
-            merged, added, updated, unchanged = merge_manual_cases(
-                existing_by_feature[feature], incoming[feature]
-            )
+        for feature, merged, added, updated, unchanged in plans:
             print(
                 f"[dry-run] {feature}: 本次确认 {len(incoming[feature])} 条"
                 f"（新增 {added} / 更新 {updated} / 未变 {unchanged}），"
                 f"合并后共 {len(merged)} 条 → {manual_path(manual_dir, feature)}"
             )
+            for case in incoming[feature]:
+                print(f"[dry-run]   id={case['id']}")
+                print("[dry-run]   " + json.dumps(case, ensure_ascii=False))
+        print(f"[dry-run] 将追加 audit 记录：{audit_path}（ids {len(ids)} 条）")
         print("[dry-run] 未写入任何文件（含 audit 日志）。")
         return 0
 
-    written: list[str] = []
-    print(f"已标注 {len(ids)} 条用例：")
+    # 数据文件与 audit 记录进同一批：任一步失败整体回滚，不留「数据写了、
+    # 审计没写」的不一致状态。审计采用整文件替换（读旧内容 + 追加一行）。
     try:
-        for feature in features:
-            merged, added, updated, unchanged = merge_manual_cases(
-                existing_by_feature[feature], incoming[feature]
-            )
+        if audit_path.exists():
+            previous_audit = audit_path.read_bytes()
+            if previous_audit and not previous_audit.endswith(b"\n"):
+                previous_audit += b"\n"
+        else:
+            previous_audit = b""
+        payloads: list[tuple[Path, bytes]] = []
+        for feature, merged, _added, _updated, _unchanged in plans:
             meta = sources.get(feature) or {}
-            path = write_manual_file(
-                manual_dir,
-                feature,
-                merged,
-                categories=meta.get("categories"),
-            )
-            written.append(str(path))
-            print(
-                f"  {feature}: 本次确认 {len(incoming[feature])} 条"
-                f"（新增 {added} / 更新 {updated} / 未变 {unchanged}），"
-                f"文件内共 {len(merged)} 条 → {path}"
-            )
-    except OSError as e:
-        print(f"错误：写入人工核对集失败：{e}", file=sys.stderr)
+            payload: dict[str, Any] = {
+                "feature": feature,
+                "description": _MANUAL_DESCRIPTION,
+                "cases": merged,
+            }
+            # classify 数据集可声明自定义类别；候选源里若声明了就一并带过去，
+            # 否则基准会按默认类别跑，与导出时的期望类别对不上。
+            categories = meta.get("categories")
+            if feature == "classify" and isinstance(categories, list) and categories:
+                payload["categories"] = categories
+            payloads.append((manual_path(manual_dir, feature), _json_payload_bytes(payload)))
+        audit_entry = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "ids": ids,
+            "count": len(ids),
+            "features": features,
+            "sources": sources_used,
+            "written_files": [str(manual_path(manual_dir, feature)) for feature in features],
+        }
+        audit_line = (
+            json.dumps(audit_entry, ensure_ascii=False) + "\n"
+        ).encode("utf-8")
+        payloads.append((audit_path, previous_audit + audit_line))
+        staged = _stage_writes(payloads)
+        _commit_writes(staged)
+    except SafetyError as e:
+        print(f"错误：{e}", file=sys.stderr)
         return 2
-
-    try:
-        log_path = append_audit(
-            manual_dir,
-            ids=ids,
-            features=features,
-            sources=sources_used,
-            written=written,
-        )
     except OSError as e:
         print(
-            f"错误：人工核对集已写入，但 audit 记录追加失败：{e}",
+            f"错误：写入人工核对集失败（已回滚本次写入）：{e}",
             file=sys.stderr,
         )
         return 2
-    print(f"audit 记录已追加：{log_path}")
+
+    print(f"已标注 {len(ids)} 条用例：")
+    for feature, merged, added, updated, unchanged in plans:
+        print(
+            f"  {feature}: 本次确认 {len(incoming[feature])} 条"
+            f"（新增 {added} / 更新 {updated} / 未变 {unchanged}），"
+            f"文件内共 {len(merged)} 条 → {manual_path(manual_dir, feature)}"
+        )
+    print(f"audit 记录已追加：{audit_path}")
     print(f"验收跑法：briefdesk benchmark --cases-dir {manual_dir}")
     print(
         "分母统计：python scripts/eval_denominators.py "

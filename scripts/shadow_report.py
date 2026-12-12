@@ -102,14 +102,25 @@ def _derived(totals: dict[str, Any]) -> dict[str, Any]:
 
 
 def aggregate_files(paths: list[Path]) -> dict[str, Any]:
-    """逐文件汇总再聚合（跨文件计数相加；漏检按 pattern_id 合并）。"""
+    """逐文件汇总再聚合（跨文件计数相加；漏检按 pattern_id 合并）。
+
+    单文件读不出来（IO/编码错误）只计入 failed_files 并继续——一个坏日志不该
+    让其余日期的影子数据失明；成功文件数为 0 时由调用方按「无可用输入」退出 2。
+    """
     from briefdesk.temporal.shadow import summarize_shadow_file
 
     per_file: list[dict[str, Any]] = []
+    failed_files: list[dict[str, Any]] = []
     totals = _empty_totals()
     missed_by_pattern: dict[str, int] = {}
     for path in paths:
-        summary = summarize_shadow_file(path)
+        try:
+            summary = summarize_shadow_file(path)
+        except (OSError, UnicodeDecodeError) as e:
+            failed_files.append(
+                {"file": path.name, "path": str(path), "error": str(e)}
+            )
+            continue
         per_file.append({"file": path.name, "path": str(path), **summary})
         for key in _MESSAGE_KEYS:
             totals["messages"][key] += summary["messages"][key]
@@ -127,6 +138,7 @@ def aggregate_files(paths: list[Path]) -> dict[str, Any]:
     return {
         "dir": "",
         "files": per_file,
+        "failed_files": failed_files,
         "totals": totals,
         "derived": _derived(totals),
         "missed_rank": [
@@ -154,9 +166,16 @@ def format_report(report: dict[str, Any]) -> str:
         "影子运行汇总（只读；解析器只记录不生效）",
         f"目录: {report['dir']}",
         f"文件: {len(report['files'])} 个",
-        "",
-        f"消息级（共 {messages['total']} 条）",
     ]
+    if report.get("failed_files"):
+        failed = report["failed_files"]
+        lines.append(
+            f"不可读文件: {len(failed)} 个（"
+            + "、".join(item["file"] for item in failed)
+            + "）——已跳过"
+        )
+    lines.extend([""])
+    lines.append(f"消息级（共 {messages['total']} 条）")
     labels = {
         "total": "消息总数",
         "agree_exact": "精确一致",
@@ -249,6 +268,18 @@ def main(argv: list[str] | None = None) -> int:
 
     report = aggregate_files(files)
     report["dir"] = str(directory)
+    for failed in report["failed_files"]:
+        print(
+            f"警告：影子日志不可读，已跳过：{failed['path']}（{failed['error']}）",
+            file=sys.stderr,
+        )
+    if not report["files"]:
+        print(
+            f"错误：{len(report['failed_files'])} 个 shadow-*.jsonl 全部不可读——"
+            "请检查文件编码/权限",
+            file=sys.stderr,
+        )
+        return 2
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
     else:

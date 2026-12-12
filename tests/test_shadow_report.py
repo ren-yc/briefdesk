@@ -221,6 +221,41 @@ def test_main_json_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) ->
     assert "NaN" not in json.dumps(payload)
 
 
+def test_aggregate_files_skips_unreadable(tmp_path: Path) -> None:
+    # 坏编码文件只计入 failed_files，不让其它日期的影子数据失明
+    bad = tmp_path / "shadow-20260101.jsonl"
+    bad.write_bytes(b"\xff\xfe not utf-8")
+    good = _write_shadow(tmp_path / "shadow-20260102.jsonl", [_row()])
+    report = aggregate_files([bad, good])
+    assert len(report["files"]) == 1
+    assert [item["file"] for item in report["failed_files"]] == [
+        "shadow-20260101.jsonl"
+    ]
+    assert report["totals"]["messages"]["total"] == 1
+
+
+def test_main_all_files_unreadable_exit_two(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "shadow-20260101.jsonl").write_bytes(b"\xff")
+    code = main(["--dir", str(tmp_path)])
+    assert code == 2
+    assert "全部不可读" in capsys.readouterr().err
+
+
+def test_main_mixed_unreadable_warns(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "shadow-20260101.jsonl").write_bytes(b"\xff")
+    _write_shadow(tmp_path / "shadow-20260102.jsonl", [_row()])
+    code = main(["--dir", str(tmp_path), "--json"])
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "不可读" in captured.err
+    payload = json.loads(captured.out)
+    assert len(payload["failed_files"]) == 1
+
+
 def test_main_human_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     directory = tmp_path / "shadow"
     directory.mkdir()

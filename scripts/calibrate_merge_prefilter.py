@@ -105,103 +105,129 @@ def metrics_at_threshold(
     }
 
 
+def _floor_to(value: float, digits: int = 4) -> float:
+    """向下取整到给定小数位（推荐阈值写入配置的安全方向）。
+
+    报告里给人抄进 `MERGE_PREFILTER_THRESHOLD` 的数字是十进制的；按常规四舍五入
+    可能把阈值**向上**舍入（如 0.60006 → 0.6001），复制后放行样本变少、实际
+    TPR 跌破目标。向下取整只会让门更宽松（TPR 单调不减），保证抄写值仍满足
+    安全约束。
+    """
+    factor = 10**digits
+    return math.floor(value * factor) / factor
+
+
 def select_threshold(
     positives: list[float], negatives: list[float], target_tpr: float
 ) -> dict[str, Any] | None:
     """TPR ≥ target_tpr 约束下取最高阈值（安全下限）；无可行阈值返回 None。
 
     推导：放行判定是「余弦 ≥ t」，TPR(t) = #{pos ≥ t} / n。要让 t 最高而又
-    满足 TPR ≥ target，放行真阳性的条数最少要 `ceil(target * n)`
-    （取整后仍满足约束的最小放行数），对应阈值就是正样本降序的第 need 个值。
-    同分并列时实际 TPR 可能略高于目标——这是数据本身的粒度，不是算错；无法
-    用更高阈值再满足约束了，故取到的是精确的安全下限。
+    满足 TPR ≥ target，放行真阳性的条数最少要 `ceil(target * n)`（取整后仍
+    满足约束的最小放行数），对应阈值就是正样本降序的第 need 个值。同分并列时
+    实际 TPR 可能略高于目标——这是数据本身的粒度，不是算错；无法用更高阈值
+    再满足约束了，故取到的是精确的安全下限。
 
-    target_tpr 限定在 (0, 1]：0 会让「最高阈值」失去意义（任意阈值都满足
-    TPR ≥ 0），由 CLI 层校验拒绝。
+    不引入任何取整容差：容差会让「目标 × 样本数」恰在整数边界附近时少放行
+    一条，实际 TPR 严格低于目标（例如 200 条正样本、目标 0.995 的目标值因浮点
+    表示略大于 199/200）。循环里的比例比较是对浮点边界的最终兜底。
+
+    结果同时带 `config_value`（向下取整到四位小数、可直接抄进配置的值）与
+    `config_metrics`（该抄写值下的真实指标）：抄写值 ≤ 精确阈值，故 TPR 不会
+    因抄写而跌破目标。target_tpr 限定在 (0, 1]：0 会让「最高阈值」失去意义，
+    由 CLI 层校验拒绝。
     """
     n_pos = len(positives)
     if n_pos == 0:
         return None
-    need = max(1, math.ceil(target_tpr * n_pos - 1e-12))
+    need = max(1, math.ceil(target_tpr * n_pos))
+    while need <= n_pos and need / n_pos < target_tpr:
+        need += 1
     if need > n_pos:
         return None
     ordered = sorted(positives, reverse=True)
     threshold = ordered[need - 1]
     result = metrics_at_threshold(positives, negatives, threshold)
     result["target_tpr"] = target_tpr
+    config_value = _floor_to(threshold)
+    result["config_value"] = config_value
+    result["config_metrics"] = metrics_at_threshold(positives, negatives, config_value)
     return result
 
 
 def load_truth_rows(paths: list[Path]) -> dict[str, Any]:
     """读取并清洗余弦-真值明细。
 
-    返回 {"rows": [(cosine, verdict)], "files", "bad_lines", "duplicate_rows",
-    "skipped_non_bool_verdict"}。坏行 = JSON 解析失败 / 非对象 / cosine 缺失或
-    非有限数；`verdict` 非 bool 的行单列计数（这是「判定未知」的合法记录，不是
-    坏行）。`(boot, seq)` 齐全的行参与跨重启去重，缺任一者的行按独立样本计入。
+    返回 {"rows": [(cosine, verdict)], "files", "unreadable_files", "bad_lines",
+    "duplicate_rows", "skipped_non_bool_verdict"}。坏行 = JSON 解析失败 / 非对象 /
+    cosine 缺失或非有限数；`verdict` 非 bool 的行单列计数（这是「判定未知」的
+    合法记录，不是坏行）。`(boot, seq)` 齐全的行参与跨重启去重，缺任一者的行
+    按独立样本计入。整份文件读不出来（IO/编码错误）计入 unreadable_files 并
+    跳过——一个坏文件不该让其余日期的标定数据失明。
     """
     rows: list[tuple[float, bool]] = []
     seen: set[tuple[str, int]] = set()
     scanned_files = 0
+    unreadable_files = 0
     bad_lines = 0
     duplicate_rows = 0
     skipped_non_bool = 0
     for path in paths:
         scanned_files += 1
         try:
-            handle = path.open(encoding="utf-8")
-        except OSError:
-            bad_lines += 1
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            unreadable_files += 1
             continue
-        with handle:
-            for raw_line in handle:
-                line = raw_line.strip()
-                if not line:
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                bad_lines += 1
+                continue
+            if not isinstance(entry, dict):
+                bad_lines += 1
+                continue
+            verdict = entry.get("verdict")
+            if not isinstance(verdict, bool):
+                skipped_non_bool += 1
+                continue
+            cosine_raw = entry.get("cosine")
+            if isinstance(cosine_raw, bool):
+                bad_lines += 1
+                continue
+            try:
+                cosine = float(cosine_raw)
+            except (TypeError, ValueError):
+                bad_lines += 1
+                continue
+            if not math.isfinite(cosine):
+                bad_lines += 1
+                continue
+            # 余弦相似度理论范围是 [-1, 1]；超界只可能是浮点误差，按边界
+            # 收敛——否则推荐阈值会落到配置校验（le=1.0）拒绝的区间。
+            cosine = max(-1.0, min(1.0, cosine))
+            boot = entry.get("boot")
+            seq = entry.get("seq")
+            if (
+                isinstance(boot, str)
+                and boot
+                and isinstance(seq, int)
+                and not isinstance(seq, bool)
+            ):
+                key = (boot, seq)
+                if key in seen:
+                    duplicate_rows += 1
                     continue
-                try:
-                    entry = json.loads(line)
-                except json.JSONDecodeError:
-                    bad_lines += 1
-                    continue
-                if not isinstance(entry, dict):
-                    bad_lines += 1
-                    continue
-                verdict = entry.get("verdict")
-                if not isinstance(verdict, bool):
-                    skipped_non_bool += 1
-                    continue
-                cosine_raw = entry.get("cosine")
-                if isinstance(cosine_raw, bool):
-                    bad_lines += 1
-                    continue
-                try:
-                    cosine = float(cosine_raw)
-                except (TypeError, ValueError):
-                    bad_lines += 1
-                    continue
-                if not math.isfinite(cosine):
-                    bad_lines += 1
-                    continue
-                # 余弦相似度理论范围是 [-1, 1]；超界只可能是浮点误差，按边界
-                # 收敛——否则推荐阈值会落到配置校验（le=1.0）拒绝的区间。
-                cosine = max(-1.0, min(1.0, cosine))
-                boot = entry.get("boot")
-                seq = entry.get("seq")
-                if (
-                    isinstance(boot, str)
-                    and boot
-                    and isinstance(seq, int)
-                    and not isinstance(seq, bool)
-                ):
-                    key = (boot, seq)
-                    if key in seen:
-                        duplicate_rows += 1
-                        continue
-                    seen.add(key)
-                rows.append((cosine, verdict))
+                seen.add(key)
+            rows.append((cosine, verdict))
     return {
         "rows": rows,
         "files": scanned_files,
+        "unreadable_files": unreadable_files,
         "bad_lines": bad_lines,
         "duplicate_rows": duplicate_rows,
         "skipped_non_bool_verdict": skipped_non_bool,
@@ -247,6 +273,7 @@ def build_report(
         "files": rows_info["files"],
         "rows": {
             "valid": len(rows),
+            "unreadable_files": rows_info["unreadable_files"],
             "bad_lines": rows_info["bad_lines"],
             "duplicate_rows": rows_info["duplicate_rows"],
             "skipped_non_bool_verdict": rows_info["skipped_non_bool_verdict"],
@@ -271,17 +298,18 @@ def build_report(
             "只读：本脚本不写配置、不自动改 MERGE_PREFILTER_THRESHOLD，确认后手工写入启动配置。",
             "放行语义 = 余弦 ≥ 阈值（生产在 cos < 阈值 时直接判不合并、不经 AI）。",
             "推荐值是安全下限：在 TPR ≥ 目标 的约束下取最高阈值；同分并列时实际 TPR 可略高于目标。",
+            "配置抄写值（config_value）向下取整到四位小数，保证抄写后 TPR 不跌破目标。",
         ],
     }
     recommended = select_threshold(positives, negatives, target_tpr)
     report["recommended"] = recommended
     for target in _REFERENCE_TARGETS:
+        chosen = select_threshold(positives, negatives, target)
         report["alternatives"].append(
             {
                 "target_tpr": target,
-                "threshold": (
-                    (select_threshold(positives, negatives, target) or {}).get("threshold")
-                ),
+                "threshold": chosen["threshold"] if chosen is not None else None,
+                "config_value": chosen["config_value"] if chosen is not None else None,
             }
         )
     return report
@@ -302,7 +330,8 @@ def format_report(report: dict[str, Any]) -> str:
         "merge 预筛阈值标定（只读；不写配置）",
         f"遥测目录: {report['telemetry_dir']}",
         (
-            f"扫描文件: {report['files']} 个；有效行 {rows['valid']} 条"
+            f"扫描文件: {report['files']} 个（不可读 {rows['unreadable_files']} 个）；"
+            f"有效行 {rows['valid']} 条"
             f"（坏行 {rows['bad_lines']}，重复行 {rows['duplicate_rows']}，"
             f"verdict 非 bool 跳过 {rows['skipped_non_bool_verdict']}）"
         ),
@@ -336,21 +365,23 @@ def format_report(report: dict[str, Any]) -> str:
             "无法给出推荐阈值：正样本不足或目标 TPR 不可达（需要更多 SAME 真值）。"
         )
     else:
+        config_metrics = recommended["config_metrics"]
         lines.append(
             "推荐阈值（TPR ≥ "
             f"{recommended['target_tpr']:.3%} 约束下取最高，安全下限）: "
-            f"{recommended['threshold']:.4f}"
+            f"{recommended['config_value']:.4f}（可直接抄进配置；"
+            f"精确下限 {recommended['threshold']:.6g}）"
         )
         lines.append(
-            f"  实际 TPR={_fmt(recommended['tpr'])}"
-            f"（SAME 放行 {recommended['tp']}/{samples['same_true']}）；"
-            f"FPR={_fmt(recommended['fpr'])}；"
-            f"精确率={_fmt(recommended['precision'])}；"
-            f"放行占比={_fmt(recommended['pass_rate'])}"
+            f"  抄写值实际 TPR={_fmt(config_metrics['tpr'])}"
+            f"（SAME 放行 {config_metrics['tp']}/{samples['same_true']}）；"
+            f"FPR={_fmt(config_metrics['fpr'])}；"
+            f"精确率={_fmt(config_metrics['precision'])}；"
+            f"放行占比={_fmt(config_metrics['pass_rate'])}"
         )
         lines.append("三档目标对照: " + "；".join(
             f"TPR≥{item['target_tpr']:.3%} → 阈值 "
-            + ("—" if item["threshold"] is None else f"{item['threshold']:.4f}")
+            + ("—" if item["config_value"] is None else f"{item['config_value']:.4f}")
             for item in report["alternatives"]
         ))
     lines.append("")
@@ -435,7 +466,8 @@ def main(argv: list[str] | None = None) -> int:
     n_neg = len(rows) - n_pos
     if not rows or n_pos == 0 or n_neg == 0:
         print(
-            f"错误：无有效真值（有效行 {len(rows)}：SAME {n_pos} / DIFF {n_neg}）——"
+            f"错误：无有效真值（有效行 {len(rows)}：SAME {n_pos} / DIFF {n_neg}；"
+            f"不可读文件 {rows_info['unreadable_files']} 个）——"
             "ROC 需要正负样本各至少 1 条；verdict 非 bool 的行是「判定未知」，不计入",
             file=sys.stderr,
         )

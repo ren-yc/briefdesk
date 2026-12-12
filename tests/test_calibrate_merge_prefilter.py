@@ -100,6 +100,31 @@ def test_select_threshold_handles_empty_positives() -> None:
     assert select_threshold([], [0.5], 0.995) is None
 
 
+def test_select_threshold_never_below_target() -> None:
+    """无取整容差：目标 × 样本数在整数边界附近时也不能少放行（TPR 严格达标）。"""
+    import math
+
+    for n in (3, 7, 200):
+        positives = [i / n for i in range(n)]
+        for target in (0.5, 0.9, 0.995, 1.0, math.nextafter(0.995, 1.0)):
+            chosen = select_threshold(positives, [0.0], target)
+            assert chosen is not None
+            assert chosen["tpr"] >= target
+
+
+def test_select_threshold_config_value_rounds_down() -> None:
+    """抄进配置的四位小数值必须向下取整：向上舍入会让 TPR 跌破目标。"""
+    positives = [0.60006, 0.9, 0.95]
+    negatives = [0.1, 0.2]
+    chosen = select_threshold(positives, negatives, 1.0)
+    assert chosen is not None
+    # 精确安全下限带多位小数；四舍五入成 0.6001 会漏掉一条真阳性
+    assert chosen["threshold"] == pytest.approx(0.60006)
+    assert chosen["config_value"] == pytest.approx(0.6)
+    assert chosen["config_metrics"]["tp"] == 3
+    assert chosen["config_metrics"]["tpr"] >= 1.0
+
+
 # ── 读取：去重 / 忽略非法真值 ──
 
 
@@ -135,6 +160,18 @@ def test_load_truth_rows_ignores_non_bool_verdict(tmp_path: Path) -> None:
     info = load_truth_rows([path])
     assert len(info["rows"]) == 1
     assert info["skipped_non_bool_verdict"] == 3
+
+
+def test_load_truth_rows_skips_unreadable_file(tmp_path: Path) -> None:
+    # 坏编码整份文件不可读：计入 unreadable_files 并跳过，不让它拖垮其它日期
+    bad = tmp_path / "cosine_truth-20260101.jsonl"
+    bad.write_bytes(b"\xff\xfe not utf-8")
+    good = _write_truth(
+        tmp_path, [_row(1, 0.9, True)], name="cosine_truth-20260102.jsonl"
+    )
+    info = load_truth_rows([bad, good])
+    assert info["unreadable_files"] == 1
+    assert len(info["rows"]) == 1
 
 
 def test_load_truth_rows_counts_bad_lines(tmp_path: Path) -> None:
@@ -244,6 +281,9 @@ def test_main_json_recommendation_satisfies_tpr(
     recommended = report["recommended"]
     assert recommended is not None
     assert recommended["tpr"] >= 0.995
+    # 抄写值向下取整且仍满足目标（配置里只能填十进制短小数）
+    assert recommended["config_value"] <= recommended["threshold"]
+    assert recommended["config_metrics"]["tpr"] >= 0.995
     # JSON 里的替代目标三档齐全
     assert [item["target_tpr"] for item in report["alternatives"]] == [
         0.99,

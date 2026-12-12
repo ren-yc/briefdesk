@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -529,3 +530,265 @@ def test_merge_manual_cases_counts() -> None:
     assert [case["id"] for case in merged] == ["a", "b", "c"]
     assert (added, updated, unchanged) == (1, 1, 1)
     assert merged[0]["note"] == "更新"
+
+
+# ── 写入安全：目标覆盖 / 符号链接 / 目录嵌套 ──
+
+
+def test_review_sheet_cannot_overwrite_source(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cases = tmp_path / "cases"
+    source = _write_fromweb(cases, "classify", [_classify_case()])
+    before = _sha256(source)
+    code = main(["--cases-dir", str(cases), "--review-sheet", str(source)])
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "候选目录" in err
+    # 源文件字节不变（没有被截断成 Markdown）
+    assert _sha256(source) == before
+
+
+def test_review_sheet_inside_cases_dir_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])
+    target = cases / "review.md"
+    code = main(["--cases-dir", str(cases), "--review-sheet", str(target)])
+    assert code == 2
+    assert "候选目录" in capsys.readouterr().err
+    assert not target.exists()
+
+
+def test_manual_dir_same_as_cases_dir_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])
+    ids = _ids_file(tmp_path, ["case-cls-1"])
+    code = main(
+        [
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(cases),
+            "--approve",
+            str(ids),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "重合或嵌套" in err
+    assert {path.name for path in cases.iterdir()} == {"classify.fromweb.json"}
+
+
+def test_symlink_manual_target_rejected(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])
+    manual_dir = tmp_path / "manual"
+    manual_dir.mkdir()
+    target = manual_dir / "classify.json"
+    outside = tmp_path / "outside.json"
+    try:
+        os.symlink(outside, target)
+    except (OSError, NotImplementedError):  # pragma: no cover — 权限受限平台
+        pytest.skip("当前平台不允许创建符号链接")
+    code = main(
+        [
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+            "--approve",
+            str(_ids_file(tmp_path, ["case-cls-1"])),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "符号链接" in err
+    assert not outside.exists()
+
+
+def test_symlink_guard_detects_link_without_privilege(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """符号链接保护不依赖建链权限：用桩让目标被判为链接，验证拒绝分支生效。"""
+    from pathlib import Path as PathType
+
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])
+    manual_dir = tmp_path / "manual"
+    target = manual_dir / "classify.json"
+    monkeypatch.setattr(PathType, "is_symlink", lambda self: self == target)
+    code = main(
+        [
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+            "--approve",
+            str(_ids_file(tmp_path, ["case-cls-1"])),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "符号链接" in err
+    assert not target.exists()
+
+
+# ── 既有核对集校验 ──
+
+
+def _write_manual_payload(manual_dir: Path, feature: str, cases: list[Any]) -> Path:
+    manual_dir.mkdir(parents=True, exist_ok=True)
+    path = manual_dir / f"{feature}.json"
+    path.write_text(
+        json.dumps({"feature": feature, "cases": cases}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_existing_manual_duplicate_ids_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])
+    manual_dir = tmp_path / "manual"
+    legacy = manual_dir / "classify.json"
+    _write_manual_payload(
+        manual_dir, "classify", [_classify_case("case-old"), _classify_case("case-old")]
+    )
+    before = _sha256(legacy)
+    code = main(
+        [
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+            "--approve",
+            str(_ids_file(tmp_path, ["case-cls-1"])),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "重复 id" in err
+    assert _sha256(legacy) == before
+
+
+def test_existing_manual_invalid_case_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])
+    manual_dir = tmp_path / "manual"
+    broken = _classify_case("case-broken")
+    broken["messages"] = []  # 非法：ClassifyCase 要求至少一条消息
+    legacy = _write_manual_payload(manual_dir, "classify", [broken])
+    before = _sha256(legacy)
+    code = main(
+        [
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+            "--approve",
+            str(_ids_file(tmp_path, ["case-cls-1"])),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "校验失败" in err
+    assert _sha256(legacy) == before
+
+
+# ── 批量一致性 ──
+
+
+def test_batch_write_failure_rolls_back(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.mark_benchmark_manual as module
+
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])
+    _write_fromweb(cases, "dedup", [_dedup_case()])
+    manual_dir = tmp_path / "manual"
+    ids = _ids_file(tmp_path, ["case-cls-1", "case-dd-1"])
+    real_replace = os.replace
+    calls = {"count": 0}
+
+    def flaky_replace(src: os.PathLike[str], dst: os.PathLike[str]) -> None:
+        calls["count"] += 1
+        if calls["count"] == 2:  # 第二个目标替换失败：模拟磁盘故障
+            raise OSError("模拟磁盘故障")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(module.os, "replace", flaky_replace)
+    code = main(
+        [
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+            "--approve",
+            str(ids),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "回滚" in err
+    # 第一个已替换的目标被回滚，不留「写了一半」的人工核对集/审计
+    assert not (manual_dir / "classify.json").exists()
+    assert not (manual_dir / "dedup.json").exists()
+    assert not (manual_dir / "annotations.log").exists()
+
+
+# ── dry-run 内容 ──
+
+
+def test_dry_run_prints_content_and_rejects_review_sheet(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])
+    manual_dir = tmp_path / "manual"
+    code = main(
+        [
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+            "--approve",
+            str(_ids_file(tmp_path, ["case-cls-1"])),
+            "--dry-run",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    # 预演必须给出待写入内容与目标，而不是只有计数
+    assert "id=case-cls-1" in out
+    assert "周六下午3点团购水果" in out
+    assert "将追加 audit 记录" in out
+    assert not manual_dir.exists()
+
+    review = tmp_path / "review.md"
+    code = main(
+        [
+            "--cases-dir",
+            str(cases),
+            "--dry-run",
+            "--review-sheet",
+            str(review),
+        ]
+    )
+    assert code == 2
+    assert "不能与 --review-sheet" in capsys.readouterr().err
+    assert not review.exists()
