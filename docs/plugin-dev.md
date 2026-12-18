@@ -102,7 +102,7 @@ StagePlugin 参与消息处理管道，管道骨架 `briefdesk/pipeline.py` 按�
 
 - **锁纪律**：管道分两套相位。**前段相**（enrich/classify 的 `run`）在 `storage_lock` 外执行，网络调用是这两个槽位的正常工作；**存储相**（dedup/post_insert 的 `run` 与入口 raw 落库）在 `storage_lock` 内执行——单连接 + 隐式事务下，锁外的 commit 会把锁内未完成的多步写提前提交。
 - **重活放 `before_run`**：存储相插件的网络调用与重活放 `before_run`（仅 dedup/post_insert 两个槽位被管道探测）。
-- **锁内唯一允许的网络调用是判官类 chat**（dedup 判票/strong、merge 判官/标题）：判定与入库有批内顺序依赖（先行消息入库后后续判定要能看到），不能移出锁；以 `_JUDGE_TIMEOUT`（45s）单请求超时约束最坏持锁时间。
+- **锁内唯一允许的网络调用是判官类 chat**（dedup 判票/strong、merge 判官）：判定与入库有批内顺序依赖（先行消息入库后后续判定要能看到），不能移出锁；以 `_JUDGE_TIMEOUT`（45s）单请求超时约束最坏持锁时间。合并重拟标题在生成通道激活时改由 `merge.after_run` 锁外执行，未激活时仍走锁内旧路径。
 - **早退语义**：`process_all_batches` 在「无启用类别 / classify 或 dedup 阶段缺失 / 分类全失败」时返回 False——整批不标记 processed，回填窗口内自动重试；阶段插件不得自行标记 processed 之外的行。
 - **可选依赖**：rapidocr/onnxruntime 这类可选运行时依赖应在 `setup` 里延迟导入，缺失时抛 `PluginDisabledError`（禁用本插件，不影响其余功能）。
 

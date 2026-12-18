@@ -139,7 +139,7 @@ weflow-server :5033        WeFlow(legacy) :5031        qqflow-server :5032
 - **`briefdesk/plugins/classify/plugin.py`** — `ClassifyPlugin`（显式实现 StagePlugin，slot=classify）：run 调引擎 `classify_batch` 并把 `ClassifyOutcome` 写入 `batch.outcomes`。
 - **`briefdesk/plugins/dedup/plugin.py`** — `DedupPlugin`（显式实现 StagePlugin，slot=dedup）：setup 构造 `DedupEngine` + **预热去重缓存**（HTTP 服务启动前、源监听启动前），注册为 `ctx.dedup` 服务端口并订阅 `EVENT_ITEMS_DELETED` 与 `EVENT_ITEMS_PURGED`（同步处理器，发布方持锁时保持原子）。
   - `before_run`（锁外）行规划 + 批内预嵌入，`run`（锁内）判重/入库/缓存，`after_run`（批尾）向量落库——内部自持 `storage_lock` 过滤已删条目后再 upsert。
-- **`briefdesk/plugins/merge/plugin.py`** — `MergePlugin`（实现 StagePlugin，slot=post_insert，依赖 dedup）：锁内 AI 合并判定与卡片更新。[详见下文](#briefdeskpluginsmergepluginpy)
+- **`briefdesk/plugins/merge/plugin.py`** — `MergePlugin`（实现 StagePlugin，slot=post_insert，依赖 dedup）：锁内 AI 合并判定与卡片更新；生成通道激活时 after_run 锁外补写合并标题。[详见下文](#briefdeskpluginsmergepluginpy)
 - **`briefdesk/plugin/__init__.py`** — 插件框架包（核心侧）：导出协议与 PluginManager。实现层在 `briefdesk/plugins/`。
 - **`briefdesk/plugin/base.py`** — 插件最小契约：`Plugin` Protocol（name/version/dependencies + setup/activate/teardown 生命周期）、`PluginContext`（核心注入给插件的服务端口集合，见下「插件框架」）。
   - 异常 `PluginError`（致命）/`PluginDisabledError`（自禁用，非致命）。内置插件类显式继承对应能力协议（mypy 强制实现完整性；第三方插件亦可鸭子实现，manager 只做结构校验）。
@@ -322,7 +322,7 @@ Two normalization paths: `normalize_sse` and `normalize_rest` both produce **lis
 
 去重阶段的重复与新增两条标记路径都传入富化后的 `msg.content`，不以分类摘要或空串代替正文。新增路径经 `insert_item_with_marker` 在同一原子事务内写卡片、标记与档案，成功后才更新缓存与 `batch.inserted`；档案失败或取消不能留下无法进入缓存的卡片，重试可完整写入。判重仍单独标记，其它调用方的 `insert_item` 仍自行提交。回归：`test_dedup_marking_archives_enriched_content`、`test_new_card_archive_failure_rolls_back_and_retries`、`test_insert_item_with_marker_commits_once_and_keeps_real_id`。
 
-`process_all_batches()` — 管道**骨架**（不 import 任何 AI/OCR 实现）：入口对每条消息统一盖章 `msg.source = client.name`（源身份单一权威点）→ **统一过滤（自己发送（`IGNORE_SELF`，`msg.is_self` 由各源 normalize 盖章）→ 纯占位符图片（enrich 槽位为空即 OCR 未启用时，`image_urls` 非空且 content 为纯附件占位符的消息直接屏蔽——`PLACEHOLDER_ONLY_RE`（单源定义于 masking）整条仅由方括号片段构成，`[图片][图片]` 等多片段拼接同样命中；不标记 processed（⚠️ 但不落 raw、钉窗看不到、水位照常推进——重新启用 OCR 并不会自动重拉，需重新停用/启用会话清水位或 `BACKFILL_HOURS=-1` 全量回填才能找回）；图片+文字混合消息不受影响；vision 开启而 enrich 槽为空时置 `vision_without_ocr` 公告——announce 幂等防刷屏）→ 启用会话（空启用集 → 全滤——upsert_session 默认 enabled=0，全新安装/全部停用即常态空集，保持原监听器语义）→ 已处理，替代源内查重）→ raw_messages 批量落库（OCR 前原文，单事务；富化正文另存档案，不覆写 raw）** → 切批 → 批间并行跑 enrich → classify 槽位（批内串行：先 enrich 后 classify；批与批之间经 `asyncio.create_task` + `as_completed` 并发，锁外）→ 串行（`_storage_lock` 内）：dedup 槽位（判重/入库/缓存，processed 标记与档案同事务写入）→ 跳过标记（未选中且非失败的消息标记 processed 并保存富化正文档案，含“无分类结果全批标记”路径；回归：`test_skip_outcome_archives_enriched_content`）→ post_insert 槽位（会话内同话题合并）→ 批尾 dedup after_run（向量落库，内部自持 storage_lock）→ 计数/状态/实时通知。
+`process_all_batches()` — 管道**骨架**（不 import 任何 AI/OCR 实现）：入口对每条消息统一盖章 `msg.source = client.name`（源身份单一权威点）→ **统一过滤（自己发送（`IGNORE_SELF`，`msg.is_self` 由各源 normalize 盖章）→ 纯占位符图片（enrich 槽位为空即 OCR 未启用时，`image_urls` 非空且 content 为纯附件占位符的消息直接屏蔽——`PLACEHOLDER_ONLY_RE`（单源定义于 masking）整条仅由方括号片段构成，`[图片][图片]` 等多片段拼接同样命中；不标记 processed（⚠️ 但不落 raw、钉窗看不到、水位照常推进——重新启用 OCR 并不会自动重拉，需重新停用/启用会话清水位或 `BACKFILL_HOURS=-1` 全量回填才能找回）；图片+文字混合消息不受影响；vision 开启而 enrich 槽为空时置 `vision_without_ocr` 公告——announce 幂等防刷屏）→ 启用会话（空启用集 → 全滤——upsert_session 默认 enabled=0，全新安装/全部停用即常态空集，保持原监听器语义）→ 已处理，替代源内查重）→ raw_messages 批量落库（OCR 前原文，单事务；富化正文另存档案，不覆写 raw）** → 切批 → 批间并行跑 enrich → classify 槽位（批内串行：先 enrich 后 classify；批与批之间经 `asyncio.create_task` + `as_completed` 并发，锁外）→ 串行（`_storage_lock` 内）：dedup 槽位（判重/入库/缓存，processed 标记与档案同事务写入）→ 跳过标记（未选中且非失败的消息标记 processed 并保存富化正文档案，含“无分类结果全批标记”路径；回归：`test_skip_outcome_archives_enriched_content`）→ post_insert 槽位（会话内同话题合并）→ 批尾 dedup/merge after_run（dedup 向量落库内部自持 storage_lock；merge 补嵌，生成通道激活时标题锁外补写）→ 计数/状态/实时通知。
 
 零产出（全部失败）不刷新 lastSync 且 `process_all_batches` 返回 False——poll_cycle 据此跳过水位推进（实时路径忽略返回值）；零产出语义以「返回值 False ⇒ 调用方跳过水位推进」表达。被滤自消息不标记 processed（可恢复路径同纯占位符图片：重新停用/启用会话或全量回填，非自动重拉）。**benchmark 暂停门闸**：`set_processing_paused(paused)` 置位后本函数顶部直接返回 False（批次保留待回填，不触 DB/AI），benchmark 插件 Web/CLI 共用（见 `plugins/benchmark/` 行）。阶段实现见 `briefdesk/plugins/{ocr,classify,dedup,merge}/`。
 
@@ -569,7 +569,7 @@ REST 历史回填（**按会话窗口**：`window_start_by_session` 提供各会
 
 #### briefdesk/plugins/merge/plugin.py
 
-`MergePlugin`（显式实现 StagePlugin，slot=post_insert，依赖 dedup）：run（锁内）把 `batch.inserted` 新卡与同会话近期未核实卡经 AI 判官合并（折入最早头卡、多时间点集合化、重拟标题、保留片段 raw 行、已设提醒卡不参与）；**余弦预筛门**：`MERGE_PREFILTER_THRESHOLD` ≥ 0 且候选对两侧向量齐备时，余弦低于阈值的候选直接判不合并不经 AI（判官减负；被拦候选记遥测 `merge.prefilter_skip`，按消息源分维度；默认 -1 关闭——门限须由余弦-真值记录的 ROC 标定产生，benchmark merge 指标不降是开启前提；未启用嵌入/向量缺失时整门跳过，照常判官）；判官返回后旁路记录余弦-真值（`_candidate_cosine` 单点计算，预筛门与标定记录共用；仅记录预筛放行的候选——被门挡下的候选没有判定真值）；去重缓存同步走 `ctx.dedup` 服务端口；after_run（锁外，本插件不取存储锁）对存活卡补嵌回归余弦候选集（`is_embedding_enabled` 门控，嵌入禁用时静默跳过）。
+`MergePlugin`（显式实现 StagePlugin，slot=post_insert，依赖 dedup）：run（锁内）把 `batch.inserted` 新卡与同会话近期未核实卡经 AI 判官合并（折入最早头卡、多时间点集合化、保留片段 raw 行、已设提醒卡不参与）；**余弦预筛门**：`MERGE_PREFILTER_THRESHOLD` ≥ 0 且候选对两侧向量齐备时，余弦低于阈值的候选直接判不合并不经 AI（判官减负；被拦候选记遥测 `merge.prefilter_skip`，按消息源分维度；默认 -1 关闭——门限须由余弦-真值记录的 ROC 标定产生，benchmark merge 指标不降是开启前提；未启用嵌入/向量缺失时整门跳过，照常判官）；判官返回后旁路记录余弦-真值（`_candidate_cosine` 单点计算，预筛门与标定记录共用；仅记录预筛放行的候选——被门挡下的候选没有判定真值）；去重缓存同步走 `ctx.dedup` 服务端口；生成通道激活时 run 只登记 `PendingTitleRewrite`，after_run 锁外取标题 → 持 `storage_lock` 单语句改 title → 按最终 title+quote 补嵌 → `add_to_cache` 全字段覆盖（见「合并重拟标题的锁外补写」）；未激活时 run 内即时重拟，after_run 只做原有的存活卡补嵌（`is_embedding_enabled` 门控，嵌入禁用时静默跳过）。
 
 合并继承 `article_url`（存活卡优先、缺失则继承被吸收卡——文章拆条同话题多卡合并后原文链接不从卡片上消失）；合并纯函数（`_merge_quote`/`_merge_key_info`/`_merge_time_points` 等）在 `plugins/merge/engine.py`。
 
@@ -816,7 +816,7 @@ All via `.env` file, with an additional UI-staged overlay layer (see 「配置�
 - **客户端复用**：生效端点与 Key 都等于主通道（含「只换模型」）时走 `get_ai_client`；只有真正不同的地址/Key 才进备用缓存。
 - **快照**：设置页 `GET /api/settings/env` 的 `aiChannels` 展示生效模型、去掉凭据与 query 的端点、JSON/effort、预算与继承状态（不含 Key，核心侧纯数据解析见 `briefdesk/ai_roles.py`）；基准报告用另一份更严的脱敏快照（只有供应商枚举，无 URL/host/port）。
 - **基准父子进程**：父进程把每个角色的 model/base/json/effort/并发冻结成生效档案（`BRIEFDESK_BENCH_AI_PROFILE`，JSON、不含 Key），连同十个非密钥覆盖键下传；子进程加载 Settings 后先应用档案再解析请求，空串无法表达的「未设置 vs 显式继承」因此不会让父子跑出不同峰值。
-- **已知边界**：两级预算只覆盖单个 Python 进程——服务进程、benchmark 子进程与外部本地模型服务互不共享许可，生成通道的 1 不证明主机显存最坏驻留；标题生成仍在存储锁内执行（见「设计要点与陷阱」）。
+- **已知边界**：两级预算只覆盖单个 Python 进程——服务进程、benchmark 子进程与外部本地模型服务互不共享许可，生成通道的 1 不证明主机显存最坏驻留；生成通道激活时标题重拟已移出存储锁（见「合并重拟标题的锁外补写」）。
 
 ### 去重与嵌入
 
@@ -1055,7 +1055,7 @@ All via `.env` file, with an additional UI-staged overlay layer (see 「配置�
 
 - 批分类并行（`asyncio.create_task` + `as_completed`，一批一个 task，enrich+classify 阶段）；DB 写在管道骨架的 `_storage_lock` 内串行（dedup 阶段 + 跳过标记 + merge 阶段合成一个原子段）。
 - server 写路径共用同一把锁（类别 CRUD 全端点、api_verify、batch 非 delete 分支、sessions toggle），见「核心模块」server 行。
-- **锁内判官的耗时有界**：dedup 判票/strong、merge 判官/标题均传 `max_retries=0`（关掉 SDK 默认 2 次重试）且 `timeout` 同时约束信号量排队与请求本身，单次判官最坏锁内持有 ≈ 2×45s。
+- **锁内判官的耗时有界**：dedup 判票/strong 与 merge 判官均传 `max_retries=0`（关掉 SDK 默认 2 次重试）且 `timeout` 同时约束信号量排队与请求本身，单次判官最坏锁内持有 ≈ 2×45s；`summarize_title` 在生成通道未激活的锁内旧路径也传 `max_retries=0`。
 - 启用会话过滤、已处理过滤与 raw_messages 落库统一在 pipeline 入口（`process_all_batches`）完成，每批实时查询（无缓存）；`RealtimeListener.invalidate_session_cache()` 保留为 no-op 兼容调用。
 - `SourceRuntime.refresh_sessions()` 返回 `list[SessionInfo]` 由应用层（main 的 `_refresh_all`）统一写库；`fetch_history(enabled_sessions)` 的启用会话由 `poll_cycle` 查询传入（源不触碰 DB）。回归位置：`tests/test_pipeline.py` 的 `TestRawInsertHoldsStorageLock`。
 
@@ -1069,13 +1069,15 @@ All via `.env` file, with an additional UI-staged overlay layer (see 「配置�
 - **失败必须还许可**：二级超时/取消、SDK 异常都走 `finally`；取消继续向上抛，不吞成成功。回归位置：`tests/test_ai_channel_budget.py` 的 `TestFailureReleases` 与 `TestAcquisitionOrder`；发送边界回归见 `tests/test_ai_client.py` 的 `TestChatSemaphoreWait`。
 - **预算边界**：这些许可只在当前 Python 进程内生效，不跨服务进程/基准子进程/外部模型服务；`AI_MAX_CONCURRENCY` 是全局总量，角色层只是在其之下再加一道上限。
 
-### 标题生成仍在存储锁内
+### 合并重拟标题的锁外补写
 
-结论：生成通道只解决「模型/预算解耦」，没有把标题生成搬出 merge 的存储锁。
+结论：生成通道激活时，merge 的标题重拟在 `after_run` 锁外完成——锁外取标题、持 `storage_lock` 单语句改 title、按最终 title+quote 补嵌、全字段覆盖缓存；未配置生成通道时保持原锁内路径。
 
-- **现状**：`merge` 阶段在存储锁内完成合并判定与标题重拟，再与卡片更新一起提交；`summarize_title` 已接 `role=gen`，但慢生成仍会占用锁。
-- **为什么不能顺手搬**：把生成移出锁需要「标题生成 → 短锁 UPDATE → 最终文本补嵌与缓存更新」的一致性方案；当前 `after_run` 只补嵌入，不能宣称慢生成已移出锁。
-- **可回滚方式**：清掉角色配置即回到「只有主通道」，重启后两级缓存自然重建；不要以放宽 `timeout` 或去掉 `max_retries=0` 的方式临时规避锁内耗时。
+- **激活门控**：`ai_roles.resolve_role(config, ai_ports.ROLE_GEN).active` 为真才把标题待办交给 `after_run`（`BatchContext.title_rewrite_queue`）；没配任何 `AI_GEN_*` 时 `merge.run` 仍即时调用 `summarize_title`，行为逐字不变。
+- **固定顺序**：`after_run` 先锁外 `summarize_title`，再持 `storage_lock` 调 `update_item_title`（单语句 UPDATE，WHERE 同时核对 title、key_info、source_quote、image_urls 与 is_verified=0 的整行快照，防并发合并、忽略或核实后用旧标题覆盖新内容）→ 锁内 `invalidate_negcache` 与 `add_to_cache`（最终标题）→ 按最终 title+quote `embed_texts` → `add_to_cache` 全字段覆盖带向量。`summarize_title` 返回 None 保持旧标题并照常补嵌；快照不匹配或条目已删则跳过，不复活。
+- **为什么**：存储锁内不得等待慢生成；存储锁只保留判官 chat 的原有有界网络调用。
+- **回滚**：清掉生成通道配置即回到锁内旧路径；不要以放宽 `timeout` 或去掉 `max_retries=0` 的方式规避锁内耗时。
+- **回归**：`tests/test_pipeline.py` 的 `test_gen_channel_active_defers_title_to_after_run`、`test_gen_channel_inactive_rewrites_title_in_run`、`test_after_run_title_rewrite_is_under_lock_and_feeds_final_title_to_embedding`、`test_after_run_title_none_keeps_old_title`、`test_after_run_title_stale_snapshot_does_not_override`、`test_after_run_title_rewrite_skips_deleted_item`、`test_after_run_title_rewrite_deleted_during_summary_not_resurrected`、`test_after_run_title_rewrite_without_dedup_service`；`tests/test_db.py` 的 `test_update_item_title_is_single_statement_and_snapshot_guarded`。
 
 ### 图片与 OCR
 

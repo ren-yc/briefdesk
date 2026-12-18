@@ -85,7 +85,7 @@ class StagePlugin(Plugin, Protocol):
     post_insert 槽）可额外实现 before_run（锁外：预嵌入等网络调用）与
     after_run（收尾钩子：批量落库等）。骨架在锁外调用 after_run，阶段若需
     与删除路径串行化须自行取 storage_lock——dedup 取锁过滤已删条目，merge
-    不取锁；骨架对两槽统一 getattr 探测可选钩子。
+    仅在生成通道激活后的标题落地时取锁；骨架对两槽统一 getattr 探测可选钩子。
     """
 
     slot: str  # "enrich" | "classify" | "dedup" | "post_insert"

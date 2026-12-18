@@ -1881,6 +1881,70 @@ async def update_item_merged(
         )
 
 
+async def update_item_title(
+    item_id: str,
+    title: str,
+    *,
+    expected_title: str | None = None,
+    expected_key_info: str | None = None,
+    expected_source_quote: str | None = None,
+    expected_image_urls: str | None = None,
+) -> bool:
+    """锁外重拟标题落地的单语句 UPDATE；返回是否命中卡片。
+
+    调用方须持 storage_lock：与 update_item_merged 等写路径串行，并在更新
+    成功后立即失效该条目的负缓存。只改 title，不碰 content_hash 或
+    item_embeddings——最终 title+quote 的向量由调用方重新补嵌。
+
+    快照条件（逐项可选）在同一语句里核对：title / key_info / source_quote /
+    image_urls 必须仍等于待办时的值，且 is_verified = 0（期间被并发合并、
+    忽略或核实的行不写）。中间没有比较-再更新窗口。
+    """
+    where = ["id = ?", "is_verified = 0"]
+    params: list[Any] = [title, item_id]
+    if expected_title is not None:
+        where.append("title = ?")
+        params.append(expected_title)
+    if expected_key_info is not None:
+        where.append("COALESCE(key_info, '') = ?")
+        params.append(expected_key_info)
+    if expected_source_quote is not None:
+        where.append("source_quote = ?")
+        params.append(expected_source_quote)
+    if expected_image_urls is not None:
+        where.append("COALESCE(image_urls, '') = ?")
+        params.append(expected_image_urls)
+    sql = f"UPDATE items SET title = ? WHERE {' AND '.join(where)}"
+    db = await get_db()
+    async with _cursor(db, sql, params) as cursor:
+        changed = cursor.rowcount > 0
+    await db.commit()
+    return changed
+
+
+async def get_item_title_snapshot(
+    item_id: str,
+) -> tuple[str, str, str, str, int] | None:
+    """重拟标题所依赖的整行快照：title、key_info、source_quote、image_urls、is_verified。"""
+    db = await get_db()
+    row = await _fetchone(
+        db,
+        "SELECT title, COALESCE(key_info, '') AS key_info, source_quote, "
+        "COALESCE(image_urls, '') AS image_urls, is_verified "
+        "FROM items WHERE id = ?",
+        (item_id,),
+    )
+    if row is None:
+        return None
+    return (
+        row["title"],
+        row["key_info"],
+        row["source_quote"],
+        row["image_urls"],
+        row["is_verified"],
+    )
+
+
 # ── 提醒 / 日历 / 主体时间线 ──
 
 

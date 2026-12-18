@@ -298,7 +298,7 @@ class TitleRegenerationTest(unittest.TestCase):
 
 class TestSummarizeTitle:
     async def test_title_disables_sdk_retry(self):
-        """标题重拟同样在锁内执行：SDK 重试必须关。"""
+        """标题重拟在未激活生成通道的锁内旧路径也执行：SDK 重试必须关。"""
         chat_mock = AsyncMock(
             return_value=_resp('{"task":"title","data":{"title":"新标题"}}')
         )

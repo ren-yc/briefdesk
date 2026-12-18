@@ -3,8 +3,9 @@
 run（存储锁内，由骨架持有锁）：新卡（batch.inserted）与 DB 中同会话
 同类别、msg_time 窗口内的未核实卡经 AI 判官逐对判定，同一话题折入
 最早头卡（key_info/quote/图片并集去重；多时间点集合化合并）；晚卡
-delete_items(keep_raw_messages=True) 删除、合并后重拟标题；去重缓存
-同步走 ctx.dedup 服务端口（dedup 插件未启用时跳过）。
+delete_items(keep_raw_messages=True) 删除；重拟标题在生成通道未激活时
+于 run 内即时执行，激活时由 after_run 锁外补写（写 title 时短暂持
+storage_lock）；去重缓存同步走 ctx.dedup 服务端口（dedup 插件未启用时跳过）。
 候选来自 DB 查询而非当前批次，实时批=1 与回填批都能跨批合并。
 """
 
@@ -12,9 +13,14 @@ import json
 import logging
 from typing import Any
 
-from briefdesk import ai_ports, telemetry
+from briefdesk import ai_ports, ai_roles, telemetry
 from briefdesk.config import config
-from briefdesk.db import delete_items, get_merge_candidates, update_item_merged
+from briefdesk.db import (
+    delete_items,
+    get_merge_candidates,
+    update_item_merged,
+    update_item_title,
+)
 from briefdesk.masking import normalize_subject
 from briefdesk.plugin.base import PluginContext, StagePlugin
 from briefdesk.plugins.merge.engine import (
@@ -26,7 +32,13 @@ from briefdesk.plugins.merge.engine import (
     judge_merge,
     summarize_title,
 )
-from briefdesk.types import BatchContext, MergeCard, MergeCheck, MergeTitleCheck
+from briefdesk.types import (
+    BatchContext,
+    MergeCard,
+    MergeCheck,
+    MergeTitleCheck,
+    PendingTitleRewrite,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +127,9 @@ class MergePlugin(StagePlugin):
         if config.merge_window_minutes <= 0 or not batch.inserted:
             return
         merged = 0
+        # 生成通道已激活才把重拟标题推迟到 after_run 锁外完成（慢生成不占
+        # 存储锁）；未配置时保持旧路径：run 内即时重拟、结果直接写库。
+        defer_title = ai_roles.resolve_role(config, ai_ports.ROLE_GEN).active
         window_seconds = config.merge_window_minutes * 60
         for row in batch.inserted:
             candidates = await get_merge_candidates(
@@ -296,10 +311,12 @@ class MergePlugin(StagePlugin):
                 )
                 merged_msg_time = min(survive["msg_time"], absorb["msg_time"])
                 # 合并后重拟标题：卡片内容已变，头句未必概括合并后的完整话题；
-                # 重拟失败（None）保守回退原标题
-                merged_title = await summarize_title(
-                    merged_title, merged_key, merged_quote, source=row.msg.source
-                ) or merged_title
+                # 重拟失败（None）保守回退原标题。生成通道已激活时推迟到
+                # after_run 锁外补写，未激活时保持旧路径（锁内即时调用）。
+                if not defer_title:
+                    merged_title = await summarize_title(
+                        merged_title, merged_key, merged_quote, source=row.msg.source
+                    ) or merged_title
                 # 重拟标题观察记录（期望关键词由观察方从 key_info 拆分——来自
                 # 分类阶段而非本判官，可作独立 ground truth）
                 mcheck.title = MergeTitleCheck(
@@ -310,6 +327,10 @@ class MergePlugin(StagePlugin):
                 merged_images = _merge_image_urls(
                     [survive["image_urls"], absorb["image_urls"]]
                 )
+                try:
+                    merged_imgs = json.loads(merged_images) if merged_images else None
+                except json.JSONDecodeError:
+                    merged_imgs = None
                 await update_item_merged(
                     survive["id"],
                     title=merged_title,
@@ -332,10 +353,6 @@ class MergePlugin(StagePlugin):
                 # 重启后由缓存加载补齐
                 if ctx.dedup is not None:
                     ctx.dedup.remove_items([survive["id"], absorb["id"]])
-                    try:
-                        merged_imgs = json.loads(merged_images) if merged_images else None
-                    except json.JSONDecodeError:
-                        merged_imgs = None
                     ctx.dedup.add_to_cache(
                         survive["id"],
                         merged_title,
@@ -349,6 +366,23 @@ class MergePlugin(StagePlugin):
                         (survive["id"], merged_title, merged_quote,
                          merged_imgs, survive["source"])
                     )
+                if defer_title:
+                    job = PendingTitleRewrite(
+                        item_id=survive["id"],
+                        old_title=survive["title"],
+                        key_info=merged_key,
+                        quote=merged_quote,
+                        source=row.msg.source,
+                        image_urls=merged_imgs,
+                    )
+                    # 同一张存活卡在同批内可被多次合并：只留最后一份快照，
+                    # after_run 按最终内容补拟一次。
+                    for i, old_job in enumerate(batch.title_rewrite_queue):
+                        if old_job.item_id == job.item_id:
+                            batch.title_rewrite_queue[i] = job
+                            break
+                    else:
+                        batch.title_rewrite_queue.append(job)
                 logger.info(
                     '会话合并: "%s" ← 吸收 "%s" (%s)',
                     merged_title,
@@ -360,14 +394,84 @@ class MergePlugin(StagePlugin):
         batch.merged = merged
 
     async def after_run(self, batch: BatchContext, ctx: PluginContext) -> None:
-        """锁外：对合并后的存活卡补嵌入（网络调用不得在存储锁内）。
+        """锁外：先补写合并后标题，再对存活卡补嵌入。
 
-        run 的 add_to_cache 未带向量（合并后文本尚未嵌入）；此处补嵌后带
-        向量重新登记，存活卡立即回归余弦候选集，不必等重启重预热。
+        生成通道激活时，run 只把重拟标题登记为待办（不调 AI）；此处锁外
+        调 summarize_title，再持 storage_lock 用单语句 UPDATE 落地标题，
+        随后按最终 title+quote 补嵌并 add_to_cache 全字段覆盖——慢生成
+        不再占用存储锁。未激活生成通道时 title_rewrite_queue 为空，行为
+        与旧路径一致：run 已把标题写好，这里只负责补嵌。
+
         嵌入失败静默——不劣于旧行为（重启后由缓存加载补齐）。
         add_to_cache 幂等更新为全字段覆盖，须带上 run 时登记的完整参数，
         否则图片短路/来源字段会被默认值清空。
         """
+        final_titles: dict[str, str] = {}
+        stale_ids: set[str] = set()
+        title_queue = getattr(batch, "title_rewrite_queue", None) or []
+        title_jobs = {job.item_id: job for job in title_queue}
+        from briefdesk.db import (
+            get_existing_item_ids,
+            get_item_title_snapshot,
+            storage_lock,
+        )
+
+        if title_queue:
+            # 锁外复查存在性；标题生成与补嵌的物理时点都在锁外（网络调用）。
+            existing_titles = await get_existing_item_ids(
+                [job.item_id for job in title_queue]
+            )
+            for job in title_queue:
+                if job.item_id not in existing_titles:
+                    continue
+                # 紧贴网络调用前再确认一次；锁不能跨网络持有，残余窗口是本设计
+                # 的既有边界（写回另有整行快照条件）。
+                if not await get_existing_item_ids([job.item_id]):
+                    continue
+                expected_image_urls = (
+                    json.dumps(job.image_urls) if job.image_urls else ""
+                )
+                new_title = await summarize_title(
+                    job.old_title, job.key_info, job.quote, source=job.source
+                )
+                if new_title is None:
+                    # 生成等待期间被并发合并/忽略/删掉：旧快照不能再补嵌回缓存
+                    if await get_item_title_snapshot(job.item_id) != (
+                        job.old_title,
+                        job.key_info,
+                        job.quote,
+                        expected_image_urls,
+                        0,
+                    ):
+                        stale_ids.add(job.item_id)
+                    continue
+                async with storage_lock:
+                    changed = await update_item_title(
+                        job.item_id,
+                        new_title,
+                        expected_title=job.old_title,
+                        expected_key_info=job.key_info,
+                        expected_source_quote=job.quote,
+                        expected_image_urls=expected_image_urls,
+                    )
+                    if changed and ctx.dedup is not None:
+                        # 旧 DIFFERENT 结论对新标题不再成立；失效必须紧跟
+                        # UPDATE 在锁内完成，不能等锁外的补嵌结束。
+                        ctx.dedup.invalidate_negcache([job.item_id])
+                        ctx.dedup.add_to_cache(
+                            job.item_id,
+                            new_title,
+                            image_urls=job.image_urls,
+                            source=job.source,
+                            source_quote=job.quote,
+                        )
+                if changed:
+                    final_titles[job.item_id] = new_title
+                else:
+                    # 快照已被并发合并改写（或条目刚被删/忽略/核实）：旧标题
+                    # 快照不覆盖新内容，也不再拿过期文本补嵌/回填缓存。
+                    stale_ids.add(job.item_id)
+
         if not batch.reembed_queue or ctx.dedup is None:
             return
         from briefdesk.ai_ports import (  # 延迟：依赖 ai_provider 插件
@@ -381,17 +485,21 @@ class MergePlugin(StagePlugin):
             # 网络请求。此处只拦「嵌入禁用」这一确定无益的场景；嵌入启用但
             # dedup 缓存加载失败（_embed_cache_ok=False）时补嵌仍有价值。
             return
-        from briefdesk.db import get_existing_item_ids
         from briefdesk.plugins.dedup.engine import _embedding_text
 
         # 锁外复查存在性：run 释放存储锁后、本 after_run 嵌入
         # 返回前，用户可能已删除该卡（缓存经 EVENT_ITEMS_DELETED 同步清空）。
         # 若不加过滤，add_to_cache 会走「新建分支」重建幽灵条目，后续相似
         # 消息被判重、标记 processed 却无卡片，静默丢失直到重启。
-        reembed_ids = [item_id for item_id, *_rest in batch.reembed_queue]
+        reembed_ids = [
+            item_id
+            for item_id, *_rest in batch.reembed_queue
+            if item_id not in stale_ids
+        ]
         existing = await get_existing_item_ids(reembed_ids)
         reembed = [
-            entry for entry in batch.reembed_queue if entry[0] in existing
+            entry for entry in batch.reembed_queue
+            if entry[0] in existing and entry[0] not in stale_ids
         ]
         if not reembed:
             return
@@ -399,8 +507,8 @@ class MergePlugin(StagePlugin):
         try:
             vectors = await embed_texts(
                 [
-                    _embedding_text(title, quote)
-                    for _item_id, title, quote, _imgs, _src in reembed
+                    _embedding_text(final_titles.get(item_id, title), quote)
+                    for item_id, title, quote, _imgs, _src in reembed
                 ]
             )
         except Exception:
@@ -416,14 +524,37 @@ class MergePlugin(StagePlugin):
         for (item_id, title, quote, images, source), vec in zip(
             reembed, vectors
         ):
-            ctx.dedup.add_to_cache(
-                item_id,
-                title,
-                embedding=vec,
-                image_urls=images,
-                source=source,
-                source_quote=quote,
-            )
+            target_title = final_titles.get(item_id, title)
+            job = title_jobs.get(item_id)
+            if job is None:
+                ctx.dedup.add_to_cache(
+                    item_id,
+                    target_title,
+                    embedding=vec,
+                    image_urls=images,
+                    source=source,
+                    source_quote=quote,
+                )
+                continue
+            expected_images = json.dumps(job.image_urls) if job.image_urls else ""
+            # 嵌入等待期间再次核对整行快照；删卡或内容变了就丢弃这份过期补嵌。
+            async with storage_lock:
+                if await get_item_title_snapshot(item_id) != (
+                    target_title,
+                    job.key_info,
+                    job.quote,
+                    expected_images,
+                    0,
+                ):
+                    continue
+                ctx.dedup.add_to_cache(
+                    item_id,
+                    target_title,
+                    embedding=vec,
+                    image_urls=images,
+                    source=source,
+                    source_quote=quote,
+                )
 
 
 plugin = MergePlugin()
