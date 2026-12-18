@@ -40,6 +40,14 @@ from briefdesk.types import (
 logger = logging.getLogger(__name__)
 
 
+def _uniform_source(messages: list[InternalMessage]) -> str:
+    """批内消息源一致时返回该来源；混合源返回空串（不猜）。"""
+    source = messages[0].source if messages else ""
+    if any(message.source != source for message in messages):
+        return ""
+    return source
+
+
 # ── 微信群聊二维码有效期提示清洗 ──
 # 群二维码 OCR 常带"该二维码7天内(9月1日前)有效，重新进入将更新"之类提示，
 # 其中日期不是活动/报名时间。不清洗会被 AI 误提取为 end（甚至把纯二维码
@@ -1054,6 +1062,7 @@ async def summarize_results(
             temperature=0.1,
             max_tokens=_SUMMARY_MAX_TOKENS,
             telemetry_kind="summarize.classify",
+            telemetry_source=_uniform_source(messages),
         )
     except Exception as e:  # noqa: BLE001 — 概括失败回退，不中断管道
         # 带原因（不带栈）：上游故障多为 401/额度/超时，异常文本已足够自助排查；
@@ -1271,6 +1280,7 @@ async def _extract_times_core(
             temperature=0.1,
             max_tokens=_TIME_MAX_TOKENS,
             telemetry_kind="classify.sysc",
+            telemetry_source=_uniform_source(messages),
         )
     except Exception as e:  # noqa: BLE001 — 时间提取失败回退，不中断管道
         # 带原因，同 summarize_results：AI 侧故障需要在默认级别可自助定位。
@@ -1518,9 +1528,7 @@ async def _classify_once(
     # sysb 的遥测源维度：生产按源送批（每个源一次 process_all_batches），批内一致，
     # 取首条即可；批内混源属防御分支（切批只按大小、不保证同源），此时留空维度
     # 不猜——把两种源的耗时混进一个源桶比没有维度更误导。
-    batch_source = messages[0].source if messages else ""
-    if any(m.source != batch_source for m in messages):
-        batch_source = ""
+    batch_source = _uniform_source(messages)
 
     async def _request(with_images: bool) -> ChatResponse:
         # vision 路由：有图时 user content 从 str 换成多模态 content parts

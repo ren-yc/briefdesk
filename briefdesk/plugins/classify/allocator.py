@@ -5,7 +5,7 @@
   分布而非规则文本——DEFAULT_CATEGORIES 的 prompt 是规则程序（含互斥排除
   句），余弦不建模否定/前置条件，拿 prompt 当指纹会随启用类别数增长而
   恶化。
-- 分配 = 消息向量对每类原型取 max / mean-of-top-k 余弦，达到该类 p5 分位
+- 分配 = 消息向量对每类原型取 mean-of-top-k 余弦，达到该类 p5 分位
   阈值才接受；多类同时达标取最高分。逐类阈值（而非全局单一值）缓解大类
   先验偏置。
 - recat 覆盖层：recat_log 纠错样本按 category_after 计入新类原型、从原类
@@ -34,8 +34,9 @@ logger = logging.getLogger(__name__)
 # 校准前的保守起点」，校准脚本输出建议后经 THRESHOLD_OVERRIDES / 重建参数覆盖。
 PROTOTYPE_TOP_N = 100
 PROTOTYPE_WINDOW_DAYS = 90
-# mean-of-top-k 的 k：max 对单条噪声原型敏感、全均值被多数平庸样本稀释，
-# 取 top-k 均值兼顾（k=3 对 50–200 的原型集是设计契约量级）
+# mean-of-top-k 的 k：全均值被多数平庸样本稀释，取 top-k 均值兼顾
+# （k=3 对 50–200 的原型集是设计契约量级）。注意降序序列上 top[0] 恒 >= 均值，
+# max(top[0], 均值) 恒等于 top[0]，会让聚合退化成 1-NN。
 _MEAN_TOP_K = 3
 # 逐类接受阈值默认值：p5 分位的替换起点。**不是拍脑袋的终值**——校准脚本
 # 按每类期望得分与竞争类得分分布输出建议（p25 与竞争类 p75 取大）后回填
@@ -303,18 +304,16 @@ class CategoryAllocator:
 
 
 def _score_against(qvec: list[float], vectors: list[list[float]]) -> float:
-    """max / mean-of-top-k 聚合（k=_MEAN_TOP_K；原型少于 k 时退化为均值）。"""
+    """mean-of-top-k 聚合（k=_MEAN_TOP_K；原型少于 k 时退化为均值）。"""
     sims = sorted(
         (ai_ports.cosine_similarity(qvec, v) for v in vectors), reverse=True
     )
     top = sims[:_MEAN_TOP_K]
     if not top:
         return 0.0
-    if len(vectors) <= _MEAN_TOP_K:
-        return sum(top) / len(top)
-    # max 与 mean-of-top-k 取较大者：单条强命中（消息确实属于该类的一条
-    # 细分场景）不应被其余平庸原型稀释
-    return max(top[0], sum(top) / len(top))
+    # 只取 top-k 均值：`max(top[0], mean)` 在降序序列上恒等于 top[0]，
+    # 会让 mean-of-top-k 的聚合承诺失效（等于退化为 1-NN）。
+    return sum(top) / len(top)
 
 
 def _p5_self_similarity(vectors: list[list[float]]) -> float:

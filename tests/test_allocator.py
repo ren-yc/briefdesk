@@ -1,6 +1,6 @@
 """类别分配器单元测试（纯计算 + 桩嵌入，不触 DB / 真实 AI）。
 
-覆盖：原型重建（去重/覆盖层胜出/嵌入失败保旧缓存/节流）、分配（max/
+覆盖：原型重建（去重/覆盖层胜出/嵌入失败保旧缓存/节流）、分配（
 mean-of-top-k、逐类阈值、无类达标返回 None）、p5 自相似阈值。
 """
 
@@ -208,11 +208,11 @@ class TestAllocate:
 
 
 class TestScoreAggregation:
-    def test_max_dominates_when_single_strong(self):
-        # top-1 强、top-2/3 弱：max 语义生效
+    def test_topk_mean_does_not_degenerate_to_one_nn(self):
+        # top-1 强、top-2/3 弱：真正取 top-3 均值，不再是 1-NN
         q = [1.0, 0.0]
         vecs = [[1.0, 0.0], [0.0, 1.0], [0.0, 1.0], [0.0, 1.0]]
-        assert al._score_against(q, vecs) > 0.99
+        assert al._score_against(q, vecs) == pytest.approx(1.0 / 3.0)
 
     def test_mean_topk_when_balanced(self):
         q = [1.0, 0.0]

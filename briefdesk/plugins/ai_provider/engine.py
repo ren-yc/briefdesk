@@ -748,24 +748,38 @@ async def rag_chat(
     override 取值由调用方（rag 插件）从自己的配置域给出，本模块不读 `RAG_*`
     ——避免 ai_provider 反向依赖依赖它的插件。
 
-    与 chat 的差异：不强制 JSON 外壳（问答为正文；引用由 RAG prompt 约束）；
-    仍遵守 AI_REASONING_EFFORT 与并发信号量。
+    与 chat 的差异：使用 RAG 专用端点与 override；是否传
+    `response_format={"type":"json_object"}` 走与 chat 同一套 `_use_json_object`
+    判定（`config.ai_json_mode` 与生效模型/Key 启发式，`allow_local_auto=False`，
+    与 chat 主通道同口径），与 RAG prompt 要求的 `{"answer","citations"}` JSON
+    对齐；仍遵守 AI_REASONING_EFFORT 与并发信号量。
     """
     client = get_alt_client(api_base, api_key)
     chat_model = model or config.ai_model
+    effective_base = api_base or config.ai_api_base
+    effective_key = api_key or config.ai_api_key.get_secret_value()
+    json_object = _use_json_object(
+        effective_base,
+        chat_model,
+        effective_key,
+        config.ai_json_mode,
+        allow_local_auto=False,
+    )
+    extra: dict = {"response_format": {"type": "json_object"}} if json_object else {}
 
-    key = _effort_key(api_base or config.ai_api_base, chat_model)
+    key = _effort_key(effective_base, chat_model)
 
     async def _send(effort: dict[str, Any]) -> ChatCompletion:
         # 计数用的是这次真正指向的端点：override 留空时与主通道同源，按主 base 判
         # 本地/远端，避免把「空 override」判成未知端点而一律按远端。
-        with _sending(ai_egress.PORT_RAG, api_base or config.ai_api_base):
+        with _sending(ai_egress.PORT_RAG, effective_base):
             return await client.chat.completions.create(
                 model=chat_model,
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
                 **cast(Any, effort),
+                **extra,
             )
 
     async def _create() -> ChatCompletion:
