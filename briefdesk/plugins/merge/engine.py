@@ -18,9 +18,10 @@ from briefdesk.ai_ports import ROLE_GEN, ROLE_JUDGE, chat, loads_json
 
 logger = logging.getLogger(__name__)
 
-# 判官/标题请求超时（秒）：merge.run 在存储锁内执行（与入库/删卡有原子性
-# 依赖，不能移出锁外），短超时限制锁的最坏持有时间，防上游挂起冻结管道
-# 与卡片管理路由（同 dedup._JUDGE_TIMEOUT）
+# 判官/标题请求超时（秒）：merge 判官仍在存储锁内执行（与入库/删卡有原子性
+# 依赖，不能移出锁外）；标题在生成通道未激活时也在锁内，激活后由 after_run
+# 锁外调用（同超时）。短超时限制锁的最坏持有时间，防上游挂起冻结管道与卡片
+# 管理路由（同 dedup._JUDGE_TIMEOUT）
 _JUDGE_TIMEOUT = 45.0
 
 
@@ -241,10 +242,10 @@ async def summarize_title(
             temperature=0.1,
             max_tokens=64,
             timeout=_JUDGE_TIMEOUT,
-            max_retries=0,  # 标题重拟同样在锁内，禁用 SDK 重试
-            # 标题生成接生成通道：慢生成可单独限并发（激活后默认峰值 1），
-            # 但**该调用仍在存储锁内**——这里只接线路由、不搬锁；锁外迁移
-            # 需要「生成 → 短锁更新 → 补嵌与缓存更新」的一致性方案。
+            max_retries=0,  # 生成通道未激活时仍在锁内调用，禁用 SDK 重试
+            # 标题生成接生成通道：慢生成可单独限并发（激活后默认峰值 1）。
+            # 生成通道激活时调用方在 merge.after_run 锁外调用；未激活时仍
+            # 由 merge.run 在存储锁内直接调用（默认路径不变）。
             role=ROLE_GEN,
             telemetry_kind="title.merge",
             telemetry_source=source,

@@ -9,7 +9,7 @@ import pytest
 
 from briefdesk import announcements, stages
 from briefdesk import pipeline as pipeline_module
-from briefdesk.config import config
+from briefdesk.config import Settings, config
 from briefdesk.db import init_schema
 from briefdesk.pipeline import (
     _check_vision_without_ocr,
@@ -1134,6 +1134,22 @@ class TestConversationMergeStage:
 
     @pytest.fixture(autouse=True)
     async def _autouse_setup(self):
+        # 生成通道的本地 .env 不是测试输入：把 ai_gen_* 压回未配置态，连同
+        # 显式来源集合一起还原（pydantic setattr 会把字段记进 model_fields_set）。
+        gen_fields = (
+            "ai_gen_model",
+            "ai_gen_api_base",
+            "ai_gen_api_key",
+            "ai_gen_json_mode",
+            "ai_gen_reasoning_effort",
+            "ai_gen_max_concurrency",
+        )
+        self._saved_gen_values = {name: getattr(config, name) for name in gen_fields}
+        self._saved_fields_set = set(config.model_fields_set)
+        for name in gen_fields:
+            setattr(config, name, Settings.model_fields[name].default)
+        config.__pydantic_fields_set__ = self._saved_fields_set - set(gen_fields)
+
         self.db = await aiosqlite.connect(":memory:")
         self.db.row_factory = aiosqlite.Row
         await self.db.execute("PRAGMA foreign_keys = ON")
@@ -1141,9 +1157,12 @@ class TestConversationMergeStage:
         self._db_patch = patch("briefdesk.db.get_db", new=AsyncMock(return_value=self.db))
         self._db_patch.start()
         self.dedup_calls: list = []
-        self.dedup = Mock(
-            remove_items=lambda ids: self.dedup_calls.append(("remove", list(ids))),
-            add_to_cache=lambda *a, **k: self.dedup_calls.append(("add", a[0])),
+        self.dedup = Mock()
+        self.dedup.remove_items.side_effect = lambda ids: self.dedup_calls.append(
+            ("remove", list(ids))
+        )
+        self.dedup.add_to_cache.side_effect = lambda *a, **k: self.dedup_calls.append(
+            ("add", a[0])
         )
         self.ctx = PluginContext(
             config=config,
@@ -1154,8 +1173,21 @@ class TestConversationMergeStage:
             dedup=self.dedup,
         )
         yield
+        for name, value in self._saved_gen_values.items():
+            setattr(config, name, value)
+        config.__pydantic_fields_set__ = self._saved_fields_set
         self._db_patch.stop()
         await self.db.close()
+
+    @contextlib.contextmanager
+    def _gen_channel_active(self):
+        """临时激活生成通道；退出时连 model_fields_set 来源标记一并还原。"""
+        before = set(config.model_fields_set)
+        try:
+            with patch.object(config, "ai_gen_model", "qwen3.5-4b"):
+                yield
+        finally:
+            config.__pydantic_fields_set__ = before
     @staticmethod
     def _msg(mid, ts, content):
         return InternalMessage(
@@ -1243,6 +1275,297 @@ class TestConversationMergeStage:
         ):
             await plugin.run(bctx, self.ctx)
         return bctx.merged, judge_mock
+
+    async def _make_merge_batch(self, msg, result, title):
+        """建一张新卡并返回待跑的 BatchContext（不触发 judge/title）。"""
+        item_id = await self._insert_new(msg, result, title)
+        return BatchContext(
+            messages=[msg],
+            client=Mock(),
+            inserted=[
+                InsertedRow(
+                    item_id=item_id, msg=msg, result=result, title=title
+                )
+            ],
+        )
+
+    async def test_gen_channel_active_defers_title_to_after_run(self):
+        await self._seed_cand("c1", 100, title="旧标题", quote="旧标题")
+        msg = self._msg("m2", 180, "新片段")
+        result = ClassifyResult(
+            msg_index=0, category="交易", summary="新片段",
+            key_info="45", quote="新片段",
+        )
+        bctx = await self._make_merge_batch(msg, result, "新片段")
+        summarize = AsyncMock(return_value="合并后标题")
+        plugin = MergePlugin()
+        with self._gen_channel_active(), patch(
+            "briefdesk.plugins.merge.plugin.judge_merge",
+            new=AsyncMock(return_value=True),
+        ), patch("briefdesk.plugins.merge.plugin.summarize_title", new=summarize), patch(
+            "briefdesk.ai_ports.is_embedding_enabled", return_value=False
+        ):
+            await plugin.run(bctx, self.ctx)
+            summarize.assert_not_awaited()
+            assert bctx.merged == 1
+            assert len(bctx.title_rewrite_queue) == 1
+            cursor = await self.db.execute("SELECT title FROM items WHERE id = 'c1'")
+            assert (await cursor.fetchone())["title"] == "旧标题"
+            await plugin.after_run(bctx, self.ctx)
+        assert summarize.await_count == 1
+        cursor = await self.db.execute(
+            "SELECT title, source_quote FROM items WHERE id = 'c1'"
+        )
+        row = await cursor.fetchone()
+        assert row["title"] == "合并后标题"
+        # 嵌入禁用时，标题更新也要把最终标题与完整字段写回缓存（无 vector）。
+        add_call = self.dedup.add_to_cache.call_args_list[-1]
+        assert add_call.args[1] == "合并后标题"
+        assert add_call.kwargs["source_quote"] == row["source_quote"]
+        assert add_call.kwargs["image_urls"] is None
+        assert "embedding" not in add_call.kwargs
+
+    async def test_gen_channel_inactive_rewrites_title_in_run(self):
+        await self._seed_cand("c1", 100, title="旧标题", quote="旧标题")
+        msg = self._msg("m2", 180, "新片段")
+        result = ClassifyResult(
+            msg_index=0, category="交易", summary="新片段",
+            key_info="45", quote="新片段",
+        )
+        bctx = await self._make_merge_batch(msg, result, "新片段")
+        summarize = AsyncMock(return_value="锁内新标题")
+        with patch(
+            "briefdesk.plugins.merge.plugin.judge_merge",
+            new=AsyncMock(return_value=True),
+        ), patch("briefdesk.plugins.merge.plugin.summarize_title", new=summarize):
+            await MergePlugin().run(bctx, self.ctx)
+        assert summarize.await_count == 1
+        assert bctx.title_rewrite_queue == []
+        cursor = await self.db.execute("SELECT title FROM items WHERE id = 'c1'")
+        assert (await cursor.fetchone())["title"] == "锁内新标题"
+
+    async def test_after_run_title_rewrite_is_under_lock_and_feeds_final_title_to_embedding(self):
+        await self._seed_cand("c1", 100, title="旧标题", quote="旧标题")
+        msg = self._msg("m2", 180, "新片段")
+        result = ClassifyResult(
+            msg_index=0, category="交易", summary="新片段",
+            key_info="45", quote="新片段",
+        )
+        bctx = await self._make_merge_batch(msg, result, "新片段")
+        plugin = MergePlugin()
+        state = {"locked": False}
+        events: list[str] = []
+
+        class _TrackingLock:
+            async def __aenter__(self):
+                state["locked"] = True
+                return self
+
+            async def __aexit__(self, *exc):
+                state["locked"] = False
+                return False
+
+        async def _summary(*args, **kwargs):
+            assert state["locked"] is False, "summarize_title 必须在存储锁外调用"
+            events.append("summary")
+            return "最终标题"
+
+        from briefdesk.plugins.merge.plugin import update_item_title as real_update
+
+        seen_update_locked: list[bool] = []
+
+        async def _checked_update(*args, **kwargs):
+            events.append("update")
+            seen_update_locked.append(state["locked"])
+            return await real_update(*args, **kwargs)
+
+        vec = [0.2, 0.3]
+
+        async def _embed(texts):
+            assert state["locked"] is False, "embed_texts 必须在存储锁外调用"
+            events.append("embed")
+            return [vec]
+
+        neg_states: list[bool] = []
+        self.dedup.invalidate_negcache.side_effect = lambda ids: neg_states.append(
+            state["locked"]
+        )
+        with self._gen_channel_active(), patch(
+            "briefdesk.plugins.merge.plugin.judge_merge",
+            new=AsyncMock(return_value=True),
+        ), patch("briefdesk.plugins.merge.plugin.summarize_title", new=_summary), patch(
+            "briefdesk.plugins.merge.plugin.update_item_title", new=_checked_update
+        ), patch("briefdesk.db.storage_lock", new=_TrackingLock()), patch(
+            "briefdesk.ai_ports.is_embedding_enabled", return_value=True
+        ), patch(
+            "briefdesk.ai_ports.embed_texts", new=AsyncMock(side_effect=_embed)
+        ) as embed:
+            await plugin.run(bctx, self.ctx)
+            await plugin.after_run(bctx, self.ctx)
+        assert events == ["summary", "update", "embed"]
+        assert neg_states == [True]
+        assert seen_update_locked == [True]
+        assert embed.await_count == 1
+        from briefdesk.plugins.dedup.engine import _embedding_text
+        cursor = await self.db.execute(
+            "SELECT source_quote FROM items WHERE id = 'c1'"
+        )
+        merged_quote = (await cursor.fetchone())["source_quote"]
+        assert embed.await_args.args[0] == [_embedding_text("最终标题", merged_quote)]
+        add_call = self.dedup.add_to_cache.call_args_list[-1]
+        assert add_call.args[0] == "c1"
+        assert add_call.args[1] == "最终标题"
+        assert add_call.kwargs["embedding"] == vec
+        assert add_call.kwargs["source_quote"] == merged_quote
+        assert add_call.kwargs["source"] == "weflow-legacy"
+
+    async def test_after_run_title_none_keeps_old_title(self):
+        await self._seed_cand("c1", 100, title="旧标题", quote="旧标题")
+        msg = self._msg("m2", 180, "新片段")
+        result = ClassifyResult(
+            msg_index=0, category="交易", summary="新片段",
+            key_info="45", quote="新片段",
+        )
+        bctx = await self._make_merge_batch(msg, result, "新片段")
+        plugin = MergePlugin()
+        vec = [0.1, 0.2]
+        with self._gen_channel_active(), patch(
+            "briefdesk.plugins.merge.plugin.judge_merge",
+            new=AsyncMock(return_value=True),
+        ), patch(
+            "briefdesk.plugins.merge.plugin.summarize_title",
+            new=AsyncMock(return_value=None),
+        ), patch("briefdesk.ai_ports.is_embedding_enabled", return_value=True), patch(
+            "briefdesk.ai_ports.embed_texts", new=AsyncMock(return_value=[vec])
+        ) as embed:
+            await plugin.run(bctx, self.ctx)
+            await plugin.after_run(bctx, self.ctx)
+        cursor = await self.db.execute(
+            "SELECT title, source_quote FROM items WHERE id = 'c1'"
+        )
+        row = await cursor.fetchone()
+        assert row["title"] == "旧标题"
+        from briefdesk.plugins.dedup.engine import _embedding_text
+        assert embed.await_args.args[0] == [_embedding_text("旧标题", row["source_quote"])]
+        assert self.dedup.add_to_cache.call_args_list[-1].args[1] == "旧标题"
+
+    @pytest.mark.parametrize(
+        ("column", "value"),
+        [
+            ("source_quote", "并发改写后的原文"),
+            ("key_info", "并发改写"),
+            ("is_verified", -1),
+        ],
+    )
+    async def test_after_run_title_stale_snapshot_does_not_override(self, column, value):
+        await self._seed_cand("c1", 100, title="旧标题", quote="旧标题")
+        msg = self._msg("m2", 180, "新片段")
+        result = ClassifyResult(
+            msg_index=0, category="交易", summary="新片段",
+            key_info="45", quote="新片段",
+        )
+        bctx = await self._make_merge_batch(msg, result, "新片段")
+        plugin = MergePlugin()
+        with self._gen_channel_active(), patch(
+            "briefdesk.plugins.merge.plugin.judge_merge",
+            new=AsyncMock(return_value=True),
+        ), patch(
+            "briefdesk.plugins.merge.plugin.summarize_title",
+            new=AsyncMock(return_value="过期标题"),
+        ), patch("briefdesk.ai_ports.is_embedding_enabled", return_value=True), patch(
+            "briefdesk.ai_ports.embed_texts", new=AsyncMock()
+        ) as embed:
+            await plugin.run(bctx, self.ctx)
+            # 模拟等待标题期间并发合并/忽略改写了快照：旧快照不得覆盖
+            await self.db.execute(
+                f"UPDATE items SET {column} = ? WHERE id = 'c1'",
+                (value,),
+            )
+            await self.db.commit()
+            await plugin.after_run(bctx, self.ctx)
+        cursor = await self.db.execute("SELECT title FROM items WHERE id = 'c1'")
+        assert (await cursor.fetchone())["title"] == "旧标题"
+        embed.assert_not_awaited()
+
+    async def test_after_run_title_rewrite_skips_deleted_item(self):
+        await self._seed_cand("c1", 100, title="旧标题", quote="旧标题")
+        msg = self._msg("m2", 180, "新片段")
+        result = ClassifyResult(
+            msg_index=0, category="交易", summary="新片段",
+            key_info="45", quote="新片段",
+        )
+        bctx = await self._make_merge_batch(msg, result, "新片段")
+        plugin = MergePlugin()
+        with self._gen_channel_active(), patch(
+            "briefdesk.plugins.merge.plugin.judge_merge",
+            new=AsyncMock(return_value=True),
+        ), patch(
+            "briefdesk.plugins.merge.plugin.summarize_title",
+            new=AsyncMock(return_value="新标题"),
+        ) as summarize, patch(
+            "briefdesk.ai_ports.is_embedding_enabled", return_value=True
+        ), patch("briefdesk.ai_ports.embed_texts", new=AsyncMock()) as embed:
+            await plugin.run(bctx, self.ctx)
+            await self.db.execute("DELETE FROM items WHERE id = 'c1'")
+            await self.db.commit()
+            self.dedup.add_to_cache.reset_mock()
+            await plugin.after_run(bctx, self.ctx)
+        summarize.assert_not_awaited()
+        embed.assert_not_awaited()
+        self.dedup.add_to_cache.assert_not_called()
+
+    async def test_after_run_title_rewrite_deleted_during_summary_not_resurrected(self):
+        await self._seed_cand("c1", 100, title="旧标题", quote="旧标题")
+        msg = self._msg("m2", 180, "新片段")
+        result = ClassifyResult(
+            msg_index=0, category="交易", summary="新片段",
+            key_info="45", quote="新片段",
+        )
+        bctx = await self._make_merge_batch(msg, result, "新片段")
+        plugin = MergePlugin()
+
+        async def _summary(*args, **kwargs):
+            await self.db.execute("DELETE FROM items WHERE id = 'c1'")
+            await self.db.commit()
+            return "新标题"
+
+        with self._gen_channel_active(), patch(
+            "briefdesk.plugins.merge.plugin.judge_merge",
+            new=AsyncMock(return_value=True),
+        ), patch(
+            "briefdesk.plugins.merge.plugin.summarize_title", new=_summary
+        ), patch("briefdesk.ai_ports.is_embedding_enabled", return_value=True), patch(
+            "briefdesk.ai_ports.embed_texts", new=AsyncMock()
+        ) as embed:
+            await plugin.run(bctx, self.ctx)
+            self.dedup.add_to_cache.reset_mock()
+            await plugin.after_run(bctx, self.ctx)
+        embed.assert_not_awaited()
+        self.dedup.add_to_cache.assert_not_called()
+
+    async def test_after_run_title_rewrite_without_dedup_service(self):
+        from dataclasses import replace
+
+        await self._seed_cand("c1", 100, title="旧标题", quote="旧标题")
+        msg = self._msg("m2", 180, "新片段")
+        result = ClassifyResult(
+            msg_index=0, category="交易", summary="新片段",
+            key_info="45", quote="新片段",
+        )
+        bctx = await self._make_merge_batch(msg, result, "新片段")
+        ctx = replace(self.ctx, dedup=None)
+        plugin = MergePlugin()
+        with self._gen_channel_active(), patch(
+            "briefdesk.plugins.merge.plugin.judge_merge",
+            new=AsyncMock(return_value=True),
+        ), patch(
+            "briefdesk.plugins.merge.plugin.summarize_title",
+            new=AsyncMock(return_value="无缓存也更新"),
+        ):
+            await plugin.run(bctx, ctx)
+            await plugin.after_run(bctx, ctx)
+        cursor = await self.db.execute("SELECT title FROM items WHERE id = 'c1'")
+        assert (await cursor.fetchone())["title"] == "无缓存也更新"
 
     async def test_folds_new_card_into_earlier_head(self):
         await self._seed_cand(

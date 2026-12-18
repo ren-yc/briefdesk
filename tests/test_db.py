@@ -68,6 +68,7 @@ from briefdesk.db import (
     update_category,
     update_item_category,
     update_item_merged,
+    update_item_title,
     update_item_verify,
     update_items_verify,
     update_session_last_polls,
@@ -1385,6 +1386,65 @@ class TestMergeHelpers:
             "合并引文".encode()
         ).hexdigest()[:16]
         assert row["is_verified"] == 0  # 元数据不受影响
+
+    async def test_update_item_title_is_single_statement_and_snapshot_guarded(self):
+        await self._insert("t1", title="旧标题", quote="合并引文")
+        await self.db.execute(
+            "UPDATE items SET key_info = 'k1', image_urls = '[\"a.jpg\"]' WHERE id = 't1'"
+        )
+        await self.db.commit()
+        traces: list[str] = []
+        await self.db.set_trace_callback(traces.append)
+        try:
+            changed = await update_item_title(
+                "t1",
+                "新标题",
+                expected_title="旧标题",
+                expected_key_info="k1",
+                expected_source_quote="合并引文",
+                expected_image_urls='["a.jpg"]',
+            )
+        finally:
+            await self.db.set_trace_callback(None)
+        assert changed is True
+        assert sum(s.startswith("UPDATE items SET title") for s in traces) == 1
+        cursor = await self.db.execute(
+            "SELECT title, key_info, source_quote, image_urls FROM items WHERE id = 't1'"
+        )
+        row = await cursor.fetchone()
+        assert row["title"] == "新标题"
+        assert row["key_info"] == "k1"
+        assert row["source_quote"] == "合并引文"
+        # 任一快照字段不匹配（期间被并发合并/忽略/核实改写）：不覆盖
+        assert await update_item_title(
+            "t1",
+            "过期标题",
+            expected_title="新标题",
+            expected_key_info="k2",
+            expected_source_quote="合并引文",
+            expected_image_urls='["a.jpg"]',
+        ) is False
+        assert await update_item_title(
+            "t1",
+            "过期标题",
+            expected_title="新标题",
+            expected_key_info="k1",
+            expected_source_quote="旧引文",
+            expected_image_urls='["a.jpg"]',
+        ) is False
+        await self.db.execute("UPDATE items SET is_verified = -1 WHERE id = 't1'")
+        await self.db.commit()
+        assert await update_item_title(
+            "t1",
+            "过期标题",
+            expected_title="新标题",
+            expected_key_info="k1",
+            expected_source_quote="合并引文",
+            expected_image_urls='["a.jpg"]',
+        ) is False
+        cursor = await self.db.execute("SELECT title FROM items WHERE id = 't1'")
+        assert (await cursor.fetchone())["title"] == "新标题"
+        assert await update_item_title("missing", "新标题") is False
 
     async def test_delete_items_keep_raw_option(self):
         await self._insert("k1", ts=100)

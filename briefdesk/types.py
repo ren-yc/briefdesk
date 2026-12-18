@@ -259,6 +259,23 @@ class MergeTitleCheck:
 
 
 @dataclass
+class PendingTitleRewrite:
+    """merge 阶段锁内登记、after_run 锁外消费的标题重拟待办。
+
+    old_title/key_info/quote 与 summarize_title 的输入同口径；source 取触发
+    本次判定的新消息侧（遥测与缓存同源）；image_urls 供 after_run 的
+    add_to_cache 全字段覆盖，缺失会把图片短路条件清空。
+    """
+
+    item_id: str
+    old_title: str
+    key_info: str
+    quote: str
+    source: str
+    image_urls: list[str] | None = None
+
+
+@dataclass
 class MergeCheck:
     """会话内合并判定的观察记录（merge 阶段产出）。
 
@@ -316,3 +333,6 @@ class BatchContext:
     # 阶段插件锁内登记、锁外 after_run 消化的补嵌请求
     # (item_id, title, quote, image_urls, source)：merge 合并后存活卡文本
     # 已变需补嵌入回归余弦候选；挂批上下文与 preembeddings 同理
+    title_rewrite_queue: list[PendingTitleRewrite] = field(default_factory=list)
+    # 生成通道激活时 merge 阶段锁内登记、after_run 锁外消化的标题重拟待办；
+    # 未激活时为空（旧路径在 run 内即时重拟，不产生待办）

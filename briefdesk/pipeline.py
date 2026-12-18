@@ -8,7 +8,8 @@
   → 批间并行：每批内先 enrich 再 classify（锁外，批与批之间并发）
   → 串行（_storage_lock 内）：dedup（判重/入库/缓存）→ 跳过标记 → post_insert（合并）
   → 批尾：dedup/post_insert 的 after_run（收尾；dedup 向量落库内部自持
-    storage_lock，见 engine.flush_pending_embeddings）→ 计数 → 状态 → 实时通知
+    storage_lock；merge 补嵌，生成通道激活时锁外补写标题并短暂持锁落 title）
+    → 计数 → 状态 → 实时通知
 """
 
 import asyncio
@@ -402,10 +403,12 @@ async def process_all_batches(
             # 锁外预计算：存储相阶段（dedup + post_insert）的 before_run——
             # dedup 做行规划/批内预嵌入，rag 等后置阶段做各自的预嵌入；网络调用
             # 只允许发生在锁外（避免在 _storage_lock 内 await 远程嵌入阻塞管道）。
-            # 例外是锁内的判官类 chat（dedup 判票/strong、merge 判官/标题）：
+            # 例外是锁内的判官类 chat（dedup 判票/strong、merge 判官）：
             # 判定与入库/add_to_cache 有批内顺序依赖（先行消息入库后后续判定
             # 要能看到），且并发批次靠锁串行化防互相漏判——不能移出，以
-            # _JUDGE_TIMEOUT（45s）单请求超时限制锁的最坏持有时间
+            # _JUDGE_TIMEOUT（45s）单请求超时限制锁的最坏持有时间。
+            # 生成通道激活时 merge 标题重拟改在 after_run 锁外，未激活时
+            # 仍在锁内走同一超时约束。
             for stage in [*dedup_stages, *merge_stages]:
                 before = getattr(stage, "before_run", None)
                 if before is not None:
