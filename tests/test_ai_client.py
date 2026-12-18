@@ -303,12 +303,79 @@ class TestRagChatModelFallback:
             "briefdesk.plugins.ai_provider.engine.get_alt_client", return_value=client
         ), patch.object(config, "ai_reasoning_effort", "auto"), patch.object(
             config, "ai_model", "deepseek-v4-flash"
+        ), patch.object(config, "ai_json_mode", "auto"), patch.object(
+            config, "ai_api_key", SecretStr("deepseek")
         ):
             await rag_chat([], temperature=0.2, max_tokens=128, model="qwen-plus")
 
         _, kwargs = create.call_args
         assert kwargs["model"] == "qwen-plus"
-        # 问答走正文，不强制 JSON 外壳
+        # qwen-plus 不在 auto 启发式内，不传 response_format
+        assert "response_format" not in kwargs
+
+
+class TestRagChatJsonContract:
+    """RAG 问答的 JSON 输出契约：与 chat 共用 _use_json_object 判定。"""
+
+    async def _call(
+        self,
+        *,
+        model: str,
+        json_mode: str = "auto",
+        model_override: str = "",
+        api_key_override: str = "",
+        base_override: str = "",
+    ):
+        client, create = _fake_client()
+        with patch(
+            "briefdesk.plugins.ai_provider.engine.get_alt_client",
+            return_value=client,
+        ), patch.object(config, "ai_json_mode", json_mode), patch.object(
+            config, "ai_model", model
+        ), patch.object(config, "ai_api_key", SecretStr("deepseek")), patch.object(
+            config, "ai_api_base", "https://api.deepseek.com"
+        ), patch.object(config, "ai_reasoning_effort", "auto"):
+            await rag_chat(
+                [],
+                temperature=0.2,
+                max_tokens=128,
+                model=model_override,
+                api_key=api_key_override,
+                api_base=base_override,
+            )
+        return create.call_args.kwargs
+
+    async def test_auto_heuristic_passes_response_format(self):
+        kwargs = await self._call(model="deepseek-v4-flash")
+        assert kwargs["response_format"] == {"type": "json_object"}
+
+    async def test_auto_non_heuristic_does_not_pass_response_format(self):
+        kwargs = await self._call(model="qwen3.5")
+        assert "response_format" not in kwargs
+
+    async def test_off_disables_response_format(self):
+        kwargs = await self._call(model="deepseek-v4-flash", json_mode="off")
+        assert "response_format" not in kwargs
+
+    async def test_on_forces_response_format(self):
+        kwargs = await self._call(model="qwen3.5", json_mode="on")
+        assert kwargs["response_format"] == {"type": "json_object"}
+
+    async def test_model_override_hits_auto_heuristic(self):
+        kwargs = await self._call(
+            model="qwen3.5", model_override="deepseek-v4-flash"
+        )
+        assert kwargs["model"] == "deepseek-v4-flash"
+        assert kwargs["response_format"] == {"type": "json_object"}
+
+    async def test_key_override_ollama_hits_auto_heuristic(self):
+        kwargs = await self._call(model="qwen3.5", api_key_override="ollama")
+        assert kwargs["response_format"] == {"type": "json_object"}
+
+    async def test_local_base_does_not_enable_auto_heuristic(self):
+        kwargs = await self._call(
+            model="qwen3.5", base_override="http://127.0.0.1:11434/v1"
+        )
         assert "response_format" not in kwargs
 
 

@@ -1070,7 +1070,7 @@ class TestSummarize:
     """第二步标题概括：输入构造 / 解析 / summarize_results 填充（不触发真实 AI）。"""
 
     @staticmethod
-    def _msg(content: str) -> InternalMessage:
+    def _msg(content: str, source: str = "") -> InternalMessage:
         return InternalMessage(
             msg_id="m1",
             content=content,
@@ -1079,6 +1079,7 @@ class TestSummarize:
             session_id="s1",
             group_name="社团群",
             timestamp=1,
+            source=source,
         )
 
     def test_build_user_message_includes_category_and_content(self):
@@ -1189,6 +1190,30 @@ class TestSummarize:
         assert results[0].summary == "出二手自行车"
         assert results[0].subject == "二手自行车"
 
+    async def test_carries_batch_source_to_telemetry(self):
+        results = [ClassifyResult(msg_index=0, category="交易")]
+        with patch(
+            "briefdesk.plugins.classify.engine.chat",
+            new=AsyncMock(return_value=self._resp("stop", '{"task":"summarize","data":[]}')),
+        ) as chat:
+            await summarize_results(
+                results, [self._msg("出自行车300块", source="weflow")]
+            )
+        assert chat.await_args.kwargs["telemetry_source"] == "weflow"
+
+    async def test_mixed_source_sends_empty_telemetry_source(self):
+        results = [ClassifyResult(msg_index=0, category="交易")]
+        messages = [
+            self._msg("出自行车300块", source="weflow"),
+            self._msg("出自行车300块", source="qqflow"),
+        ]
+        with patch(
+            "briefdesk.plugins.classify.engine.chat",
+            new=AsyncMock(return_value=self._resp("stop", '{"task":"summarize","data":[]}')),
+        ) as chat:
+            await summarize_results(results, messages)
+        assert chat.await_args.kwargs["telemetry_source"] == ""
+
     async def test_failure_keeps_summary_empty(self):
         results = [ClassifyResult(msg_index=0, category="交易")]
         with patch(
@@ -1221,7 +1246,7 @@ class TestExtractTimes:
     """第二阶段 sysc 时间提取：输入构造 / 解析 / 回填 / 失败兜底。"""
 
     @staticmethod
-    def _msg(content: str, timestamp: int = 1) -> InternalMessage:
+    def _msg(content: str, timestamp: int = 1, source: str = "") -> InternalMessage:
         return InternalMessage(
             msg_id="m1",
             content=content,
@@ -1230,6 +1255,7 @@ class TestExtractTimes:
             session_id="s1",
             group_name="社团群",
             timestamp=timestamp,
+            source=source,
         )
 
     @staticmethod
@@ -1287,6 +1313,30 @@ class TestExtractTimes:
         ):
             await extract_times(results, [0], [self._msg("下周三下午3点面试")])
         assert results[0].start == "2026-03-15 14:00"
+
+    async def test_carries_batch_source_to_telemetry(self):
+        results = [ClassifyResult(msg_index=0, category="活动通知")]
+        with patch(
+            "briefdesk.plugins.classify.engine.chat",
+            new=AsyncMock(return_value=self._resp("stop", '{"task":"times","data":[]}')),
+        ) as chat:
+            await extract_times(
+                results, [0], [self._msg("下周三下午3点面试", source="qqflow")]
+            )
+        assert chat.await_args.kwargs["telemetry_source"] == "qqflow"
+
+    async def test_mixed_source_sends_empty_telemetry_source(self):
+        results = [ClassifyResult(msg_index=0, category="活动通知")]
+        messages = [
+            self._msg("下周三下午3点面试", source="qqflow"),
+            self._msg("下周三下午3点面试", source="weflow"),
+        ]
+        with patch(
+            "briefdesk.plugins.classify.engine.chat",
+            new=AsyncMock(return_value=self._resp("stop", '{"task":"times","data":[]}')),
+        ) as chat:
+            await extract_times(results, [0], messages)
+        assert chat.await_args.kwargs["telemetry_source"] == ""
 
     async def test_failure_keeps_empty(self):
         results = [ClassifyResult(msg_index=0, category="活动通知")]
