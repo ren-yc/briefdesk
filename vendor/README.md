@@ -18,6 +18,11 @@
 同步分两步：上游重建供应分支并推送，briefdesk 侧再拉取镜像。
 
 ```powershell
+# 首次在本机登记上游 remote（占位符替换为本机上游仓路径或远端 URL；
+# 单分支追踪 sdk-dist 且禁用 tag 跟随，防止上游 tag 渗入本仓）：
+git remote add --no-tags -t sdk-dist weflow-upstream <path-to-weflow-server>
+git remote add --no-tags -t sdk-dist qqflow-upstream <path-to-qqflow-server>
+
 # 上游侧（weflow-server / qqflow-server）：SDK 变更提交推送后，重建供应分支。
 # 本地分支必须一起更新：下游按路径 fetch 的是分支本身，只推 origin 会让下游继续拿到旧镜像。
 git subtree split -P clients/python/src/weflow_sdk -b sdk-dist-new
@@ -30,8 +35,14 @@ git push origin sdk-dist --force-with-lease
 powershell -File scripts/sync_vendor.ps1
 ```
 
-同步脚本会：pull 两个 subtree → 从 merge 提交的**第二父**解析 squash 标记（`changes from X..Y` / `content from <sha>`；merge 提交自己的标题只有 `Merge commit … as …`，
-从 HEAD 正文找不到。解析不到即打印两方正文并响亮报错，不静默跳过）→ 打印可直接粘贴的同步记录行 → import 冒烟（解释器取 `$env:PYTHON`，未设时用 `python`）。
+同步脚本按顺序执行以下步骤：
+
+1. 校验两个上游 remote 已配置，自动锁定 `tagOpt = --no-tags`，并在 `fetch` 缺失或为默认通配时收窄为 `sdk-dist`。
+2. 以 `git fetch --no-tags` 拉取 `sdk-dist` 并 `subtree pull` 两个镜像。
+3. 从 merge 提交的**第二父**解析 squash 标记并打印可直接粘贴的同步记录行；merge 提交自身标题只写 `Merge commit … as …`，解析不到时打印两方正文并响亮报错。
+4. 执行 import 冒烟（解释器取 `$env:PYTHON`，未设时用 `python`）。
+
+请勿对上游 remote 手动执行 `git fetch --tags`（CLI 的 `--tags` 优先级高于 `tagOpt`，会把上游版本标签拉进本仓）。
 
 ## 同步记录
 

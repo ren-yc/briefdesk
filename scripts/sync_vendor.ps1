@@ -10,12 +10,50 @@ $targets = @(
 )
 
 foreach ($t in $targets) {
+    # 先校验 remote 存在再写 config：对不存在的 remote 直接 git config 会退出 0
+    # 并留下没有 url 的残缺 [remote] 节。
+    $ErrorActionPreference = "Continue"
+    git remote get-url $t.Remote 2>&1 | Out-Null
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    if ($code -ne 0) {
+        throw "missing remote '$($t.Remote)'. Add it with: git remote add --no-tags -t sdk-dist $($t.Remote) <upstream-repo-path>"
+    }
+
+    # 始终锁定 tagOpt=--no-tags：git subtree pull 内部会再次执行不带 --no-tags 的
+    # git fetch，必须靠 remote 级 tagOpt 彻底阻止上游 tag 渗入本仓 refs/tags/。
+    git config --replace-all "remote.$($t.Remote).tagOpt" --no-tags
+    if ($LASTEXITCODE -ne 0) { throw "failed to set tagOpt for $($t.Remote)" }
+
+    # 仅当 fetch refspec 仍是单值默认通配时自动收窄为 sdk-dist，避免 git fetch --all
+    # 拉入上游 master 历史；若用户自定义了其它/多值 refspec 则保留并提示。
+    $defaultFetch = "+refs/heads/*:refs/remotes/$($t.Remote)/*"
+    $targetFetch = "+refs/heads/sdk-dist:refs/remotes/$($t.Remote)/sdk-dist"
+    $ErrorActionPreference = "Continue"
+    $fetchSpecs = @(git config --get-all "remote.$($t.Remote).fetch" 2>$null | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $fetchCode = $LASTEXITCODE
+    $ErrorActionPreference = "Stop"
+    if ($fetchCode -notin 0, 1) {
+        throw "failed to inspect fetch refspec for $($t.Remote) (exit $fetchCode)"
+    }
+    if ($fetchSpecs.Count -eq 0) {
+        git config "remote.$($t.Remote).fetch" $targetFetch
+        if ($LASTEXITCODE -ne 0) { throw "failed to configure fetch refspec for $($t.Remote)" }
+        Write-Host "== configured remote.$($t.Remote).fetch to sdk-dist =="
+    } elseif ($fetchSpecs.Count -eq 1 -and $fetchSpecs[0] -eq $defaultFetch) {
+        git config "remote.$($t.Remote).fetch" $targetFetch
+        if ($LASTEXITCODE -ne 0) { throw "failed to narrow fetch refspec for $($t.Remote)" }
+        Write-Host "== narrowed remote.$($t.Remote).fetch to sdk-dist =="
+    } elseif (-not ($fetchSpecs.Count -eq 1 -and $fetchSpecs[0] -eq $targetFetch)) {
+        Write-Host "note: keeping custom remote.$($t.Remote).fetch ($($fetchSpecs -join ', '))"
+    }
+
     Write-Host "== fetching $($t.Remote) sdk-dist =="
     # 原生命令把进度写到 stderr；在 $ErrorActionPreference = "Stop" 下，被 2>&1
     # 合并回来的 stderr 会被当成终止性错误（NativeCommandError），正常同步也会中断。
     # 这里显式降级为 Continue，并只用退出码判失败。
     $ErrorActionPreference = "Continue"
-    git fetch $t.Remote sdk-dist 2>&1 | ForEach-Object { Write-Host $_ }
+    git fetch --no-tags $t.Remote sdk-dist 2>&1 | ForEach-Object { Write-Host $_ }
     $code = $LASTEXITCODE
     $ErrorActionPreference = "Stop"
     if ($code -ne 0) { throw "fetch failed for $($t.Remote)" }
