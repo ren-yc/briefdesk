@@ -33,6 +33,9 @@ on:
         type: string
         required: true
 
+# 顶层清空默认权限，由各 job 按需显式声明最小权限
+permissions: {}
+
 # 同一目标不允许并发发布：版本唯一性预检与上传之间被插队会撞上「同版本不可覆盖」
 concurrency:
   group: publish-${{ inputs.target }}
@@ -86,14 +89,14 @@ jobs:
 
       - name: Publish to TestPyPI
         if: inputs.target == 'testpypi'
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist/
           repository-url: https://test.pypi.org/legacy/
 
       - name: Publish to PyPI
         if: inputs.target == 'pypi'
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist/
 

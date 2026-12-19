@@ -69,10 +69,11 @@ powershell -ExecutionPolicy Bypass -File scripts/install-hooks.ps1
   - 只允许从 `master` 触发；正式索引的版本必须等于 `pyproject.toml` 的静态值（脚本强校验），试发版本（`0.1.0.devN` / `0.1.0rc1`）只在构建期写入并逐字节还原，仓库里永不落地。
   - 一次性配置：GitHub environments `testpypi` / `pypi`（后者配 Required reviewers），两个索引各登记 trusted publisher（Owner `ren-yc`、Repository `briefdesk`、Workflow `publish.yml`）。
 - **打 tag 与变更说明**：
-  - 本仓**不建 GitHub Release**：变更说明进仓库根目录的 `CHANGELOG.md`，按「新增 / 变更 / 破坏性变更 / 修复」分组，每条带可搜索的回归位置（测试函数名 / 用例 id），未发布的改动先记在 `[Unreleased]` 下。
+  - 变更说明以仓库根目录的 `CHANGELOG.md` 为单一事实源，按「新增 / 变更 / 破坏性变更 / 修复」分组，每条带可搜索的回归位置（测试函数名 / 用例 id），未发布的改动先记在 `[Unreleased]` 下。
   - tag 在正式索引上传**成功之后**打：`publish.yml` 的 `pypi` 目标上传成功、`verify` 双路径绿之后再动。索引版本不可撤回，上传失败往往要改版本重发，先打 tag 会留下指向未发布版本的 tag，删它得 force-push。
   - 形态：annotated + GPG 签名，消息用 `briefdesk X.Y.Z` 一行（与既有 tag 同形），变更细节写进 `CHANGELOG.md`、不在消息里重复。
   - 指向：`master` 上「含该版本号、且 `publish.yml` 实际构建」的那个提交，不是 PR 分支上的提交。
+  - **索引式 GitHub Release**：推 tag 后使用 `gh release create vX.Y.Z --notes-file <FILE>` 为该正式版本创建纯索引式 Release——正文同步 `CHANGELOG.md` 对应版本节并附 `https://pypi.org/project/briefdesk/X.Y.Z/` 链接，**不上传构建附件**（分发包统一以 PyPI 为准）。
 - **写入路径覆盖分工**（只发 GET 证明不了写入隔离，两侧都要看：冒烟在 CI 的 `wheel-smoke` job，隔离回归在 `isolation-smoke` job）：
 
 - 写入路径：配置保存（`PUT /api/settings/env`，带与端口一致的同源 `Origin`） — 覆盖位置：`scripts/wheel_smoke.py`
@@ -148,7 +149,7 @@ powershell -ExecutionPolicy Bypass -File scripts/install-hooks.ps1
   - **在面内**：`.py .js .mjs .md .yml .yaml .toml .ps1 .sh .css .html .example` 的注释与文档正文，以及提交信息（subject + body，`#` 注释行与 scissors 之后的 diff 不算）。
   - JS 走逐字符状态机，整行注释、行尾注释、块注释一并收，字符串与模板串里的 `//` `/*` 不算注释起点；CSS 的 `/* */` 与 HTML 的 `<!-- -->` 块注释同口径。
   - Python 的采集面是**所有**字符串表达式语句——不止各节点首位的 docstring，类体中部的说明串同样入扫。`.example` 模板（`.env.example`）按 `#` 行注释扫。
-  - **不在面内**：无此类片段的文件（`.svg .json` 等；`.svg` 全是上游图标库的逐字节副本，有意不纳面）——扫描器对它们返回空片段。往这些文件写注释时不享受门禁兜底，需人工复核。
+  - **不在面内**：无此类片段的文件（`.svg .json` 等；`briefdesk/ui/icons/*.svg` 为上游图标库逐字节副本，手写 `.svg` 如 `docs/assets/architecture.svg` 同样不纳面）——扫描器对它们返回空片段。往这些文件写注释时不享受门禁兜底，需人工复核。
   - **「点名的 `.md` 必须存在」只在全量扫描生效**（`--tree` 与 pytest 守卫）：增量模式手里没有稳定的树快照，当场判「不存在」会误伤同时新增的文件。写注释时若要指向仓内文档，用真实存在的路径。
   - `_EXEMPT` 白名单按**实际命中**增补（当前含少量仓库内暂未出现的防御项）；新增条目要写明它为什么与条目码同形却不是编号。
 - **工具与门禁**：

@@ -1,3 +1,13 @@
 # GitHub issue 模板全局配置：保留「Open a blank issue」入口，
 # 便于不属于以上两类的反馈（如使用咨询、误报申诉等）。
 blank_issues_enabled: true
+contact_links:
+  - name: 使用指南与常见排错（USAGE.md）
+    url: https://github.com/ren-yc/briefdesk/blob/master/USAGE.md
+    about: 安装、首次使用向导、消息源配置与常见问题排查
+  - name: GitHub Discussions（使用交流与配置分享）
+    url: https://github.com/ren-yc/briefdesk/discussions
+    about: 日常使用咨询、模型选型与插件 / 提示词配置交流
+  - name: 私密安全漏洞报告
+    url: https://github.com/ren-yc/briefdesk/security/advisories/new
+    about: 涉及凭据或真实聊天数据的安全问题请私密上报，切勿公开建 issue

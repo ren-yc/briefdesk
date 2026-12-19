@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1130 270" width="1130" height="270" role="img" aria-label="简报台核心架构数据流">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#1B5E41"/>
+    </marker>
+    <filter id="shadow" x="-4%" y="-8%" width="108%" height="122%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#1C1917" flood-opacity="0.06"/>
+    </filter>
+  </defs>
+
+  <style>
+    .bg { fill: #F3F0EB; stroke: #E4E0DB; stroke-width: 1.5; }
+    .card { fill: #FFFFFF; stroke: #E4E0DB; stroke-width: 1.2; filter: url(#shadow); }
+    .card-accent { fill: #FFFFFF; stroke: #1B5E41; stroke-width: 1.6; filter: url(#shadow); }
+    .pill { fill: #ECFDF5; stroke: #B7E4CE; stroke-width: 1; }
+    .pill-muted { fill: #F3F0EB; stroke: #E4E0DB; stroke-width: 1; }
+    .num { font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif; font-size: 11px; font-weight: 700; fill: #1B5E41; }
+    .title { font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif; font-size: 15px; font-weight: 700; fill: #1C1917; }
+    .sub { font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif; font-size: 12px; fill: #5A554F; }
+    .chip-text { font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif; font-size: 11px; font-weight: 600; fill: #1B5E41; }
+    .chip-muted { font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif; font-size: 11px; font-weight: 600; fill: #5A554F; }
+    .foot { font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif; font-size: 12px; fill: #5A554F; }
+    .foot-strong { font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif; font-size: 12px; font-weight: 700; fill: #1B5E41; }
+    .edge { stroke: #1B5E41; stroke-width: 2; fill: none; }
+  </style>
+
+  <!-- Outer rounded warm-paper canvas -->
+  <rect x="1" y="1" width="1128" height="268" rx="16" class="bg"/>
+
+  <!-- Node 1: Message Sources -->
+  <g transform="translate(24, 30)">
+    <rect width="188" height="176" rx="12" class="card"/>
+    <rect x="14" y="14" width="56" height="22" rx="11" class="pill"/>
+    <text x="42" y="29" text-anchor="middle" class="num">01 采集</text>
+    <text x="14" y="60" class="title">可插拔消息源</text>
+    <text x="14" y="84" class="sub">weflow-server (:5033)</text>
+    <text x="14" y="104" class="sub">WeFlow 客户端 (:5031)</text>
+    <text x="14" y="124" class="sub">qqflow-server (:5032)</text>
+    <rect x="14" y="140" width="160" height="24" rx="6" class="pill-muted"/>
+    <text x="94" y="156" text-anchor="middle" class="chip-muted">SSE 实时 + 增量回填</text>
+  </g>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="212" y1="118" x2="240" y2="118" class="edge" marker-end="url(#arrow)"/>
+
+  <!-- Node 2: Unified Filter -->
+  <g transform="translate(246, 30)">
+    <rect width="184" height="176" rx="12" class="card"/>
+    <rect x="14" y="14" width="56" height="22" rx="11" class="pill"/>
+    <text x="42" y="29" text-anchor="middle" class="num">02 过滤</text>
+    <text x="14" y="60" class="title">统一入口过滤</text>
+    <text x="14" y="84" class="sub">归一化 InternalMessage</text>
+    <text x="14" y="104" class="sub">自消息 / 会话白名单</text>
+    <text x="14" y="124" class="sub">已处理去重与原文落库</text>
+    <rect x="14" y="140" width="156" height="24" rx="6" class="pill-muted"/>
+    <text x="92" y="156" text-anchor="middle" class="chip-muted">核心骨架 · 零插件耦合</text>
+  </g>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="430" y1="118" x2="458" y2="118" class="edge" marker-end="url(#arrow)"/>
+
+  <!-- Node 3: 4-Stage Pipeline (accent) -->
+  <g transform="translate(464, 30)">
+    <rect width="234" height="176" rx="12" class="card-accent"/>
+    <rect x="14" y="14" width="76" height="22" rx="11" class="pill"/>
+    <text x="52" y="29" text-anchor="middle" class="num">03 管道插件</text>
+    <text x="14" y="60" class="title">四阶段处理流水线</text>
+    <rect x="14" y="74" width="98" height="26" rx="6" class="pill"/>
+    <text x="63" y="91" text-anchor="middle" class="chip-text">1. OCR 增强</text>
+    <rect x="122" y="74" width="98" height="26" rx="6" class="pill"/>
+    <text x="171" y="91" text-anchor="middle" class="chip-text">2. AI 分类</text>
+    <rect x="14" y="108" width="98" height="26" rx="6" class="pill"/>
+    <text x="63" y="125" text-anchor="middle" class="chip-text">3. 语义去重</text>
+    <rect x="122" y="108" width="98" height="26" rx="6" class="pill"/>
+    <text x="171" y="125" text-anchor="middle" class="chip-text">4. 同话题合并</text>
+    <rect x="14" y="142" width="206" height="22" rx="6" class="pill-muted"/>
+    <text x="117" y="157" text-anchor="middle" class="chip-muted">出站自动假名化 · 可选视觉分类</text>
+  </g>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="698" y1="118" x2="726" y2="118" class="edge" marker-end="url(#arrow)"/>
+
+  <!-- Node 4: SQLite Storage -->
+  <g transform="translate(732, 30)">
+    <rect width="164" height="176" rx="12" class="card"/>
+    <rect x="14" y="14" width="56" height="22" rx="11" class="pill"/>
+    <text x="42" y="29" text-anchor="middle" class="num">04 存储</text>
+    <text x="14" y="60" class="title">本地 SQLite</text>
+    <text x="14" y="84" class="sub">aiosqlite 异步 WAL</text>
+    <text x="14" y="104" class="sub">结构化卡片与原文</text>
+    <text x="14" y="124" class="sub">独立 RAG 索引库</text>
+    <rect x="14" y="140" width="136" height="24" rx="6" class="pill-muted"/>
+    <text x="82" y="156" text-anchor="middle" class="chip-muted">密钥走系统钥匙串</text>
+  </g>
+
+  <!-- Arrow 4 -> 5 -->
+  <line x1="896" y1="118" x2="924" y2="118" class="edge" marker-end="url(#arrow)"/>
+
+  <!-- Node 5: FastAPI + Frontend -->
+  <g transform="translate(930, 30)">
+    <rect width="176" height="176" rx="12" class="card"/>
+    <rect x="14" y="14" width="56" height="22" rx="11" class="pill"/>
+    <text x="42" y="29" text-anchor="middle" class="num">05 展示</text>
+    <text x="14" y="60" class="title">FastAPI + SSE</text>
+    <text x="14" y="84" class="sub">原生 HTML / CSS / JS</text>
+    <text x="14" y="104" class="sub">卡片审核 / 同主体折叠</text>
+    <text x="14" y="124" class="sub">日历 / 提醒 / 问一问</text>
+    <rect x="14" y="140" width="148" height="24" rx="6" class="pill"/>
+    <text x="88" y="156" text-anchor="middle" class="chip-text">localhost:3000 实时推送</text>
+  </g>
+
+  <!-- Bottom architecture contract strip -->
+  <line x1="24" y1="224" x2="1106" y2="224" stroke="#E4E0DB" stroke-width="1"/>
+  <text x="565" y="248" text-anchor="middle" class="foot"><tspan class="foot-strong">插件化边界</tspan><tspan>：核心仅保留存储、管道骨架、HTTP 与状态总线，永不直接依赖具体插件 · 支持 entry points 与 PLUGIN_PATH 第三方扩展</tspan></text>
+</svg>

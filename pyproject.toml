@@ -7,13 +7,41 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "briefdesk"
 version = "0.2.0"
-description = "简报台 - BRIEFDESK"
+description = "简报台（Brief Desk）：本地运行的微信 / QQ 群聊 AI 简报看板"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
-# PyPI 页面上的作者署名；不写 classifiers（许可已由 PEP 639 的 SPDX 字段表达）
+# PyPI 页面上的作者署名、关键词与非许可类分类器（许可已由上方 PEP 639 的
+# SPDX license 字段表达，因此严禁在此添加 License :: 分类器）
 authors = [{ name = "ren-yc" }]
+keywords = [
+    "briefdesk",
+    "wechat",
+    "qq",
+    "ai",
+    "llm",
+    "fastapi",
+    "sqlite",
+    "ocr",
+    "rag",
+    "self-hosted",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Web Environment",
+    "Framework :: FastAPI",
+    "Intended Audience :: End Users/Desktop",
+    "Natural Language :: Chinese (Simplified)",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Communications :: Chat",
+]
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.34",
@@ -49,11 +77,13 @@ dependencies = [
     "typing-extensions>=4.7",
 ]
 
-# 索引页面的 Homepage / Repository / Issues 三个入口都靠这里；必须放在 dependencies 之后——
+# 索引页面的 Homepage / Documentation / Repository / Changelog / Issues 入口都靠这里；必须放在 dependencies 之后——
 # TOML 的子表头会终止 [project] 表，之后再写的键会落进 [project.urls]
 [project.urls]
 Homepage = "https://github.com/ren-yc/briefdesk"
+Documentation = "https://github.com/ren-yc/briefdesk/blob/master/USAGE.md"
 Repository = "https://github.com/ren-yc/briefdesk"
+Changelog = "https://github.com/ren-yc/briefdesk/blob/master/CHANGELOG.md"
 Issues = "https://github.com/ren-yc/briefdesk/issues"
 
 [project.scripts]
