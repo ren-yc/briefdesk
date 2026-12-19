@@ -1,0 +1,19 @@
+# 只跟 github-actions：Python 依赖锁文件（requirements-dev.txt）需在本机
+# Windows + Python 3.12 下以 pip-compile --extra=dev --extra=ocr 解析生成，
+# 不交给 Linux 环境的 Dependabot 自动改写；Python 安全风险由仓库级
+# Dependabot alerts 告警 + 人工重编译闭环处理。
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 2
+    labels:
+      - dependencies
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      github-actions:
+        patterns:
+          - "*"

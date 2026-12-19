@@ -12,15 +12,22 @@
 
 ## 质量门禁（提交前本地全部通过，与 CI 及 AGENTS.md 对齐）
 
+常规改动完成「常规必选」分组即可；改动涉及打包配置、依赖、前端静态资源或 `vendor/` 时一并勾选打包项。
+
+### 常规必选
+
 - [ ] `python -m ruff check briefdesk/ tests/`
 - [ ] `python -m mypy briefdesk/ tests/`
 - [ ] `python -m pytest tests/`
 - [ ] `git diff --check`（无空白错误 / 冲突标记）
 - [ ] `git diff --check 4b825dc642cb6eb9a060e54bf8d69288fbee4904..HEAD`（空树口径：覆盖全部跟踪文件）
-- [ ] `python -m build --wheel` 与 `python -m twine check dist/*`（构建前清空 `dist/` **与 `build/`**——`build/lib` 是 setuptools 增量暂存，只清 dist/ 会拿上次构建的文件副本填新 wheel，门禁失明）
-- [ ] `python scripts/sdist_check.py`（sdist 成员与 wheel 运行时资源一一对应）
 - [ ] 敏感信息自查：不含真实密钥、Token、聊天记录、手机号等 PII
 - [ ] 注释 / 文档 / 提交信息中没有编号引用（`python scripts/forbidden_refs.py --tree` 无新增命中）
+
+### 涉及打包、依赖或运行时资源时勾选
+
+- [ ] `python -m build --wheel` 与 `python -m twine check dist/*`（构建前清空 `dist/` **与 `build/`**——`build/lib` 是 setuptools 增量暂存，只清 dist/ 会拿上次构建的文件副本填新 wheel，门禁失明）
+- [ ] `python scripts/sdist_check.py`（sdist 成员与 wheel 运行时资源一一对应）
 
 ## 测试
 
