@@ -2990,5 +2990,30 @@ class TestLegacyDatabaseUntouched:
         ], "旧库目录被写入新文件（迁移标记/副本？）"
 
 
+class TestRawMessagesSessionIndex(_InMemoryDbTest):
+    """raw_messages 联合索引创建与旧库无缝升级（不触碰 EXPECTED_SCHEMA）。"""
+
+    async def test_session_ts_index_created_and_old_db_without_it_validates(self):
+        from briefdesk.db import validate_schema
+
+        cursor = await self.db.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'raw_messages'"
+        )
+        names = {row["name"] for row in await cursor.fetchall()}
+        assert "idx_raw_messages_session_ts" in names
+
+        # 模拟不含该索引的旧库：validate_schema 必须通过，再次 init_schema 自动补建
+        await self.db.execute("DROP INDEX idx_raw_messages_session_ts")
+        await self.db.commit()
+        await validate_schema(self.db)
+        await init_schema(self.db)
+
+        cursor = await self.db.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'raw_messages'"
+        )
+        rebuilt = {row["name"] for row in await cursor.fetchall()}
+        assert "idx_raw_messages_session_ts" in rebuilt
+
+
 if __name__ == "__main__":
     unittest.main()

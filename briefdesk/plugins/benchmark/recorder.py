@@ -318,22 +318,32 @@ def _classify_case(
         return None, 0, 0
     # 消息字段与 classify 判官实际输入对齐（sysb 只消费 content）：不携带
     # sender_id/session_id 等身份字段——缩小用例文件的 PII 面与训练导出面
-    messages = [
-        _message_dict(
-            msg_id=m.msg_id,
-            content=m.content,
-            title=None,
-            sender_name=m.sender_name,
-            group_name=m.group_name,
-            timestamp=m.timestamp,
-            source=m.source,
+    # 排除 enrich 后跳过 classify 的孤立短句，并把 expected 下标压缩对齐到
+    # 实际送审消息列表，避免未送审短句混入用例成为伪负例。
+    skipped = batch.classify_skipped_indexes
+    orig_to_compact: dict[int, int] = {}
+    messages: list[dict[str, Any]] = []
+    for i, m in enumerate(batch.messages):
+        if i in skipped:
+            continue
+        orig_to_compact[i] = len(messages)
+        messages.append(
+            _message_dict(
+                msg_id=m.msg_id,
+                content=m.content,
+                title=None,
+                sender_name=m.sender_name,
+                group_name=m.group_name,
+                timestamp=m.timestamp,
+                source=m.source,
+            )
         )
-        for m in batch.messages
-    ]
+    if not messages:
+        return None, 0, 0
     expected = [
-        {"index": o.msg_index, "category": o.category}
+        {"index": orig_to_compact[o.msg_index], "category": o.category}
         for o in obs
-        if o.outcome == "include" and o.category
+        if o.outcome == "include" and o.category and o.msg_index in orig_to_compact
     ]
     included = sum(1 for o in obs if o.outcome == "include")
     uncertain = sum(1 for o in obs if o.outcome in ("uncertain", "error"))
@@ -345,7 +355,7 @@ def _classify_case(
             sorted(str(m.get("msg_id") or "") for m in messages),
         ),
         "note": (
-            f"由处理记录导出：{len(batch.messages)} 条批级判定"
+            f"由处理记录导出：{len(messages)} 条批级判定"
             f"（include {included} / uncertain+error {uncertain}）"
         ),
         "messages": messages,
@@ -486,6 +496,8 @@ def _record_classify_observations(batch: BatchContext) -> None:
                 observation.msg_index,
                 len(batch.messages),
             )
+            continue
+        if observation.msg_index in batch.classify_skipped_indexes:
             continue
         msg = batch.messages[observation.msg_index]
         _observations.append(

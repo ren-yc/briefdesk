@@ -552,7 +552,7 @@ class QqFlowPagingGuardTest(unittest.IsolatedAsyncioTestCase):
                 {
                     "messages": [
                         _qqflow_msg(1, now),
-                        {**_qqflow_msg(2, now), "content": "短"},  # 内容过短 → 预滤
+                        {**_qqflow_msg(2, now), "content": "好的"},  # 纯寒暄短句 → 预滤
                     ],
                     "hasMore": False,
                 }
@@ -1333,3 +1333,258 @@ class TestPollCycleTelemetryFlush:
             assert [
                 r for r in caplog.records if str(r.message).startswith("遥测")
             ], "DEBUG 下必须能看到遥测汇总行"
+
+
+class TestChronologicalBackfillAndQqReplyMapping:
+    """三源 REST 回填正序重排（含同秒数值 tie-breaker、文章拆条文档序）与 qqflow 引用翻译。"""
+
+    async def test_weflow_chronological_and_tiebreaker_and_appmsg_order(self):
+        from briefdesk.plugins.weflow.poller import poll as weflow_new_poll
+
+        now = int(time.time())
+        article_xml = (
+            "<msg><appmsg><mmreader><category>"
+            "<item><title>第一篇通知</title><summary>摘要一</summary><url>https://example.com/1</url></item>"
+            "<item><title>第二篇通知</title><summary>摘要二</summary><url>https://example.com/2</url></item>"
+            "</category></mmreader></appmsg></msg>"
+        )
+        pages = [
+            {
+                "messages": [
+                    # 同秒 sortSeq=20 / localId=10 / serverId="10"（最新）
+                    {
+                        "serverId": "10",
+                        "localId": 10,
+                        "localType": 1,
+                        "createTime": now,
+                        "sortSeq": 20,
+                        "isSend": 0,
+                        "senderUsername": "u1",
+                        "senderName": "甲",
+                        "content": "这是同秒较新的消息",
+                        "rawContent": "",
+                        "parsedContent": "",
+                        "media": None,
+                    },
+                    # 同秒 sortSeq=9 / localId=9 / serverId="9"（验证数值 9 < 10，非字典序）
+                    {
+                        "serverId": "9",
+                        "localId": 9,
+                        "localType": 1,
+                        "createTime": now,
+                        "sortSeq": 9,
+                        "isSend": 0,
+                        "senderUsername": "u1",
+                        "senderName": "甲",
+                        "content": "这是同秒较旧的消息",
+                        "rawContent": "",
+                        "parsedContent": "",
+                        "media": None,
+                    },
+                ],
+                "hasMore": True,
+            },
+            {
+                "messages": [
+                    # 更早一秒的文章卡片：拆条后必须保持 _1 先于 _2
+                    {
+                        "serverId": "5",
+                        "localId": 5,
+                        "localType": 21474836529,
+                        "createTime": now - 10,
+                        "sortSeq": 1,
+                        "isSend": 0,
+                        "senderUsername": "gh_1",
+                        "senderName": "公众号",
+                        "content": "[消息]",
+                        "rawContent": article_xml,
+                        "parsedContent": "",
+                        "media": None,
+                    }
+                ],
+                "hasMore": False,
+            },
+        ]
+
+        class _Client:
+            name = "weflow"
+
+            async def ensure_ready(self):
+                pass
+
+            async def fetch_contacts(self):
+                return {}
+
+            async def fetch_sessions(self):
+                return [{"username": "g1", "displayName": "群一", "type": 2}]
+
+            async def fetch_messages(
+                self, talker, start_ts=None, limit=200, offset=0, media=True, not_found_ok=True
+            ):
+                return pages[0] if offset == 0 else pages[1]
+
+        result = await weflow_new_poll(
+            _Client(),
+            _enabled("weflow", "g1"),
+            _no_processed,
+            window_start_by_session={"g1": now - _DAY},
+        )
+        assert [m.msg_id for m in result.messages] == ["5_1", "5_2", "9", "10"]
+
+    async def test_weflow_legacy_chronological_and_same_second_reverse_order(self):
+        now = int(time.time())
+        pages = [
+            {
+                "messages": [
+                    # 上游倒序：同秒 newer 在前、older 在后
+                    {
+                        "serverId": "20",
+                        "localType": 1,
+                        "createTime": now,
+                        "isSend": 0,
+                        "senderUsername": "u1",
+                        "content": "同秒后发的消息内容",
+                    },
+                    {
+                        "serverId": "10",
+                        "localType": 1,
+                        "createTime": now,
+                        "isSend": 0,
+                        "senderUsername": "u1",
+                        "content": "同秒先发的消息内容",
+                    },
+                ],
+                "hasMore": True,
+            },
+            {
+                "messages": [
+                    {
+                        "serverId": "3",
+                        "localType": 1,
+                        "createTime": now - 60,
+                        "isSend": 0,
+                        "senderUsername": "u1",
+                        "content": "一分钟前的历史消息",
+                    }
+                ],
+                "hasMore": False,
+            },
+        ]
+
+        class _Client:
+            name = "weflow-legacy"
+
+            async def fetch_contacts(self):
+                return {}
+
+            async def fetch_sessions(self):
+                return [{"id": "g1", "name": "群一", "type": "group"}]
+
+            async def fetch_group_members(self, talker):
+                return {}
+
+            async def fetch_messages(
+                self,
+                talker,
+                start_ts=None,
+                limit=500,
+                offset=0,
+                media=True,
+                not_found_ok=True,
+                retry_on_empty=True,
+            ):
+                return pages[0] if offset == 0 else pages[1]
+
+        result = await we_poll(
+            _Client(),
+            _enabled("weflow-legacy", "g1"),
+            _no_processed,
+            window_start_by_session={"g1": now - _DAY},
+        )
+        assert [m.msg_id for m in result.messages] == ["3", "10", "20"]
+
+    async def test_qqflow_chronological_numeric_local_id_and_reply_seq_mapping(self):
+        now = int(time.time())
+        # 构造倒序双页：含同秒 localId 9 vs 10、自消息目标(被 IGNORE_SELF 过滤但 seq 应可解析)、
+        # 已处理目标(seq 应可解析)、歧义 seq、以及窗口外未命中 seq
+        client = _QqScriptedClient(
+            [
+                {
+                    "messages": [
+                        {
+                            **_qqflow_msg(10, now),
+                            "serverId": "seq_10",
+                            "content": "同秒较新的回复消息",
+                            "replyToMessageId": "seq_self",
+                        },
+                        {
+                            **_qqflow_msg(9, now),
+                            "serverId": "seq_9",
+                            "content": "同秒较旧的回复消息",
+                            "replyToMessageId": "seq_done",
+                        },
+                        {
+                            **_qqflow_msg(8, now - 5),
+                            "serverId": "seq_8",
+                            "content": "回复歧义目标的消息",
+                            "replyToMessageId": "seq_dup",
+                        },
+                        {
+                            **_qqflow_msg(7, now - 10),
+                            "serverId": "seq_7",
+                            "content": "回复窗口外目标消息",
+                            "replyToMessageId": "seq_missing",
+                        },
+                    ],
+                    "hasMore": True,
+                },
+                {
+                    "messages": [
+                        # 自己发送的消息（IGNORE_SELF 开启时不产出，但仍建立 seq_self -> "6" 映射）
+                        {
+                            **_qqflow_msg(6, now - 20),
+                            "serverId": "seq_self",
+                            "isSend": 1,
+                            "content": "自己发出的原始提问",
+                        },
+                        # 已处理消息（不产出，但建立 seq_done -> "5" 映射）
+                        {
+                            **_qqflow_msg(5, now - 30),
+                            "serverId": "seq_done",
+                            "content": "已经处理过的通知消息",
+                        },
+                        # 两个不同 localId 共享同一 seq_dup -> 标歧义，不得猜测
+                        {
+                            **_qqflow_msg(4, now - 40),
+                            "serverId": "seq_dup",
+                            "content": "歧义目标二号消息",
+                        },
+                        {
+                            **_qqflow_msg(3, now - 50),
+                            "serverId": "seq_dup",
+                            "content": "歧义目标一号消息",
+                        },
+                    ],
+                    "hasMore": False,
+                },
+            ]
+        )
+
+        async def _processed(ids: list[str]) -> set[str]:
+            return {"5"} & set(ids)
+
+        with patch.object(config, "ignore_self", True):
+            result = await qq_poll(
+                client,
+                _enabled("qqflow", "g1"),
+                _processed,
+                window_start_by_session={"g1": now - _DAY},
+            )
+
+        # 顺序按 (createTime, localId) 数值升序：3, 4, 7, 8, 9, 10（9 在 10 之前）
+        assert [m.msg_id for m in result.messages] == ["3", "4", "7", "8", "9", "10"]
+        by_id = {m.msg_id: m for m in result.messages}
+        assert by_id["10"].reply_to_msg_id == "6", "被 IGNORE_SELF 过滤的原始消息仍应可解析引用"
+        assert by_id["9"].reply_to_msg_id == "5", "已处理过的原始消息仍应可解析引用"
+        assert by_id["8"].reply_to_msg_id == "", "歧义 serverId 必须留空不得猜测"
+        assert by_id["7"].reply_to_msg_id == "", "窗口外未命中 serverId 必须留空，绝不原样写入 seq"

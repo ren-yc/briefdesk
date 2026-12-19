@@ -1,5 +1,6 @@
 """pipeline 骨架与阶段插件测试：不触发真实 AI，DB 用内存库/桩。"""
 
+import asyncio
 import contextlib
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -202,10 +203,29 @@ class TestSplitBatches(unittest.TestCase):
         assert _split_batches([], 2) == []
 
     def test_exact(self):
-        assert [len(b) for b in _split_batches([1, 2, 3, 4], 2)] == [2, 2]
+        msgs = [_pipeline_msg(f"m{i}", session_id="s1") for i in range(4)]
+        assert [len(b) for b in _split_batches(msgs, 2)] == [2, 2]
 
     def test_remainder(self):
-        assert [len(b) for b in _split_batches([1, 2, 3], 2)] == [2, 1]
+        msgs = [_pipeline_msg(f"m{i}", session_id="s1") for i in range(3)]
+        assert [len(b) for b in _split_batches(msgs, 2)] == [2, 1]
+
+    def test_respects_source_and_session_boundaries(self):
+        """多会话交叉输入按 (source, session_id) 分组保序切批，每批仅含单会话。"""
+        m1 = _pipeline_msg("m1", session_id="s1")
+        m2 = _pipeline_msg("m2", session_id="s2")
+        m3 = _pipeline_msg("m3", session_id="s1")
+        m4 = _pipeline_msg("m4", session_id="s1")
+        m5 = _pipeline_msg("m5", session_id="s2")
+        m6 = _pipeline_msg("m6", session_id="s1")
+        m6.source = "qqflow"
+        batches = _split_batches([m1, m2, m3, m4, m5, m6], 2)
+        assert [[m.msg_id for m in b] for b in batches] == [
+            ["m1", "m3"],
+            ["m4"],
+            ["m2", "m5"],
+            ["m6"],
+        ]
 
 
 class TestOcrEnrich:
@@ -1965,7 +1985,10 @@ class TestMarkSkippedContract:
 
     async def test_explicit_all_excluded_marks_all(self):
         bctx = BatchContext(
-            messages=[_pipeline_msg("m1"), _pipeline_msg("m2")],
+            messages=[
+                _pipeline_msg("m1", content="c"),
+                _pipeline_msg("m2", content="c"),
+            ],
             client=_pipeline_client(),
         )
         bctx.outcomes = ClassifyOutcome(results=[], failed=[])
@@ -2266,6 +2289,776 @@ class TestPseudonymRestoreReachesItems(_StageTestBase):
         assert msg.group_name == "社团群"
         assert msg.sender_id == "u1"
         assert msg.session_id == "s"
+
+
+class TestSessionOrderedCommit:
+    """同会话跨批与跨调用的传递屏障有序提交回归。"""
+
+    @pytest.fixture(autouse=True)
+    def _setup_stages(self):
+        stages.reset()
+        stages.set_context(
+            PluginContext(
+                config=config,
+                publish_event=_noop_async,
+                subscribe_event=_noop_sync,
+                register_source=_noop_sync,
+                register_stage=_noop_sync,
+            )
+        )
+        yield
+        stages.reset()
+
+    async def test_single_call_same_session_ordered_cross_session_unblocked(self):
+        """同会话批0慢/批1快：前端并发，跨会话抢先入锁，同会话批0严格先于批1提交与收尾。"""
+        import briefdesk.pipeline as pipeline_mod
+
+        db = await aiosqlite.connect(":memory:")
+        db.row_factory = aiosqlite.Row
+        await init_schema(db)
+        events: list[str] = []
+        s1_b0_started = asyncio.Event()
+        s1_b1_started = asyncio.Event()
+        release_s1_b0 = asyncio.Event()
+
+        async def fake_classify(msgs):
+            first = msgs[0].msg_id
+            events.append(f"classify_start:{first}")
+            if first == "s1_0":
+                s1_b0_started.set()
+                await release_s1_b0.wait()
+            elif first == "s1_1":
+                s1_b1_started.set()
+            events.append(f"classify_end:{first}")
+            return ClassifyOutcome([], [])
+
+        async def dedup_run(bctx, ctx):
+            events.append(f"dedup:{bctx.messages[0].msg_id}")
+
+        async def merge_after(bctx, ctx):
+            events.append(f"after:{bctx.messages[0].msg_id}")
+
+        try:
+            stages.register_stage(_classify_stage(fake_classify))
+            stages.register_stage(_Stage("dedup", dedup_run))
+            stages.register_stage(_Stage("post_insert", _noop_async, after=merge_after))
+
+            with patch(
+                "briefdesk.pipeline.get_enabled_sessions",
+                new=AsyncMock(return_value=[{"session_id": "s1"}, {"session_id": "s2"}]),
+            ), patch(
+                "briefdesk.pipeline.get_enabled_categories",
+                new=AsyncMock(return_value=[{"name": "活动通知"}]),
+            ), patch(
+                "briefdesk.pipeline.are_messages_processed",
+                new=AsyncMock(return_value=set()),
+            ), patch(
+                "briefdesk.pipeline.bulk_insert_raw_messages", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.mark_messages_processed", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.publish_items_updated", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.publish_sync_progress", new=AsyncMock()
+            ), patch("briefdesk.db.get_db", new=AsyncMock(return_value=db)):
+                task = asyncio.create_task(
+                    process_all_batches(
+                        [
+                            _pipeline_msg("s1_0", session_id="s1", ts=1),
+                            _pipeline_msg("s1_1", session_id="s1", ts=2),
+                            _pipeline_msg("s2_0", session_id="s2", ts=3),
+                        ],
+                        _pipeline_client(),
+                        batch_size=1,
+                        origin="test",
+                    )
+                )
+                await asyncio.wait_for(s1_b0_started.wait(), timeout=2.0)
+                await asyncio.wait_for(s1_b1_started.wait(), timeout=2.0)
+                # s1_1 已完成 classify，且 s2_0 应在 s1_0 放行前就完成 dedup + after
+                for _ in range(30):
+                    if "after:s2_0" in events:
+                        break
+                    await asyncio.sleep(0.01)
+                assert "after:s2_0" in events, "不同会话不得被 s1_0 阻塞"
+                assert "dedup:s1_1" not in events, "同会话批1不得越过未完成的批0入锁"
+                release_s1_b0.set()
+                ok = await task
+            assert ok
+            assert events.index("after:s1_0") < events.index("dedup:s1_1")
+            assert not pipeline_mod._session_commit_tails
+        finally:
+            await db.close()
+
+    async def test_cross_call_entry_query_blocked_still_commits_first(self):
+        """入口查询阻塞反例：调用 A 卡在 get_enabled_sessions，后调用 B 仍不得抢先提交。"""
+        import briefdesk.pipeline as pipeline_mod
+
+        db = await aiosqlite.connect(":memory:")
+        db.row_factory = aiosqlite.Row
+        await init_schema(db)
+        order: list[str] = []
+        a_in_entry = asyncio.Event()
+        release_a_entry = asyncio.Event()
+        b_classified = asyncio.Event()
+        entry_call_no = 0
+
+        async def gated_enabled_sessions(source):
+            nonlocal entry_call_no
+            entry_call_no += 1
+            if entry_call_no == 1:
+                a_in_entry.set()
+                await release_a_entry.wait()
+            return [{"session_id": "s1"}]
+
+        async def fake_classify(msgs):
+            if msgs[0].msg_id == "b1":
+                b_classified.set()
+            return ClassifyOutcome([], [])
+
+        async def dedup_run(bctx, ctx):
+            order.append(f"dedup:{bctx.messages[0].msg_id}")
+
+        async def merge_after(bctx, ctx):
+            order.append(f"after:{bctx.messages[0].msg_id}")
+
+        try:
+            stages.register_stage(_classify_stage(fake_classify))
+            stages.register_stage(_Stage("dedup", dedup_run))
+            stages.register_stage(_Stage("post_insert", _noop_async, after=merge_after))
+            with patch(
+                "briefdesk.pipeline.get_enabled_sessions",
+                new=gated_enabled_sessions,
+            ), patch(
+                "briefdesk.pipeline.get_enabled_categories",
+                new=AsyncMock(return_value=[{"name": "活动通知"}]),
+            ), patch(
+                "briefdesk.pipeline.are_messages_processed",
+                new=AsyncMock(return_value=set()),
+            ), patch(
+                "briefdesk.pipeline.bulk_insert_raw_messages", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.mark_messages_processed", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.publish_items_updated", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.publish_sync_progress", new=AsyncMock()
+            ), patch("briefdesk.db.get_db", new=AsyncMock(return_value=db)):
+                task_a = asyncio.create_task(
+                    process_all_batches(
+                        [_pipeline_msg("a1", session_id="s1", ts=1)],
+                        _pipeline_client(),
+                        batch_size=10,
+                        origin="backfill",
+                    )
+                )
+                await asyncio.wait_for(a_in_entry.wait(), timeout=2.0)
+                task_b = asyncio.create_task(
+                    process_all_batches(
+                        [_pipeline_msg("b1", session_id="s1", ts=2)],
+                        _pipeline_client(),
+                        batch_size=10,
+                        origin="realtime",
+                    )
+                )
+                await asyncio.wait_for(b_classified.wait(), timeout=2.0)
+                await asyncio.sleep(0.02)
+                assert order == [], "A 仍在入口查询，B 绝不得抢先入锁提交"
+                release_a_entry.set()
+                ok_a, ok_b = await asyncio.gather(task_a, task_b)
+            assert ok_a and ok_b
+            assert order == ["dedup:a1", "after:a1", "dedup:b1", "after:b1"]
+            assert not pipeline_mod._session_commit_tails
+        finally:
+            await db.close()
+
+    async def test_cancel_middle_calls_preserves_transitive_barrier_and_drains(self):
+        """传递屏障反例：前驱慢收尾，两个中间调用（多批与单批）连续取消，末尾调用仍须等待前驱完整收尾且字典排空。"""
+        import briefdesk.pipeline as pipeline_mod
+        from briefdesk.status import get_sync_progress
+
+        db = await aiosqlite.connect(":memory:")
+        db.row_factory = aiosqlite.Row
+        await init_schema(db)
+        events: list[str] = []
+        a_in_after = asyncio.Event()
+        release_a_after = asyncio.Event()
+        c_classified = asyncio.Event()
+
+        async def fake_classify(msgs):
+            if msgs[0].msg_id == "c1":
+                c_classified.set()
+            return ClassifyOutcome([], [])
+
+        async def dedup_run(bctx, ctx):
+            events.append(f"dedup:{bctx.messages[0].msg_id}")
+
+        async def merge_after(bctx, ctx):
+            mid = bctx.messages[0].msg_id
+            events.append(f"after_start:{mid}")
+            if mid == "a1":
+                a_in_after.set()
+                await release_a_after.wait()
+            events.append(f"after_end:{mid}")
+
+        try:
+            stages.register_stage(_classify_stage(fake_classify))
+            stages.register_stage(_Stage("dedup", dedup_run))
+            stages.register_stage(_Stage("post_insert", _noop_async, after=merge_after))
+            with patch(
+                "briefdesk.pipeline.get_enabled_sessions",
+                new=AsyncMock(return_value=[{"session_id": "s1"}]),
+            ), patch(
+                "briefdesk.pipeline.get_enabled_categories",
+                new=AsyncMock(return_value=[{"name": "活动通知"}]),
+            ), patch(
+                "briefdesk.pipeline.are_messages_processed",
+                new=AsyncMock(return_value=set()),
+            ), patch(
+                "briefdesk.pipeline.bulk_insert_raw_messages", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.mark_messages_processed", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.publish_items_updated", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.publish_sync_progress", new=AsyncMock()
+            ), patch("briefdesk.db.get_db", new=AsyncMock(return_value=db)):
+                task_a = asyncio.create_task(
+                    process_all_batches(
+                        [_pipeline_msg("a1", session_id="s1", ts=1)],
+                        _pipeline_client(),
+                        batch_size=1,
+                        origin="test",
+                    )
+                )
+                await asyncio.wait_for(a_in_after.wait(), timeout=2.0)
+
+                # 两个中间调用（先多批、后单批）先后入队等待前驱
+                task_b = asyncio.create_task(
+                    process_all_batches(
+                        [
+                            _pipeline_msg("b1", session_id="s1", ts=2),
+                            _pipeline_msg("b2", session_id="s1", ts=3),
+                        ],
+                        _pipeline_client(),
+                        batch_size=1,
+                        origin="test",
+                    )
+                )
+                task_b2 = asyncio.create_task(
+                    process_all_batches(
+                        [_pipeline_msg("b3", session_id="s1", ts=4)],
+                        _pipeline_client(),
+                        batch_size=1,
+                        origin="test",
+                    )
+                )
+                task_c = asyncio.create_task(
+                    process_all_batches(
+                        [_pipeline_msg("c1", session_id="s1", ts=5)],
+                        _pipeline_client(),
+                        batch_size=1,
+                        origin="test",
+                    )
+                )
+                await asyncio.wait_for(c_classified.wait(), timeout=2.0)
+
+                # 连续取消两个中间调用：必须立刻取消完毕不阻塞等待前驱
+                task_b.cancel()
+                task_b2.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task_b, timeout=1.0)
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task_b2, timeout=1.0)
+
+                await asyncio.sleep(0.02)
+                assert "dedup:c1" not in events, "取消中间调用绝不得切断前驱屏障让末尾调用抢跑"
+                release_a_after.set()
+                ok_a, ok_c = await asyncio.gather(task_a, task_c)
+
+            assert ok_a and ok_c
+            assert events.index("after_end:a1") < events.index("dedup:c1")
+            assert not pipeline_mod._session_commit_tails, "全部完成后尾字典必须排空"
+            assert get_sync_progress()["pendingCount"] == 0, "取消与正常混合收尾后进度必须归零"
+        finally:
+            await db.close()
+
+    async def test_after_run_failure_reaps_progress_and_releases_ticket(self):
+        """after_run 抛错时同步进度精确归零且释放屏障，不阻塞后续调用。"""
+        import briefdesk.pipeline as pipeline_mod
+        from briefdesk.status import get_sync_progress
+
+        db = await aiosqlite.connect(":memory:")
+        db.row_factory = aiosqlite.Row
+        await init_schema(db)
+        fail_once = True
+
+        async def flaky_after(bctx, ctx):
+            nonlocal fail_once
+            if fail_once:
+                fail_once = False
+                raise RuntimeError("after_run boom")
+
+        try:
+            stages.register_stage(_classify_stage(_outcome_fn([], [])))
+            stages.register_stage(_Stage("dedup", _noop_async))
+            stages.register_stage(_Stage("post_insert", _noop_async, after=flaky_after))
+            with patch(
+                "briefdesk.pipeline.get_enabled_sessions",
+                new=AsyncMock(return_value=[{"session_id": "s1"}]),
+            ), patch(
+                "briefdesk.pipeline.get_enabled_categories",
+                new=AsyncMock(return_value=[{"name": "活动通知"}]),
+            ), patch(
+                "briefdesk.pipeline.are_messages_processed",
+                new=AsyncMock(return_value=set()),
+            ), patch(
+                "briefdesk.pipeline.bulk_insert_raw_messages", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.mark_messages_processed", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.publish_items_updated", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.publish_sync_progress", new=AsyncMock()
+            ), patch("briefdesk.db.get_db", new=AsyncMock(return_value=db)):
+                with pytest.raises(RuntimeError, match="after_run boom"):
+                    await process_all_batches(
+                        [_pipeline_msg("m1", session_id="s1")],
+                        _pipeline_client(),
+                        batch_size=10,
+                        origin="test",
+                    )
+                assert get_sync_progress()["pendingCount"] == 0
+                assert not pipeline_mod._session_commit_tails
+                ok = await process_all_batches(
+                    [_pipeline_msg("m2", session_id="s1")],
+                    _pipeline_client(),
+                    batch_size=10,
+                    origin="test",
+                )
+                assert ok
+                assert get_sync_progress()["pendingCount"] == 0
+                assert not pipeline_mod._session_commit_tails
+        finally:
+            await db.close()
+
+    async def test_notification_failure_and_active_consumer_cancel_reap_cleanly(self):
+        """通知抛错与取消活动消费者时：任务回收、进度归零、后继释放且尾字典排空。"""
+        import briefdesk.pipeline as pipeline_mod
+        from briefdesk.status import get_sync_progress
+
+        db = await aiosqlite.connect(":memory:")
+        db.row_factory = aiosqlite.Row
+        await init_schema(db)
+        try:
+            # 1) publish_sync_progress 在批完成后抛错：进度已扣且屏障释放，后继可继续
+            stages.register_stage(_classify_stage(_outcome_fn([], [])))
+            stages.register_stage(_Stage("dedup", _noop_async))
+            progress_calls = 0
+
+            async def flaky_progress(_snap):
+                nonlocal progress_calls
+                progress_calls += 1
+                if progress_calls == 2:
+                    raise RuntimeError("notify boom")
+
+            with patch(
+                "briefdesk.pipeline.get_enabled_sessions",
+                new=AsyncMock(return_value=[{"session_id": "s1"}]),
+            ), patch(
+                "briefdesk.pipeline.get_enabled_categories",
+                new=AsyncMock(return_value=[{"name": "活动通知"}]),
+            ), patch(
+                "briefdesk.pipeline.are_messages_processed",
+                new=AsyncMock(return_value=set()),
+            ), patch(
+                "briefdesk.pipeline.bulk_insert_raw_messages", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.mark_messages_processed", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.publish_items_updated", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.publish_sync_progress", new=flaky_progress
+            ), patch("briefdesk.db.get_db", new=AsyncMock(return_value=db)):
+                with pytest.raises(RuntimeError, match="notify boom"):
+                    await process_all_batches(
+                        [_pipeline_msg("n1", session_id="s1")],
+                        _pipeline_client(),
+                        batch_size=10,
+                        origin="test",
+                    )
+                assert get_sync_progress()["pendingCount"] == 0
+                assert not pipeline_mod._session_commit_tails
+                ok_next = await process_all_batches(
+                    [_pipeline_msg("n2", session_id="s1")],
+                    _pipeline_client(),
+                    batch_size=10,
+                    origin="test",
+                )
+                assert ok_next
+
+            # 2) 取消正在 after_run 中的活动消费者：任务回收、进度归零、后继立即放行
+            stages.reset()
+            stages.set_context(
+                PluginContext(
+                    config=config,
+                    publish_event=_noop_async,
+                    subscribe_event=_noop_sync,
+                    register_source=_noop_sync,
+                    register_stage=_noop_sync,
+                )
+            )
+            in_after = asyncio.Event()
+            never = asyncio.Event()
+            done_ids: list[str] = []
+
+            async def blocking_after(bctx, ctx):
+                mid = bctx.messages[0].msg_id
+                if mid == "active1":
+                    in_after.set()
+                    await never.wait()
+                done_ids.append(mid)
+
+            stages.register_stage(_classify_stage(_outcome_fn([], [])))
+            stages.register_stage(_Stage("dedup", _noop_async))
+            stages.register_stage(_Stage("post_insert", _noop_async, after=blocking_after))
+            with patch(
+                "briefdesk.pipeline.get_enabled_sessions",
+                new=AsyncMock(return_value=[{"session_id": "s1"}]),
+            ), patch(
+                "briefdesk.pipeline.get_enabled_categories",
+                new=AsyncMock(return_value=[{"name": "活动通知"}]),
+            ), patch(
+                "briefdesk.pipeline.are_messages_processed",
+                new=AsyncMock(return_value=set()),
+            ), patch(
+                "briefdesk.pipeline.bulk_insert_raw_messages", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.mark_messages_processed", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.publish_items_updated", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.publish_sync_progress", new=AsyncMock()
+            ), patch("briefdesk.db.get_db", new=AsyncMock(return_value=db)):
+                t_active = asyncio.create_task(
+                    process_all_batches(
+                        [_pipeline_msg("active1", session_id="s1")],
+                        _pipeline_client(),
+                        batch_size=10,
+                        origin="test",
+                    )
+                )
+                await asyncio.wait_for(in_after.wait(), timeout=2.0)
+                t_succ = asyncio.create_task(
+                    process_all_batches(
+                        [_pipeline_msg("succ1", session_id="s1")],
+                        _pipeline_client(),
+                        batch_size=10,
+                        origin="test",
+                    )
+                )
+                t_active.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(t_active, timeout=1.0)
+                ok_succ = await asyncio.wait_for(t_succ, timeout=2.0)
+            assert ok_succ
+            assert done_ids == ["succ1"]
+            assert get_sync_progress()["pendingCount"] == 0
+            assert not pipeline_mod._session_commit_tails
+        finally:
+            await db.close()
+
+
+class TestIsolatedShortMessageSkip:
+    """孤立短句跳过 classify、终态防钉窗、非幂等浅拷贝重映射、子集越界防御与 recorder 零污染。"""
+
+    @pytest.fixture(autouse=True)
+    def _setup_stages(self):
+        stages.reset()
+        stages.set_context(
+            PluginContext(
+                config=config,
+                publish_event=_noop_async,
+                subscribe_event=_noop_sync,
+                register_source=_noop_sync,
+                register_stage=_noop_sync,
+            )
+        )
+        yield
+        stages.reset()
+
+    async def test_all_short_batch_skips_classify_marks_processed_no_pinning_no_recorder(
+        self,
+    ):
+        from briefdesk.db import get_oldest_unprocessed_by_session
+        from briefdesk.plugins.benchmark import recorder as bench_recorder
+        from briefdesk.plugins.benchmark.plugin import BenchmarkPlugin
+
+        db = await aiosqlite.connect(":memory:")
+        db.row_factory = aiosqlite.Row
+        await init_schema(db)
+        classify_called = 0
+
+        async def spy_classify(msgs):
+            nonlocal classify_called
+            classify_called += 1
+            return ClassifyOutcome([], [])
+
+        bench_recorder.reset()
+        bench_recorder.set_enabled(True)
+        try:
+            stages.register_stage(_classify_stage(spy_classify))
+            stages.register_stage(_Stage("dedup", _noop_async))
+            stages.register_stage(BenchmarkPlugin())
+            with patch(
+                "briefdesk.pipeline.get_enabled_sessions",
+                new=AsyncMock(return_value=[{"session_id": "s1"}]),
+            ), patch(
+                "briefdesk.pipeline.get_enabled_categories",
+                new=AsyncMock(return_value=[{"name": "活动通知"}]),
+            ), patch(
+                "briefdesk.pipeline.publish_items_updated", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.publish_sync_progress", new=AsyncMock()
+            ), patch("briefdesk.db.get_db", new=AsyncMock(return_value=db)):
+                ok = await process_all_batches(
+                    [
+                        _pipeline_msg("short1", content="已出", session_id="s1", ts=100),
+                        _pipeline_msg("short2", content="50r", session_id="s1", ts=101),
+                    ],
+                    _pipeline_client(),
+                    batch_size=10,
+                    origin="test",
+                )
+                oldest = await get_oldest_unprocessed_by_session("weflow-legacy")
+            assert ok is True
+            assert classify_called == 0, "全批孤立短句不得调用 classify"
+            assert oldest == {}, "孤立短句已标 processed，绝不触发钉窗"
+
+            cur = await db.execute("SELECT msg_id FROM raw_messages ORDER BY msg_id")
+            assert [r["msg_id"] for r in await cur.fetchall()] == ["short1", "short2"]
+            cur = await db.execute("SELECT msg_id FROM processed_messages ORDER BY msg_id")
+            assert [r["msg_id"] for r in await cur.fetchall()] == ["short1", "short2"]
+            cur = await db.execute(
+                "SELECT msg_id, content FROM enriched_messages ORDER BY msg_id"
+            )
+            assert [(r["msg_id"], r["content"]) for r in await cur.fetchall()] == [
+                ("short1", "已出"),
+                ("short2", "50r"),
+            ]
+            assert bench_recorder.stats()["total"] == 0, "不得产生 classify 用例"
+            assert bench_recorder.stats()["observations"] == 0, "不得产生 exclude 观察"
+        finally:
+            bench_recorder.reset()
+            await db.close()
+
+    async def test_mixed_batch_non_idempotent_remap_shallow_copy_and_recorder_compaction(
+        self,
+    ):
+        """非幂等 index_map=[1, 2] + 真实 ClassifyPlugin 浅拷贝：严禁二次映射到 2，recorder 压缩对齐。"""
+        from briefdesk.plugins.benchmark import recorder as bench_recorder
+        from briefdesk.plugins.benchmark.plugin import BenchmarkPlugin
+        from briefdesk.plugins.classify.plugin import ClassifyPlugin
+        from briefdesk.types import ClassifyObservation
+
+        db = await aiosqlite.connect(":memory:")
+        db.row_factory = aiosqlite.Row
+        await init_schema(db)
+        seen_sub_ids: list[str] = []
+        recorded_bctx: list[BatchContext] = []
+
+        async def fake_classify_batch(messages, *, vision_images=None):
+            seen_sub_ids.extend(m.msg_id for m in messages)
+            # 子集坐标：0 -> longA(include), 1 -> longB(exclude)
+            obs0 = ClassifyObservation(
+                msg_index=0, outcome="include", category="活动通知", key="讲座"
+            )
+            obs1 = ClassifyObservation(msg_index=1, outcome="exclude")
+            return ClassifyOutcome(
+                results=[
+                    ClassifyResult(
+                        msg_index=0, category="活动通知", summary="讲座通知", quote=messages[0].content
+                    )
+                ],
+                failed=[],
+                time_indexes=[0],
+                observations=[obs0, obs1],
+            )
+
+        classify_plugin = ClassifyPlugin()
+        classify_plugin._classify_batch = fake_classify_batch
+
+        async def probe_post(bctx, ctx):
+            recorded_bctx.append(bctx)
+
+        bench_recorder.reset()
+        bench_recorder.set_enabled(True)
+        try:
+            stages.register_stage(classify_plugin)
+            _install_dedup_stage(_dedup_engine_mock())
+            stages.register_stage(_Stage("post_insert", probe_post, priority=0))
+            stages.register_stage(BenchmarkPlugin())
+            with patch(
+                "briefdesk.pipeline.get_enabled_sessions",
+                new=AsyncMock(return_value=[{"session_id": "s1"}]),
+            ), patch(
+                "briefdesk.pipeline.get_enabled_categories",
+                new=AsyncMock(return_value=[{"name": "活动通知"}]),
+            ), patch(
+                "briefdesk.pipeline.publish_items_updated", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.publish_sync_progress", new=AsyncMock()
+            ), patch("briefdesk.db.get_db", new=AsyncMock(return_value=db)):
+                ok = await process_all_batches(
+                    [
+                        _pipeline_msg("short0", content="已出", session_id="s1", ts=1),
+                        _pipeline_msg(
+                            "longA", content="明晚七点学术报告厅有讲座", session_id="s1", ts=2
+                        ),
+                        _pipeline_msg(
+                            "longB", content="今天食堂新开了窗口挺好吃", session_id="s1", ts=3
+                        ),
+                    ],
+                    _pipeline_client(),
+                    batch_size=10,
+                    origin="test",
+                )
+            assert ok is True
+            assert seen_sub_ids == ["longA", "longB"], "只有长消息进入 classify"
+            assert len(recorded_bctx) == 1
+            bctx = recorded_bctx[0]
+            assert bctx.classify_skipped_indexes == {0}
+            assert bctx.outcomes is not None
+            assert [r.msg_index for r in bctx.outcomes.results] == [1]
+            assert bctx.outcomes.time_indexes == [1]
+            # 关键断言：浅拷贝下绝不发生 0->1->2 二次映射
+            assert [o.msg_index for o in bctx.outcomes.observations] == [1, 2]
+            assert [o.msg_index for o in bctx.classify_checks] == [1, 2]
+
+            # recorder 导出的 classify 用例必须排除短句并压缩 expected index 为 0
+            cases = bench_recorder._cases["classify"]
+            assert len(cases) == 1
+            assert [m["msg_id"] for m in cases[0]["messages"]] == ["longA", "longB"]
+            assert cases[0]["expected"] == [{"index": 0, "category": "活动通知"}]
+            assert [o["msg_id"] for o in bench_recorder._observations] == [
+                "longA",
+                "longB",
+            ]
+        finally:
+            bench_recorder.reset()
+            await db.close()
+
+    async def test_subset_out_of_bounds_index_dropped_cannot_insert_short_message(self):
+        """子集越界反例：[长A, 长B, 短句]，违约分类返回 msg_index=2 不得把短句入卡。"""
+        db = await aiosqlite.connect(":memory:")
+        db.row_factory = aiosqlite.Row
+        await init_schema(db)
+
+        async def buggy_classify(sub_msgs):
+            assert len(sub_msgs) == 2
+            # 2 对子集越界，但在完整批恰好指向 short2
+            return ClassifyOutcome(
+                results=[
+                    ClassifyResult(
+                        msg_index=2, category="活动通知", summary="误入卡", quote="已出"
+                    )
+                ],
+                failed=[],
+            )
+
+        try:
+            stages.register_stage(_classify_stage(buggy_classify))
+            _install_dedup_stage(_dedup_engine_mock())
+            with patch(
+                "briefdesk.pipeline.get_enabled_sessions",
+                new=AsyncMock(return_value=[{"session_id": "s1"}]),
+            ), patch(
+                "briefdesk.pipeline.get_enabled_categories",
+                new=AsyncMock(return_value=[{"name": "活动通知"}]),
+            ), patch(
+                "briefdesk.pipeline.publish_items_updated", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.publish_sync_progress", new=AsyncMock()
+            ), patch("briefdesk.db.get_db", new=AsyncMock(return_value=db)):
+                ok = await process_all_batches(
+                    [
+                        _pipeline_msg("longA", content="第一条普通长消息内容", session_id="s1"),
+                        _pipeline_msg("longB", content="第二条普通长消息内容", session_id="s1"),
+                        _pipeline_msg("short2", content="已出", session_id="s1"),
+                    ],
+                    _pipeline_client(),
+                    batch_size=10,
+                    origin="test",
+                )
+            assert ok is True
+            cur = await db.execute("SELECT COUNT(*) AS cnt FROM items")
+            assert (await cur.fetchone())["cnt"] == 0, "越界下标绝不得把未分类短句误入卡"
+            cur = await db.execute("SELECT msg_id FROM processed_messages ORDER BY msg_id")
+            assert [r["msg_id"] for r in await cur.fetchall()] == [
+                "longA",
+                "longB",
+                "short2",
+            ]
+        finally:
+            await db.close()
+
+    async def test_short_image_after_ocr_or_vision_not_skipped_and_none_outcome_preserved(
+        self,
+    ):
+        """独立验证 OCR 变长（无图）、vision_images（无 image_urls）、带图未富化三个判据；违约 outcomes=None 整批不标 processed。"""
+        db = await aiosqlite.connect(":memory:")
+        db.row_factory = aiosqlite.Row
+        await init_schema(db)
+        seen_ids: list[str] = []
+
+        async def fake_enrich(bctx, ctx):
+            for m in bctx.messages:
+                if m.msg_id == "img_ocr":
+                    # 无 image_urls 但富化后变长 -> 仅靠正文长度判据进入 classify
+                    m.content = "[OCR]\n周五晚七点二教举办讲座"
+                elif m.msg_id == "img_vis":
+                    # 无 image_urls 且正文仍短，但存在 vision_images -> 仅靠 vision_images 判据进入 classify
+                    bctx.vision_images[(m.source, m.msg_id)] = [b"jpeg"]
+
+        async def none_outcome_classify(bctx, ctx):
+            seen_ids.extend(m.msg_id for m in bctx.messages)
+            # 故意不写 bctx.outcomes（模拟插件契约违约）
+
+        try:
+            stages.register_stage(_Stage("enrich", fake_enrich))
+            stages.register_stage(_Stage("classify", none_outcome_classify))
+            stages.register_stage(_Stage("dedup", _noop_async))
+            m_ocr = _pipeline_msg("img_ocr", content="图", session_id="s1")
+            m_vis = _pipeline_msg("img_vis", content="图", session_id="s1")
+            # 带图但 OCR 失败保留原短文且无 vision_images -> 仅靠 image_urls 判据进入 classify
+            m_img_fail = _pipeline_msg("img_fail", content="图", session_id="s1")
+            m_img_fail.image_urls = ["c.jpg"]
+            m_short = _pipeline_msg("pure_short", content="已出", session_id="s1")
+            with patch(
+                "briefdesk.pipeline.get_enabled_sessions",
+                new=AsyncMock(return_value=[{"session_id": "s1"}]),
+            ), patch(
+                "briefdesk.pipeline.get_enabled_categories",
+                new=AsyncMock(return_value=[{"name": "活动通知"}]),
+            ), patch(
+                "briefdesk.pipeline.publish_items_updated", new=AsyncMock()
+            ), patch(
+                "briefdesk.pipeline.publish_sync_progress", new=AsyncMock()
+            ), patch("briefdesk.db.get_db", new=AsyncMock(return_value=db)):
+                ok = await process_all_batches(
+                    [m_ocr, m_vis, m_img_fail, m_short],
+                    _pipeline_client(),
+                    batch_size=10,
+                    origin="test",
+                )
+            assert seen_ids == ["img_ocr", "img_vis", "img_fail"], (
+                "富化变长、vision_images 与带图短句各自独立不跳过 classify"
+            )
+            assert ok is False, "存在待分类消息且 outcomes is None 时必须暴露契约违约返回 False"
+            cur = await db.execute("SELECT COUNT(*) AS cnt FROM processed_messages")
+            assert (await cur.fetchone())["cnt"] == 0, "违约整批不得标记 processed"
+        finally:
+            await db.close()
 
 
 if __name__ == "__main__":

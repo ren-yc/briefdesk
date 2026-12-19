@@ -361,9 +361,10 @@ class TestWeflowPollerSelfDrop:
                 self._enabled(),
                 self._no_processed,
             )
-        assert [m.msg_id for m in result.messages] == ["1", "2"]
-        assert result.messages[0].is_self
-        assert not result.messages[1].is_self
+        # 同秒倒序输入 ["1", "2"] 经正序重排后按反向序号输出 ["2", "1"]
+        assert [m.msg_id for m in result.messages] == ["2", "1"]
+        assert not result.messages[0].is_self
+        assert result.messages[1].is_self
 
 
 class TestQqflowPollerSelfDrop:
@@ -541,7 +542,60 @@ class TestSelfCheckCache:
             listener._self_check_cache["other"] = (
                 time_module.monotonic() - 61.0,
                 False,
+                "",
             )
             await self._handle(listener, rawid="other")
         assert client.lookup_message.await_count == 2
         assert listener._self_check_cache["other"][0] >= 0
+
+    async def test_backfills_sender_id_and_restores_from_cache(self):
+        """IGNORE_SELF 开启回查命中时顺带回填 sender_id，缓存命中也保留该 sender_id。"""
+        listener, client = self._make_listener()
+        with patch.object(config, "ignore_self", True), patch.object(
+            config, "realtime_batch_max_count", 10
+        ):
+            await self._handle(listener, rawid="42")
+            first_msg = listener._batch_buffer._buffer[-1]
+            assert first_msg.sender_id == "u_0"
+            assert listener._self_check_cache["42"][2] == "u_0"
+
+            # 模拟断线重连后去重集已重置、但 TTL 缓存仍有效：不再调 REST 且仍回填 sender_id
+            listener._seen.clear()
+            listener._seen_order.clear()
+            await self._handle(listener, rawid="42")
+            second_msg = listener._batch_buffer._buffer[-1]
+            assert second_msg.sender_id == "u_0"
+        client.lookup_message.assert_awaited_once()
+
+    async def test_sender_id_stays_empty_when_lookup_misses_fails_or_disabled(self):
+        """回查未命中、抛错或 IGNORE_SELF 关闭时 fail-open 且 sender_id 为空串。"""
+        listener, client = self._make_listener()
+        with patch.object(config, "realtime_batch_max_count", 10):
+            # 1) IGNORE_SELF=False：零 REST 回查，sender_id 保持空串
+            with patch.object(config, "ignore_self", False):
+                await listener._handle_event(
+                    {
+                        "event": "message.new",
+                        "sessionId": "g1",
+                        "sessionType": "group",
+                        "groupName": "群",
+                        "rawid": "101",
+                        "sourceName": "甲",
+                        "content": "测试消息内容",
+                        "timestamp": 1000,
+                    }
+                )
+            assert listener._batch_buffer._buffer[-1].sender_id == ""
+            client.lookup_message.assert_not_awaited()
+
+            # 2) 回查未命中（返回 None）
+            client.lookup_message = AsyncMock(return_value=None)
+            with patch.object(config, "ignore_self", True):
+                await self._handle(listener, rawid="102")
+            assert listener._batch_buffer._buffer[-1].sender_id == ""
+
+            # 3) 回查抛错
+            client.lookup_message = AsyncMock(side_effect=RuntimeError("boom"))
+            with patch.object(config, "ignore_self", True):
+                await self._handle(listener, rawid="103")
+            assert listener._batch_buffer._buffer[-1].sender_id == ""

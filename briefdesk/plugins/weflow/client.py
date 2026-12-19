@@ -122,9 +122,11 @@ class WeFlowMessage(TypedDict):
 
     serverId: str  # 消息唯一 id（字符串，SSE rawid 同值）—— msg_id 来源
     localId: int  # rowid 数字
-    localType: int  # 1 = 文本, 3 = 图片, 34 = 语音, 0x500000031 = 文章卡片
+    localType: int  # 1 = 文本, 3 = 图片, 34 = 语音, 0x500000031 = 文章卡片, 0x3900000031 = 引用回复
+    baseType: NotRequired[int]  # localType 低 32 位基础类型（上游原生面拆出）
+    appmsgSubtype: NotRequired[int | None]  # localType 高 32 位 appmsg 子类型
     createTime: int  # 秒级 Unix
-    sortSeq: int  # 上游水位排序键之一（本仓库不使用）
+    sortSeq: int  # 上游同秒排序键（正序回填 tie-breaker）
     isSend: int  # 0 = 收到, 1 = 自己发送
     senderUsername: str  # 发送者 wxid（稳定去重键）
     senderName: str  # 上游已解析的发送者显示名：备注 > 昵称 > wxid（index
@@ -133,8 +135,8 @@ class WeFlowMessage(TypedDict):
     content: str  # 解析后文本（媒体消息为 [图片]/[语音] 等占位符）
     rawContent: str  # 原始内容（文章卡片为 <msg><appmsg> XML）
     parsedContent: str
-    replyToMessageId: str | None  # 引用目标消息 id（本仓库不使用）
-    quote: dict | None  # {platformMessageId, sender, accountName, content, type}
+    replyToMessageId: NotRequired[str | None]  # 被回复消息的 serverId（无引用时省略或为 None）
+    quote: NotRequired[dict | None]  # {platformMessageId, sender, accountName, content, type}
     media: WeFlowMedia | None  # 可解析媒体时携带（导出字段见 WeFlowMedia）
 
 

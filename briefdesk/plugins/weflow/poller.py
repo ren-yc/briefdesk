@@ -45,6 +45,15 @@ _PAGE_LIMIT = 200
 _MAX_PAGES = 2000
 
 
+def _safe_int(value: object) -> int:
+    """将排序字段安全收敛为 int（缺失/None/bool 归 0），避免测试桩或脏值抛错。"""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    return 0
+
+
 def _session_kind(s: WeFlowSession) -> tuple[bool, bool]:
     """会话类型判定 →（是否群聊, 是否公众号）。
 
@@ -278,13 +287,14 @@ async def poll(
                         msg_ids.extend(f"{m['serverId']}_{i}" for i in range(1, n + 1))
             processed_set = await is_processed(msg_ids)
 
-            candidates: list[WeFlowMessage] = []
+            # 保留在倒序响应中的原始位置 orig_idx，作为同秒正序重排的最终 tie-breaker
+            candidates: list[tuple[int, WeFlowMessage]] = []
             session_new = 0
             session_skipped = 0
             session_processed = 0
             session_self = 0
 
-            for msg in messages:
+            for orig_idx, msg in enumerate(messages):
                 if "isSend" in msg:
                     saw_is_send_field = True
                 if not pre_filter_rest(msg):
@@ -312,9 +322,20 @@ async def poll(
                     session_processed += 1
                     continue
 
-                candidates.append(msg)
+                candidates.append((orig_idx, msg))
 
-            for msg in candidates:
+            # 正序重排：按 (createTime, sortSeq, localId, -orig_idx) 升序输出，
+            # 禁止拿字符串 serverId 做字典序排序；文章拆条保持单条内 XML 文档序。
+            candidates.sort(
+                key=lambda item: (
+                    _safe_int(item[1].get("createTime")),
+                    _safe_int(item[1].get("sortSeq")),
+                    _safe_int(item[1].get("localId")),
+                    -item[0],
+                )
+            )
+
+            for _orig_idx, msg in candidates:
                 # 文章卡片：rawContent 已在 media=True 下保留，直接拆条；
                 # 仍按拆条粒度查已处理（部分处理时由 pipeline 入口过滤）
                 if msg.get("localType") == _APPMSG_LOCAL_TYPE:

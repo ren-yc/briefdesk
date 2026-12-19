@@ -14,7 +14,7 @@ import asyncio
 import logging
 import time as time_module
 from collections.abc import AsyncIterator, Awaitable, Callable
-from typing import Any, Literal, TypedDict, cast
+from typing import Any, Literal, NotRequired, TypedDict, cast
 
 import httpx
 import qqflow_sdk
@@ -105,6 +105,7 @@ class QqFlowMessage(TypedDict):
     mediaFileName: str | None  # media=1 导出字段（本仓库未使用）
     mediaUrl: str | None  # media=1 导出字段（本仓库未使用）
     mediaLocalPath: str | None  # media=1 导出字段（本仓库未使用）
+    replyToMessageId: NotRequired[str | None]  # 被回复消息的 serverId（seq），目标不唯一或无引用时省略或为 None
 
 
 class QqFlowMessagesResponse(TypedDict):
