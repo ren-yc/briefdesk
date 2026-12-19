@@ -11,6 +11,11 @@
 
 安全边界：
 - 默认动作只读盘点，把核对清单打印到 stdout，**不写任何文件**；
+- `--interactive` 逐条显示候选的完整输入与期望（整数时间戳转本地时间），由人
+  按键确认（`y` 通过 / `n` 不通过 / `s` 跳过 / `x` 放弃并退出 / `q` 结束并
+  保存），不提供「全部通过」式批量确认；交互前预检输出路径与类别配置，
+  已标注项按 `n`/`s` 保留现有版本不删除；每条通过的用例在确认时绑定当前
+  内容摘要，保存仍走与 `--approve` 相同的校验、暂存、回滚与审计路径；
 - 写入必须显式 `--approve <ids-file>`（每行一个 id；行首 `#` 为注释，`#` 出现
   在其它位置按字面 id 保留），不提供 `--all`/范围式批量标记——验收分母的掺假
   风险全压在「人逐条确认」这一环；
@@ -52,6 +57,7 @@ import shutil
 import sys
 import tempfile
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -254,6 +260,7 @@ def _candidate_label(feature: str, case: dict[str, Any]) -> str:
 
 def load_candidates(
     cases_dir: Path,
+    features: Sequence[str] | None = None,
 ) -> tuple[
     dict[str, tuple[str, dict[str, Any]]],
     dict[str, dict[str, Any]],
@@ -263,6 +270,8 @@ def load_candidates(
     """读取 `<cases-dir>/<feature>.fromweb.json` 候选用例。
 
     返回 (id → (feature, 用例), feature → 数据集元信息, 警告列表, 歧义 id 表)。
+    `features` 非空时只读取指定功能的文件：先过滤再解析，未选中功能的坏文件
+    不会产生无关警告，跨功能同 id 也不会把选中功能的候选挤成歧义条目。
     同一 id 在候选中出现多次时保留首个并记入歧义表：cards 与 recorder 导出对
     同一批消息会生成相同 id 但保存不同期望（导出文件按 `(origin, id)` 保留两条），
     ids 文件只有裸 id，审批无法判断人核对的是哪一条——提到歧义 id 必须整批拒绝，
@@ -276,7 +285,12 @@ def load_candidates(
     sources: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
     ambiguous: dict[str, list[str]] = {}
-    for feature in _FEATURES:
+    selected_features = (
+        [feature for feature in _FEATURES if feature in set(features)]
+        if features is not None
+        else list(_FEATURES)
+    )
+    for feature in selected_features:
         path = cases_dir / f"{feature}.fromweb.json"
         if not path.exists():
             continue
@@ -385,12 +399,149 @@ def _input_preview(feature: str, case: dict[str, Any]) -> str:
     return _truncate(text)
 
 
+def _format_message_block(message: Any, header: str) -> list[str]:
+    """交互核对用：完整展示一条消息/卡片（不截断正文）。"""
+    lines = [f"  {header}"]
+    if not isinstance(message, dict):
+        lines.append("    （非对象）")
+        return lines
+    title = message.get("title")
+    if title:
+        lines.append(f"    标题：{title}")
+    key_info = message.get("key_info")
+    if key_info:
+        lines.append(f"    关键词：{key_info}")
+    content = str(message.get("content") or "")
+    if content == "":
+        lines.append("    内容：（空）")
+    else:
+        content_lines = content.splitlines()
+        lines.append(f"    内容：{content_lines[0]}")
+        for extra_line in content_lines[1:]:
+            lines.append(f"      {extra_line}")
+    meta: list[str] = []
+    for field, name in (
+        ("sender_name", "发送者"),
+        ("group_name", "群名"),
+        ("timestamp", "时间"),
+        ("msg_id", "消息 id"),
+    ):
+        value = message.get(field)
+        if field == "timestamp":
+            if value in (None, ""):
+                continue
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                if value <= 0:
+                    continue
+                try:
+                    readable = time.strftime(
+                        "%Y-%m-%d %H:%M:%S", time.localtime(float(value))
+                    )
+                except (OverflowError, OSError, ValueError):
+                    readable = ""
+                meta.append(f"{name}={readable}（{value}）" if readable else f"{name}={value}")
+            else:
+                meta.append(f"{name}={value}")
+            continue
+        if value not in (None, ""):
+            meta.append(f"{name}={value}")
+    if meta:
+        lines.append("    " + " ".join(meta))
+    image_urls = message.get("image_urls")
+    if isinstance(image_urls, list) and image_urls:
+        lines.append("    图片：" + "、".join(str(url) for url in image_urls))
+    article_url = message.get("article_url")
+    if article_url:
+        lines.append(f"    文章：{article_url}")
+    return lines
+
+
+def render_case_detail(feature: str, case: dict[str, Any]) -> str:
+    """交互核对用的单条候选详情：完整输入、期望、来源与内容摘要。
+
+    与核对清单的 80 字预览不同，人工核对需要看到完整正文与全部期望字段
+    （尤其 classify 的多条消息与 times），否则只能靠打开源文件对照。
+    """
+    lines: list[str] = [
+        f"功能：{feature}",
+        f"id：{case.get('id')}",
+        f"说明：{case.get('note') or '（无）'}",
+        (
+            f"来源：origin={case.get('origin') or '未标'}，"
+            f"batch_fingerprint={case.get('batch_fingerprint') or '—'}"
+        ),
+        f"摘要：sha256:{case_content_digest(case)}",
+    ]
+    if feature == "classify":
+        messages = case.get("messages")
+        message_list = messages if isinstance(messages, list) else []
+        lines.append(f"消息（{len(message_list)} 条）：")
+        for index, message in enumerate(message_list):
+            lines.extend(_format_message_block(message, f"[{index}]"))
+        expected = case.get("expected")
+        expected_list = expected if isinstance(expected, list) else []
+        if not expected_list:
+            lines.append("期望：（无；全部消息视为闲聊/噪声）")
+        else:
+            lines.append("期望：")
+            for item in expected_list:
+                if not isinstance(item, dict):
+                    lines.append(f"  - {item!r}")
+                    continue
+                fields = [
+                    f"index={item.get('index')}",
+                    f"分类={item.get('category') or '—'}",
+                ]
+                if item.get("subject"):
+                    fields.append(f"主体={item['subject']}")
+                if item.get("start"):
+                    fields.append(f"start={item['start']}")
+                if item.get("end"):
+                    fields.append(f"end={item['end']}")
+                times = item.get("times")
+                if isinstance(times, list) and times:
+                    rendered: list[str] = []
+                    for point in times:
+                        if isinstance(point, dict):
+                            label = point.get("label") or ""
+                            suffix = f"（{label}）" if label else ""
+                            rendered.append(
+                                f"{point.get('type')}={point.get('time')}{suffix}"
+                            )
+                        else:
+                            rendered.append(str(point))
+                    fields.append("times=[" + "；".join(rendered) + "]")
+                lines.append("  - " + " ".join(fields))
+            lines.append("  （expected 之外的 index 视为闲聊/噪声）")
+    elif feature == "dedup":
+        items = case.get("items")
+        item_list = items if isinstance(items, list) else []
+        lines.append(f"历史卡片 items（{len(item_list)} 张）：")
+        for index, item in enumerate(item_list):
+            lines.extend(_format_message_block(item, f"[{index}]"))
+        lines.extend(_format_message_block(case.get("query"), "query（新消息）"))
+        lines.append(f"期望：{_expected_summary(feature, case)}")
+    elif feature == "merge":
+        lines.extend(_format_message_block(case.get("head"), "head（先出现）"))
+        lines.extend(_format_message_block(case.get("tail"), "tail（后出现）"))
+        lines.append(f"期望：{_expected_summary(feature, case)}")
+    else:
+        lines.extend(_format_message_block(case.get("message"), "message"))
+        if case.get("old_title"):
+            lines.append(f"  old_title：{case['old_title']}")
+        if case.get("key_info"):
+            lines.append(f"  key_info：{case['key_info']}")
+        lines.append(f"期望：{_expected_summary(feature, case)}")
+    return "\n".join(lines)
+
+
 def build_review_sheet(
     candidates: dict[str, tuple[str, dict[str, Any]]],
     sources: dict[str, dict[str, Any]],
     *,
     cases_dir: Path | None = None,
     ambiguous: dict[str, list[str]] | None = None,
+    features: list[str] | None = None,
 ) -> str:
     """生成人工核对清单（Markdown 文本；只读，不落盘）。
 
@@ -406,8 +557,16 @@ def build_review_sheet(
     for case_id, (feature, case) in candidates.items():
         by_feature[feature].append((case_id, case))
     approve_cmd = "python scripts/mark_benchmark_manual.py --approve <ids-file>"
+    interactive_cmd = "python scripts/mark_benchmark_manual.py --interactive"
     if cases_dir is not None:
         approve_cmd += f' --cases-dir "{cases_dir}"'
+        interactive_cmd += f' --cases-dir "{cases_dir}"'
+    if features:
+        feature_args = " ".join(
+            f"--feature {feature}" for feature in dict.fromkeys(features)
+        )
+        approve_cmd += f" {feature_args}"
+        interactive_cmd += f" {feature_args}"
     lines: list[str] = [
         "# Benchmark 人工核对清单",
         "",
@@ -434,6 +593,17 @@ def build_review_sheet(
             "",
             "```bash",
             approve_cmd,
+            "```",
+            "",
+            (
+                "也可以交互式逐条核对：终端会显示每条候选的完整输入、期望与摘要，"
+                "按 `y` 通过 / `n` 不通过 / `s` 跳过 / `x` 放弃并退出 / `q` 结束"
+                "并保存（每条通过仍需人工显式确认，可用 `--feature` 限定功能、"
+                "`--limit N` 限制本轮条数；已标注且内容未变的用例默认跳过）："
+            ),
+            "",
+            "```bash",
+            interactive_cmd,
             "```",
             "",
         ]
@@ -929,10 +1099,15 @@ def _print_inventory(
     *,
     cases_dir: Path,
     manual_dir: Path,
+    features: list[str] | None = None,
 ) -> int:
     """默认动作：生成核对清单并只打印（不写任何文件，除非显式 --review-sheet）。"""
     sheet = build_review_sheet(
-        candidates, sources, cases_dir=cases_dir, ambiguous=ambiguous
+        candidates,
+        sources,
+        cases_dir=cases_dir,
+        ambiguous=ambiguous,
+        features=features,
     )
     if review_sheet is None or review_sheet == "-":
         print(sheet)
@@ -967,109 +1142,29 @@ def _print_inventory(
     return 0
 
 
-# ── CLI ──
+# ── 审批写入（ids 文件与交互式核对共用）──
 
 
-def _reconfigure_streams() -> None:
-    """入口统一 UTF-8：避免中文/「—」在 GBK 管道（重定向）下输出崩溃。"""
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
-            try:
-                reconfigure(encoding="utf-8", errors="replace")
-            except (OSError, ValueError):
-                pass
+def _approve_entries(
+    entries: list[tuple[str, str | None]],
+    *,
+    candidates: dict[str, tuple[str, dict[str, Any]]],
+    sources: dict[str, dict[str, Any]],
+    ambiguous: dict[str, list[str]],
+    cases_dir: Path,
+    manual_dir: Path,
+    dry_run: bool,
+) -> int:
+    """校验一批显式确认的用例并写入人工核对集与 audit 日志。
 
-
-def main(argv: list[str] | None = None) -> int:
-    _reconfigure_streams()
-    from briefdesk import paths
+    `entries` 为 `(id, 内容摘要或 None)`；交互式核对与 ids 文件走同一入口，
+    保证未知 id、歧义 id、摘要不一致、校验失败、路径别名与回滚语义完全一致。
+    """
     from briefdesk.plugins.benchmark.schema import DatasetError
 
-    parser = argparse.ArgumentParser(
-        description="benchmark 人工核对与验收分母标注（默认只读盘点，不写文件）",
-    )
-    parser.add_argument(
-        "--cases-dir",
-        type=Path,
-        default=None,
-        help="候选来源目录（缺省：用户数据目录 benchmark/cases）",
-    )
-    parser.add_argument(
-        "--manual-dir",
-        type=Path,
-        default=None,
-        help="人工核对集目录（缺省：用户数据目录 benchmark/manual-cases；只允许落在用户数据目录内）",
-    )
-    parser.add_argument(
-        "--review-sheet",
-        default=None,
-        metavar="OUT|-",
-        help="把核对清单写入该文件（须在用户数据目录内）；`-` 表示 stdout；缺省只打印，不写文件",
-    )
-    parser.add_argument(
-        "--approve",
-        type=Path,
-        default=None,
-        metavar="IDS_FILE",
-        help="显式确认：ids 文件每行一个 id（行首 # 为注释；行尾可附 sha256:<摘要>）；"
-        "不提供批量/范围标记",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="只打印将写入的内容与计数，不落盘（与 --approve 连用）",
-    )
-    args = parser.parse_args(argv)
-
-    if args.approve is not None and args.review_sheet is not None:
-        print("错误：--approve 与 --review-sheet 不能同时使用", file=sys.stderr)
-        return 2
-    if args.dry_run and args.review_sheet is not None:
-        print("错误：--dry-run 不能与 --review-sheet 连用（预演不落盘）", file=sys.stderr)
-        return 2
-
-    cases_dir = args.cases_dir or paths.benchmark_cases_dir()
-    manual_dir = args.manual_dir or _default_manual_dir()
-
-    candidates, sources, warnings, ambiguous = load_candidates(cases_dir)
-    for warning in warnings:
-        print(f"警告：{warning}", file=sys.stderr)
-    if not candidates:
-        print(
-            f"错误：{cases_dir} 下没有可核对的候选（<feature>.fromweb.json 缺失或不可读）"
-            "——先在网页「导出当前列表为基准用例」，或检查 --cases-dir",
-            file=sys.stderr,
-        )
-        return 2
-
-    if args.approve is None:
-        code = _print_inventory(
-            candidates,
-            sources,
-            ambiguous,
-            args.review_sheet,
-            cases_dir=cases_dir,
-            manual_dir=manual_dir,
-        )
-        if args.dry_run:
-            print("提示：--dry-run 未与 --approve 连用，没有待写入内容。", file=sys.stderr)
-        return code
-
-    # ── 显式标注：先做完全部校验，再批量暂存/提交 ──
-    try:
-        _ensure_manual_dir_safe(manual_dir, cases_dir)
-        # 传入已知 id：整行恰是已知 id 时按字面处理，不把 id 拆成「id + 摘要」。
-        entries = parse_ids_file(args.approve, known_ids=set(candidates))
-    except SafetyError as e:
-        print(f"错误：{e}", file=sys.stderr)
-        return 2
-    except (OSError, UnicodeDecodeError) as e:
-        print(f"错误：ids 文件不可读：{args.approve}（{e}）", file=sys.stderr)
-        return 2
     ids = [case_id for case_id, _digest in entries]
     if not ids:
-        print(f"错误：ids 文件为空（{args.approve}）——没有要标注的用例", file=sys.stderr)
+        print("错误：没有要标注的用例", file=sys.stderr)
         return 2
 
     unknown = [case_id for case_id in ids if case_id not in candidates]
@@ -1184,7 +1279,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"错误：{e}", file=sys.stderr)
         return 2
 
-    if args.dry_run:
+    if dry_run:
         for feature, merged, added, updated, unchanged in plans:
             print(
                 f"[dry-run] {feature}: 本次确认 {len(incoming[feature])} 条"
@@ -1343,6 +1438,405 @@ def main(argv: list[str] | None = None) -> int:
         f"--cases-dir {manual_dir} --acceptance-only"
     )
     return 0
+
+
+def _prompt_review_choice() -> str:
+    """交互核对按键：y 通过 / n 不通过 / s 跳过 / x 放弃 / q 结束并保存。"""
+    while True:
+        try:
+            answer = input(
+                "确认通过？[y]通过 / [n]不通过 / [s]跳过 / [x]放弃并退出 / "
+                "[q]结束并保存："
+            ).strip().lower()
+        except EOFError:
+            return "q"
+        except UnicodeDecodeError:
+            print("输入解码失败，请重新输入。")
+            continue
+        if answer in ("", "s"):
+            return "s"
+        if answer in ("y", "n", "q", "x"):
+            return answer
+        print(
+            "请输入 y（通过）/ n（不通过）/ s（跳过）/ x（放弃并退出）/ "
+            "q（结束并保存）。"
+        )
+
+
+def _run_interactive(
+    *,
+    candidates: dict[str, tuple[str, dict[str, Any]]],
+    sources: dict[str, dict[str, Any]],
+    ambiguous: dict[str, list[str]],
+    cases_dir: Path,
+    manual_dir: Path,
+    limit: int | None,
+    include_approved: bool,
+    dry_run: bool,
+) -> int:
+    """交互式逐条核对：每条通过都由人显式按键，保存走同一审批写入路径。"""
+    from briefdesk.plugins.benchmark.schema import DatasetError
+
+    try:
+        _ensure_manual_dir_safe(manual_dir, cases_dir)
+        candidate_features = {feature for feature, _case in candidates.values()}
+        # 交互核对是长时间人工投入：保存阶段才暴露的路径/类别错误提前到展示前
+        # 失败，避免整轮审阅后才发现无法写入。
+        output_targets = [
+            manual_path(manual_dir, feature)
+            for feature in _FEATURES
+            if feature in candidate_features
+        ]
+        output_targets.append(manual_dir / _AUDIT_LOG_NAME)
+        for target in output_targets:
+            _ensure_safe_write_path(target, "输出文件")
+        _ensure_targets_not_source_aliases(output_targets, _source_paths(cases_dir))
+        existing_by_feature = {
+            feature: read_manual_cases(manual_dir, feature)
+            for feature in _FEATURES
+            if feature in candidate_features
+        }
+        if "classify" in candidate_features:
+            existing_categories = read_manual_categories(manual_dir, "classify")
+            incoming_categories = _declared_categories(sources.get("classify"))
+            if (
+                incoming_categories is not None
+                and existing_categories is not None
+                and incoming_categories != existing_categories
+            ):
+                raise SafetyError(
+                    "候选导出的类别配置与既有人工核对集不一致，拒绝合并"
+                    "（请人工核对后统一类别配置，或先备份并删除旧核对集）："
+                    f"{manual_path(manual_dir, 'classify')}"
+                )
+            categories = (
+                incoming_categories
+                if incoming_categories is not None
+                else existing_categories
+            )
+            if categories is not None:
+                _validate_dataset_payload(
+                    {
+                        "feature": "classify",
+                        "description": _MANUAL_DESCRIPTION,
+                        "categories": categories,
+                        "cases": [],
+                    },
+                    manual_path(manual_dir, "classify"),
+                )
+    except SafetyError as e:
+        print(f"错误：{e}", file=sys.stderr)
+        return 2
+
+    existing_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for feature, cases in existing_by_feature.items():
+        for case in cases:
+            existing_by_key[(feature, str(case["id"]))] = case
+
+    # candidates 是进入交互前一次性读入的内存快照：确认时绑定其内容摘要，保存
+    # 时比对同一内存对象，保证「所见即所写」；交互期间磁盘上的 fromweb 被重新
+    # 导出覆盖不会影响本轮，下一轮才会看到新内容。
+    queue: list[tuple[str, str, dict[str, Any], bool, bool]] = []
+    ambiguous_skipped: list[str] = []
+    invalid: list[str] = []
+    approved_skipped = 0
+    for feature in _FEATURES:
+        for case_id, (candidate_feature, case) in candidates.items():
+            if candidate_feature != feature:
+                continue
+            if case_id in ambiguous:
+                ambiguous_skipped.append(case_id)
+                continue
+            try:
+                manual_case = build_manual_case(feature, case)
+            except DatasetError as e:
+                invalid.append(f"{case_id}: {e}")
+                continue
+            existing = existing_by_key.get((feature, case_id))
+            already = existing is not None
+            stale = already and existing != manual_case
+            if already and not stale and not include_approved:
+                approved_skipped += 1
+                continue
+            queue.append((case_id, feature, case, stale, already))
+
+    if ambiguous_skipped:
+        print(
+            f"跳过 {len(ambiguous_skipped)} 个歧义 id（裸 id 无法消歧，需先清理候选）："
+            + "、".join(ambiguous_skipped),
+            file=sys.stderr,
+        )
+    if invalid:
+        print(
+            f"跳过 {len(invalid)} 条校验失败的候选（不能通过）：\n  - "
+            + "\n  - ".join(invalid),
+            file=sys.stderr,
+        )
+    if approved_skipped:
+        print(
+            f"跳过 {approved_skipped} 条已标注且内容未变的用例"
+            "（加 --include-approved 可重新核对）。"
+        )
+    total_pending = len(queue)
+    if limit is not None:
+        queue = queue[:limit]
+    if not queue:
+        print("没有需要核对的候选。")
+        return 0
+    if total_pending > len(queue):
+        print(f"队列共 {total_pending} 条，本轮按 --limit 显示前 {len(queue)} 条。")
+
+    approved: list[tuple[str, str | None]] = []
+    rejected: list[str] = []
+    skipped: list[str] = []
+    discarded = False
+    for index, (case_id, feature, case, stale, already) in enumerate(queue, 1):
+        print()
+        print("=" * 64)
+        if stale:
+            suffix = "（已标注但内容有变化）"
+        elif already:
+            suffix = "（已标注且内容未变）"
+        else:
+            suffix = ""
+        print(f"[{index}/{len(queue)}] {feature} · {case_id}{suffix}")
+        print(render_case_detail(feature, case))
+        if stale:
+            print(
+                "提示：人工核对集里已有同 id 用例，但内容与当前候选不同；"
+                "确认会覆盖旧版本。选 n/s 会保留旧版本，不会删除。"
+            )
+        elif already:
+            print("提示：该用例已标注；选 n/s 会保留现有版本，不会删除。")
+        try:
+            choice = _prompt_review_choice()
+        except KeyboardInterrupt:
+            if approved:
+                print("\n收到中断，结束本轮并保存已确认的用例。")
+            else:
+                print("\n收到中断，结束本轮，未确认任何用例。")
+            break
+        if choice == "y":
+            approved.append((case_id, f"sha256:{case_content_digest(case)}"))
+        elif choice == "n":
+            rejected.append(case_id)
+        elif choice == "s":
+            skipped.append(case_id)
+        elif choice == "x":
+            discarded = True
+            print("\n放弃本轮，不写入任何文件。")
+            break
+        else:
+            if approved:
+                print("\n结束本轮并保存已确认的用例。")
+            else:
+                print("\n结束本轮，未确认任何用例。")
+            break
+
+    reviewed = len(approved) + len(rejected) + len(skipped)
+    remaining = len(queue) - reviewed
+    print()
+    print(
+        f"本轮审阅 {reviewed} 条：通过 {len(approved)}，不通过 {len(rejected)}，"
+        f"跳过 {len(skipped)}；未处理 {remaining} 条。"
+    )
+    if total_pending > len(queue):
+        print(f"队列外另有 {total_pending - len(queue)} 条未显示（--limit {limit}）。")
+    if rejected:
+        print("不通过：" + "、".join(rejected))
+    if skipped:
+        print("跳过：" + "、".join(skipped))
+    if discarded:
+        print("已放弃本轮确认结果，未写入任何文件。")
+        return 0
+    if not approved:
+        print("没有确认通过的用例，未写入任何文件。")
+        return 0
+    return _approve_entries(
+        approved,
+        candidates=candidates,
+        sources=sources,
+        ambiguous=ambiguous,
+        cases_dir=cases_dir,
+        manual_dir=manual_dir,
+        dry_run=dry_run,
+    )
+
+
+# ── CLI ──
+
+
+def _reconfigure_streams() -> None:
+    """入口统一 UTF-8：避免中文/「—」在 GBK 管道（重定向）下输出崩溃。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    _reconfigure_streams()
+    from briefdesk import paths
+
+    parser = argparse.ArgumentParser(
+        description="benchmark 人工核对与验收分母标注（默认只读盘点，不写文件）",
+    )
+    parser.add_argument(
+        "--cases-dir",
+        type=Path,
+        default=None,
+        help="候选来源目录（缺省：用户数据目录 benchmark/cases）",
+    )
+    parser.add_argument(
+        "--manual-dir",
+        type=Path,
+        default=None,
+        help="人工核对集目录（缺省：用户数据目录 benchmark/manual-cases；只允许落在用户数据目录内）",
+    )
+    parser.add_argument(
+        "--review-sheet",
+        default=None,
+        metavar="OUT|-",
+        help="把核对清单写入该文件（须在用户数据目录内）；`-` 表示 stdout；缺省只打印，不写文件",
+    )
+    parser.add_argument(
+        "--approve",
+        type=Path,
+        default=None,
+        metavar="IDS_FILE",
+        help="显式确认：ids 文件每行一个 id（行首 # 为注释；行尾可附 sha256:<摘要>）；"
+        "不提供批量/范围标记",
+    )
+    parser.add_argument(
+        "--interactive",
+        "-i",
+        action="store_true",
+        help="交互式逐条核对：显示完整输入与期望，按 y 通过 / n 不通过 / s 跳过 / "
+        "x 放弃并退出 / q 结束并保存；每条通过仍需人工显式确认并绑定内容摘要",
+    )
+    parser.add_argument(
+        "--feature",
+        action="append",
+        choices=_FEATURES,
+        default=None,
+        help="只处理指定功能（可重复）；缺省全部",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        metavar="N",
+        help="交互式核对本次最多显示的候选条数（需与 --interactive 连用）",
+    )
+    parser.add_argument(
+        "--include-approved",
+        action="store_true",
+        help="交互式核对时重新显示已标注且内容未变的用例（缺省跳过）",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="只打印将写入的内容与计数，不落盘（与 --approve 或 --interactive 连用）",
+    )
+    args = parser.parse_args(argv)
+
+    if args.approve is not None and args.review_sheet is not None:
+        print("错误：--approve 与 --review-sheet 不能同时使用", file=sys.stderr)
+        return 2
+    if args.interactive and args.approve is not None:
+        print("错误：--interactive 与 --approve 不能同时使用", file=sys.stderr)
+        return 2
+    if args.interactive and args.review_sheet is not None:
+        print("错误：--interactive 与 --review-sheet 不能同时使用", file=sys.stderr)
+        return 2
+    if args.limit is not None and not args.interactive:
+        print("错误：--limit 只能与 --interactive 连用", file=sys.stderr)
+        return 2
+    if args.limit is not None and args.limit <= 0:
+        print("错误：--limit 必须为正整数", file=sys.stderr)
+        return 2
+    if args.include_approved and not args.interactive:
+        print("错误：--include-approved 只能与 --interactive 连用", file=sys.stderr)
+        return 2
+    if args.dry_run and args.review_sheet is not None:
+        print("错误：--dry-run 不能与 --review-sheet 连用（预演不落盘）", file=sys.stderr)
+        return 2
+
+    cases_dir = args.cases_dir or paths.benchmark_cases_dir()
+    manual_dir = args.manual_dir or _default_manual_dir()
+
+    candidates, sources, warnings, ambiguous = load_candidates(cases_dir, args.feature)
+    for warning in warnings:
+        print(f"警告：{warning}", file=sys.stderr)
+    if not candidates:
+        feature_note = (
+            f"（--feature 筛选：{'、'.join(dict.fromkeys(args.feature))}）"
+            if args.feature
+            else ""
+        )
+        print(
+            f"错误：{cases_dir} 下没有可核对的候选（<feature>.fromweb.json 缺失或不可读）"
+            f"——先在网页「导出当前列表为基准用例」，或检查 --cases-dir{feature_note}",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.approve is None and not args.interactive:
+        code = _print_inventory(
+            candidates,
+            sources,
+            ambiguous,
+            args.review_sheet,
+            cases_dir=cases_dir,
+            manual_dir=manual_dir,
+            features=args.feature,
+        )
+        if args.dry_run:
+            print(
+                "提示：--dry-run 未与 --approve 或 --interactive 连用，没有待写入内容。",
+                file=sys.stderr,
+            )
+        return code
+
+    if args.approve is None:
+        return _run_interactive(
+            candidates=candidates,
+            sources=sources,
+            ambiguous=ambiguous,
+            cases_dir=cases_dir,
+            manual_dir=manual_dir,
+            limit=args.limit,
+            include_approved=args.include_approved,
+            dry_run=args.dry_run,
+        )
+
+    # ── 显式标注：先做完全部校验，再批量暂存/提交 ──
+    try:
+        _ensure_manual_dir_safe(manual_dir, cases_dir)
+        # 传入已知 id：整行恰是已知 id 时按字面处理，不把 id 拆成「id + 摘要」。
+        entries = parse_ids_file(args.approve, known_ids=set(candidates))
+    except SafetyError as e:
+        print(f"错误：{e}", file=sys.stderr)
+        return 2
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"错误：ids 文件不可读：{args.approve}（{e}）", file=sys.stderr)
+        return 2
+    if not entries:
+        print(f"错误：ids 文件为空（{args.approve}）——没有要标注的用例", file=sys.stderr)
+        return 2
+
+    return _approve_entries(
+        entries,
+        candidates=candidates,
+        sources=sources,
+        ambiguous=ambiguous,
+        cases_dir=cases_dir,
+        manual_dir=manual_dir,
+        dry_run=args.dry_run,
+    )
 
 
 if __name__ == "__main__":

@@ -51,6 +51,13 @@ _TABLE = re.compile(r"^\s*\|")
 _HR = re.compile(r"^\s{0,3}(-{3,}|\*{3,}|_{3,})\s*$")
 _INDENT_CODE = re.compile(r"^(    |\t)")
 _LINK = re.compile(r"\]\(#([^)]+)\)")
+_CHANGELOG_TEST_REF = re.compile(
+    r"回归[:：]"
+    r"|(?<![A-Za-z0-9_])test_[A-Za-z0-9_]+"
+    r"|(?<![A-Za-z0-9_/])tests/[A-Za-z0-9_./-]+"
+    r"|[A-Za-z0-9_-]+[._](?:test|spec)\.(?:js|mjs|ts)\b"
+    r"|(?<![A-Za-z0-9_])(?:Test(?!PyPI\b)[A-Z][A-Za-z0-9_]*|[A-Z][A-Za-z0-9_]*Test)\b"
+)
 
 
 def _slug(text: str) -> str:
@@ -470,6 +477,36 @@ class DocStyleGuardTest(unittest.TestCase):
         result = scan_shape(text, "report")
         self.assertGreaterEqual(result["wide_cells"], 1)
         self.assertGreaterEqual(result["max_paragraph"], 400)
+
+    def test_changelog_has_no_test_references(self) -> None:
+        text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        hits = [
+            f"L{index}: {line.strip()[:80]}"
+            for index, line in enumerate(text.splitlines(), 1)
+            if _CHANGELOG_TEST_REF.search(line)
+        ]
+        self.assertEqual(hits, [], "CHANGELOG 不得写入测试函数名、用例 id 或回归测试清单")
+
+    def test_changelog_test_ref_pattern(self) -> None:
+        positives = [
+            "回归：foo",
+            "回归: foo",
+            "见 `test_approve_writes_manual_cases_and_audit`",
+            "tests/conftest.py",
+            "tests/ui_reminders_test.mjs",
+            "ui_keyword_list_test.mjs",
+            "foo.test.js",
+            "foo.spec.ts",
+            "InternalMessageTimestampCoercionTest",
+            "TestTelemetrySourceIsBenchOnly",
+        ]
+        for sample in positives:
+            with self.subTest(sample=sample):
+                self.assertIsNotNone(_CHANGELOG_TEST_REF.search(sample))
+        negatives = ["TestPyPI", "latest", "backtest", "pytest", "testsuite", "contest"]
+        for sample in negatives:
+            with self.subTest(sample=sample):
+                self.assertIsNone(_CHANGELOG_TEST_REF.search(sample))
 
 
 if __name__ == "__main__":

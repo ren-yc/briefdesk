@@ -172,10 +172,32 @@ OCR 依赖为**可选**（`pip install -e ".[ocr]"`）：
 
 仓库脚本只读本地数据，输出到用户数据目录或标准输出，不联网、不自动改配置。
 
-- **人工核对集与验收分母**：`python scripts/mark_benchmark_manual.py` 默认只读盘点用户数据目录 `benchmark/cases/<feature>.fromweb.json` 候选并打印核对清单（不写任何文件；`--review-sheet` 才写，采用同目录临时文件 + 替换，不截断硬链接）；清单为每条候选附内容摘要与来源，核对后把要保留的 id 每行一个写入 ids 文件——行首 `#` 为注释、其它位置的 `#` 按字面 id 保留，建议整行复制清单里的 `<id> sha256:<摘要>`（审批逐条比对摘要，核对后候选被重新导出覆盖会整批拒绝）；同一 id 在候选中出现多次（cards/recorder 同批同 id）视为歧义、审批整批拒绝。再执行 `python scripts/mark_benchmark_manual.py --approve <ids-file>`，确认用例会复制到独立目录 `benchmark/manual-cases/<feature>.json`（只允许写在用户数据目录内）并标注 `origin=manual`，源 fromweb 文件不改。基准验收用 `python -m briefdesk.plugins.benchmark.cli --feature <目录中存在的功能> --cases-dir <manual-cases>`（如只有分类数据传 `--feature classify`），分母统计用 `python scripts/eval_denominators.py --cases-dir <manual-cases> --acceptance-only`。
 - **影子采集与汇总**：以进程环境变量 `TEMPORAL_SHADOW=on` 启动应用，时间解析器会把 sysc 与规则解析的逐字段差异写入 `temporal_shadow/` 每日日志；用 `python scripts/shadow_report.py` 查看消息级/线索级/值级统计与强线索漏检排行（只读，影子结果不生效）。
 - **合并预筛阈值标定**：`python scripts/calibrate_merge_prefilter.py` 读取 `telemetry/cosine_truth-*.jsonl` 的余弦-真值明细，输出余弦分位、阈值-指标表，以及「保 TPR、取最高阈值」的安全下限候选；样本不足时拒绝给建议。脚本不写配置，确认后手工设置 `MERGE_PREFILTER_THRESHOLD`。推荐阈值只对关闭预筛（`MERGE_PREFILTER_THRESHOLD < 0`）期间采集的日志成立；若采集时预筛已启用，日志只含旧门限放行的候选，推荐值与 TPR 是旧门放宽样本上的条件比例，不能当作完整总体的安全依据——要标定完整总体，请临时关闭预筛后单独采集日志。
 - **time 回声点报告**：`python scripts/time_echo_report.py` 列出 classify 期望时间恰好等于消息自身发送时间的用例（date-only 与分钟级分开统计），用于发现需要重标的测量缺陷；只读，不改任何期望值。
+
+### 人工核对集与验收分母
+
+人工核对脚本只读用户数据目录 `benchmark/cases/<feature>.fromweb.json` 候选，确认用例会复制到独立目录 `benchmark/manual-cases/<feature>.json` 并标注 `origin=manual`，源文件保持不变。
+
+命令中的 `<review-sheet-path>`、`<ids-file>`、`<manual-cases>` 与 `<目录中存在的功能>` 替换为实际路径或功能名。
+
+```bash
+# 1) 交互式逐条核对（推荐）：显示完整输入、期望与摘要，按 y/n/s/x/q 确认并保存
+python scripts/mark_benchmark_manual.py --interactive --feature classify --limit 20
+
+# 2) 或离线盘点后按 ids 文件审批（不加 --review-sheet 只打印到终端，不写文件）
+python scripts/mark_benchmark_manual.py --review-sheet <review-sheet-path>
+python scripts/mark_benchmark_manual.py --approve <ids-file>
+
+# 3) 基于人工核对集执行基准验收与分母统计
+python -m briefdesk.plugins.benchmark.cli --feature <目录中存在的功能> --cases-dir <manual-cases>
+python scripts/eval_denominators.py --cases-dir <manual-cases> --acceptance-only
+```
+
+- **交互式核对**：按 `y` 通过、`n` 不通过、`s` 跳过、`x` 放弃并退出、`q` 结束并保存，每条通过均需人工显式按键；可用 `--feature` 限定功能、`--limit N` 限制本轮条数，已标注且内容未变的用例默认跳过（加 `--include-approved` 可重新核对）。
+- **离线 ids 文件**：每行一个 id，仅行首 `#` 视为注释，其余位置的 `#` 按字面保留；建议从核对清单整行复制 `<id> sha256:<摘要>`，候选被重新导出覆盖时会因摘要不一致整批拒绝。
+- **安全与边界**：核对清单与人工核对集只允许落在用户数据目录内；同一 id 在候选中重复出现视为歧义，交互模式会跳过、审批模式整批拒绝。
 
 ## 常见问题
 

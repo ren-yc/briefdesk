@@ -69,7 +69,7 @@ powershell -ExecutionPolicy Bypass -File scripts/install-hooks.ps1
   - 只允许从 `master` 触发；正式索引的版本必须等于 `pyproject.toml` 的静态值（脚本强校验），试发版本（`0.1.0.devN` / `0.1.0rc1`）只在构建期写入并逐字节还原，仓库里永不落地。
   - 一次性配置：GitHub environments `testpypi` / `pypi`（后者配 Required reviewers），两个索引各登记 trusted publisher（Owner `ren-yc`、Repository `briefdesk`、Workflow `publish.yml`）。
 - **打 tag 与变更说明**：
-  - 变更说明以仓库根目录的 `CHANGELOG.md` 为单一事实源，按「新增 / 变更 / 破坏性变更 / 修复」分组，每条带可搜索的回归位置（测试函数名 / 用例 id），未发布的改动先记在 `[Unreleased]` 下。
+  - 变更说明以仓库根目录的 `CHANGELOG.md` 为单一事实源，按「新增 / 变更 / 破坏性变更 / 修复」分组，每条描述用户可感知的行为变化，不写测试函数名、用例 id 或其他测试实现细节，未发布的改动先记在 `[Unreleased]` 下。理由：CHANGELOG 会被 `scripts/release_notes.py` 原样提取为 GitHub Release 正文，测试名对读者无意义且会随测试重命名过期；`tests/test_doc_style.py` 守卫该约束。
   - tag 在正式索引上传**成功之后**打：`publish.yml` 的 `pypi` 目标上传成功、`verify` 双路径绿之后再动。索引版本不可撤回，上传失败往往要改版本重发，先打 tag 会留下指向未发布版本的 tag，删它得 force-push。
   - 形态：annotated + GPG 签名，消息用 `briefdesk X.Y.Z` 一行（与既有 tag 同形），变更细节写进 `CHANGELOG.md`、不在消息里重复。
   - 指向：`master` 上「含该版本号、且 `publish.yml` 实际构建」的那个提交，不是 PR 分支上的提交。
@@ -237,7 +237,7 @@ powershell -ExecutionPolicy Bypass -File scripts/install-hooks.ps1
 - **示例与占位符**：`<your-api-key>`、`<token>`、`<db_path>` 一类形态；不出现真实 ID / 路径 / 密钥样值。理由：真实样值一旦入库就无法确认是否已脱敏。
 - **中英混排与标点**：汉字与英文、数字间留一个空格；散文用全角标点、代码上下文用半角；句末括号加注时句号在括号外；标题末尾无点号；不用一逗到底。理由：混排不留空格会让渲染后的词边界不可辨认。
 - **加粗与简洁纪律**：加粗仅用于术语定义、警告锚点、小节结论句；删带具体计数、耗时或个人账号归属的经验性措辞与「需要注意的是 / 换句话说 / 事实上」；量级用「大库 / 小库」定性词；一段至多一处破折号补语、一句话至多一对括号且不嵌套。理由：加粗泛滥等于没有重点，具体计数会让文档随数据变化过期。
-- **实证纪律**：行为断言带可搜索的回归位置（测试函数名 / 快照名 / 用例 id）；「见相关测试」不合格；回归位置只进 `docs/architecture.md` 与源码注释，不进门面与使用指南。理由：没有回归位置的断言在改动后无法核对是否仍然成立。
+- **实证纪律**：行为断言带可搜索的回归位置（测试函数名 / 快照名 / 用例 id）；「见相关测试」不合格；回归位置只进 `docs/architecture.md` 与源码注释，不进门面、使用指南与 `CHANGELOG.md`。理由：没有回归位置的断言在改动后无法核对是否仍然成立。
 - **提交信息**：按 Conventional Commits（英文 type/scope + 中文 subject）写行为变化，不写编号引用、不写流水号批次。理由：提交信息是仓库内可回查的变更记录，编号指向仓外会让读者无法还原上下文。
 
 本节与「注释、文档与提交信息规范」「架构指引」的同步义务同时生效：排版规则管写法，编号引用扫描管可回查性，架构事实仍以 `docs/architecture.md` 为单一来源。

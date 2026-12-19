@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from scripts.mark_benchmark_manual import (
     main,
     merge_manual_cases,
     parse_ids_file,
+    render_case_detail,
 )
 
 _REPO = Path(__file__).resolve().parents[1]
@@ -1800,3 +1802,953 @@ def test_main_help_on_strict_cp1252_stdout(monkeypatch: pytest.MonkeyPatch) -> N
     stdout.flush()
     text = out_buffer.getvalue().decode("utf-8")
     assert "人工核对与验收分母标注" in text
+
+
+# ── 交互式核对 ──
+
+
+def _feed_input(monkeypatch: pytest.MonkeyPatch, answers: list[str]) -> None:
+    """把内置 input 换成按序返回答案的桩（答案用完后抛 EOFError）。"""
+    iterator = iter(answers)
+
+    def fake_input(_prompt: str = "") -> str:
+        try:
+            return next(iterator)
+        except StopIteration as exc:
+            raise EOFError from exc
+
+    monkeypatch.setattr("builtins.input", fake_input)
+
+
+def test_interactive_approves_and_rejects_with_digest_and_full_detail(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    long_content = "很长的候选正文" + "甲" * 120 + "结尾"
+    approved_case = _classify_case("case-yes")
+    approved_case["messages"] = [
+        {"msg_id": "m1", "content": long_content, "timestamp": "2026-05-01 14:30"}
+    ]
+    rejected_case = _classify_case("case-no")
+    classify_source = _write_fromweb(cases, "classify", [approved_case, rejected_case])
+    before_hash = _sha256(classify_source)
+    manual_dir = tmp_path / "data" / "manual"
+    _feed_input(monkeypatch, ["y", "n"])
+
+    code = main(
+        [
+            "--interactive",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    # 交互详情展示完整正文，不是清单里的 80 字预览
+    assert long_content in captured.out
+    assert "摘要：sha256:" in captured.out
+    assert "通过 1，不通过 1" in captured.out
+    # 只有显式按 y 的用例进入人工核对集
+    payload = _manual_payload(manual_dir, "classify")
+    assert [case["id"] for case in payload["cases"]] == ["case-yes"]
+    assert payload["cases"][0]["origin"] == "manual"
+    # 交互确认同样绑定当时的内容摘要并写 audit
+    audit_lines = (manual_dir / "annotations.log").read_text(encoding="utf-8").splitlines()
+    assert len(audit_lines) == 1
+    audit = json.loads(audit_lines[0])
+    assert audit["ids"] == ["case-yes"]
+    assert audit["content_digests"] == {
+        "case-yes": case_content_digest(approved_case)
+    }
+    assert _sha256(classify_source) == before_hash
+
+
+def test_interactive_quit_saves_confirmed_and_stops(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(
+        cases,
+        "classify",
+        [
+            _classify_case("case-a"),
+            _classify_case("case-b"),
+            _classify_case("case-c"),
+        ],
+    )
+    manual_dir = tmp_path / "data" / "manual"
+    _feed_input(monkeypatch, ["y", "q"])
+
+    code = main(
+        [
+            "--interactive",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "[1/3]" in out
+    assert "[2/3]" in out
+    assert "[3/3]" not in out
+    assert "未处理 2 条" in out
+    payload = _manual_payload(manual_dir, "classify")
+    assert [case["id"] for case in payload["cases"]] == ["case-a"]
+
+
+def test_interactive_eof_saves_confirmed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(
+        cases, "classify", [_classify_case("case-a"), _classify_case("case-b")]
+    )
+    manual_dir = tmp_path / "data" / "manual"
+    _feed_input(monkeypatch, ["y"])
+    code = main(
+        [
+            "--interactive",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "结束本轮并保存已确认的用例" in out
+    payload = _manual_payload(manual_dir, "classify")
+    assert [case["id"] for case in payload["cases"]] == ["case-a"]
+
+
+def test_interactive_keyboard_interrupt_saves_confirmed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(
+        cases, "classify", [_classify_case("case-a"), _classify_case("case-b")]
+    )
+    manual_dir = tmp_path / "data" / "manual"
+    answers = iter(["y"])
+
+    def fake_input(_prompt: str = "") -> str:
+        try:
+            return next(answers)
+        except StopIteration as exc:
+            raise KeyboardInterrupt from exc
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    code = main(
+        [
+            "--interactive",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "收到中断，结束本轮并保存已确认的用例" in out
+    payload = _manual_payload(manual_dir, "classify")
+    assert [case["id"] for case in payload["cases"]] == ["case-a"]
+
+
+def test_interactive_invalid_input_reprompts_and_empty_skips(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(
+        cases, "classify", [_classify_case("case-a"), _classify_case("case-b")]
+    )
+    manual_dir = tmp_path / "data" / "manual"
+    _feed_input(monkeypatch, ["z", "y", ""])
+
+    code = main(
+        [
+            "--interactive",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "请输入 y（通过）" in out
+    assert "通过 1，不通过 0，跳过 1" in out
+    payload = _manual_payload(manual_dir, "classify")
+    assert [case["id"] for case in payload["cases"]] == ["case-a"]
+
+
+def test_interactive_skips_ambiguous_and_invalid_candidates(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    valid = _classify_case("case-ok")
+    invalid = _classify_case("case-bad")
+    invalid["messages"] = []
+    duplicate = _classify_case("case-dup")
+    _write_fromweb(
+        cases, "classify", [valid, invalid, duplicate, dict(duplicate)]
+    )
+    manual_dir = tmp_path / "data" / "manual"
+    _feed_input(monkeypatch, ["y"])
+
+    code = main(
+        [
+            "--interactive",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "歧义 id" in captured.err
+    assert "校验失败" in captured.err
+    assert "case-dup" not in captured.out
+    assert "case-bad" not in captured.out
+    payload = _manual_payload(manual_dir, "classify")
+    assert [case["id"] for case in payload["cases"]] == ["case-ok"]
+
+
+def test_interactive_feature_filter_and_limit(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(
+        cases, "classify", [_classify_case("case-cls"), _classify_case("case-cls-2")]
+    )
+    _write_fromweb(
+        cases, "dedup", [_dedup_case("case-dd"), _dedup_case("case-dd-2")]
+    )
+    manual_dir = tmp_path / "data" / "manual"
+    _feed_input(monkeypatch, ["y"])
+
+    code = main(
+        [
+            "--interactive",
+            "--feature",
+            "dedup",
+            "--limit",
+            "1",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "dedup · case-dd" in out
+    assert "classify" not in out
+    assert "case-dd-2" not in out
+    assert "队列共 2 条，本轮按 --limit 显示前 1 条" in out
+    assert "队列外另有 1 条未显示" in out
+    payload = _manual_payload(manual_dir, "dedup")
+    assert [case["id"] for case in payload["cases"]] == ["case-dd"]
+    assert not (manual_dir / "classify.json").exists()
+
+
+def test_interactive_skips_approved_by_default_and_rechecks_stale(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(
+        cases, "classify", [_classify_case("case-a"), _classify_case("case-b")]
+    )
+    manual_dir = tmp_path / "data" / "manual"
+    base = ["--cases-dir", str(cases), "--manual-dir", str(manual_dir)]
+    assert main([*base, "--approve", str(_ids_file(tmp_path, ["case-a"]))]) == 0
+    capsys.readouterr()
+
+    # 已标注且内容未变的 case-a 默认跳过，只审 case-b
+    _feed_input(monkeypatch, ["y"])
+    assert main(["--interactive", *base]) == 0
+    out = capsys.readouterr().out
+    assert "跳过 1 条已标注且内容未变的用例" in out
+    assert "case-a" not in out
+    payload = _manual_payload(manual_dir, "classify")
+    assert [case["id"] for case in payload["cases"]] == ["case-a", "case-b"]
+
+    # 候选内容变化后，同 id 重新进入队列并提示覆盖旧版本
+    changed = _classify_case("case-a")
+    changed["note"] = "候选内容已更新"
+    _write_fromweb(cases, "classify", [changed, _classify_case("case-b")])
+    _feed_input(monkeypatch, ["y"])
+    assert main(["--interactive", *base]) == 0
+    out = capsys.readouterr().out
+    assert "已标注但内容有变化" in out
+    assert "确认会覆盖旧版本" in out
+    assert "选 n/s 会保留旧版本，不会删除" in out
+    payload = _manual_payload(manual_dir, "classify")
+    case_a = next(case for case in payload["cases"] if case["id"] == "case-a")
+    assert case_a["note"] == "候选内容已更新"
+
+
+def test_interactive_include_approved_reexamines_unchanged(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case("case-a")])
+    manual_dir = tmp_path / "data" / "manual"
+    base = ["--cases-dir", str(cases), "--manual-dir", str(manual_dir)]
+    assert main([*base, "--approve", str(_ids_file(tmp_path, ["case-a"]))]) == 0
+    capsys.readouterr()
+    before = _sha256(manual_dir / "classify.json")
+
+    _feed_input(monkeypatch, ["n"])
+    assert main(["--interactive", "--include-approved", *base]) == 0
+    out = capsys.readouterr().out
+    assert "classify · case-a" in out
+    assert "（已标注且内容未变）" in out
+    assert "选 n/s 会保留现有版本，不会删除" in out
+    assert "没有确认通过的用例，未写入任何文件" in out
+    assert _sha256(manual_dir / "classify.json") == before
+
+
+def test_interactive_dry_run_and_no_approval_write_nothing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case("case-a")])
+    manual_dir = tmp_path / "data" / "manual"
+    base = ["--cases-dir", str(cases), "--manual-dir", str(manual_dir)]
+
+    _feed_input(monkeypatch, ["y"])
+    assert main(["--interactive", "--dry-run", *base]) == 0
+    out = capsys.readouterr().out
+    assert "[dry-run]" in out
+    assert not manual_dir.exists()
+
+    _feed_input(monkeypatch, ["n"])
+    assert main(["--interactive", *base]) == 0
+    out = capsys.readouterr().out
+    assert "没有确认通过的用例，未写入任何文件" in out
+    assert not manual_dir.exists()
+
+
+def test_interactive_flag_conflicts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])
+    base = ["--cases-dir", str(cases)]
+    ids = _ids_file(tmp_path, ["case-cls-1"])
+
+    assert main(["--interactive", "--approve", str(ids), *base]) == 2
+    assert "不能同时使用" in capsys.readouterr().err
+    assert main(["--interactive", "--review-sheet", "-", *base]) == 2
+    assert "不能同时使用" in capsys.readouterr().err
+    assert main(["--limit", "1", *base]) == 2
+    assert "--limit 只能与 --interactive 连用" in capsys.readouterr().err
+    assert main(["--interactive", "--limit", "0", *base]) == 2
+    assert "--limit 必须为正整数" in capsys.readouterr().err
+    assert main(["--interactive", "--limit", "-1", *base]) == 2
+    assert "--limit 必须为正整数" in capsys.readouterr().err
+    assert main(["--include-approved", *base]) == 2
+    assert "--include-approved 只能与 --interactive 连用" in capsys.readouterr().err
+
+
+def test_render_case_detail_includes_full_fields_for_all_features() -> None:
+    classify = _classify_case()
+    classify["messages"] = [
+        {
+            "msg_id": "m1",
+            "content": "第一行\n第二行",
+            "timestamp": 1777617000,
+            "image_urls": ["https://example.invalid/a.png"],
+            "article_url": "https://example.invalid/post",
+        },
+        {"msg_id": "m2", "content": "闲聊一句", "timestamp": 0},
+    ]
+    classify["expected"] = [
+        {
+            "index": 0,
+            "category": "活动通知",
+            "subject": "团购水果",
+            "start": "2026-05-03",
+            "end": "2026-05-04",
+            "times": [
+                {"type": "start", "time": "2026-05-03 15:00", "label": "开始"}
+            ],
+        }
+    ]
+    classify_text = render_case_detail("classify", classify)
+    assert "消息（2 条）" in classify_text
+    assert "第一行\n      第二行" in classify_text
+    assert "图片：https://example.invalid/a.png" in classify_text
+    assert "文章：https://example.invalid/post" in classify_text
+    readable = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(1777617000))
+    assert f"时间={readable}（1777617000）" in classify_text
+    assert "时间=0" not in classify_text
+    assert (
+        "index=0 分类=活动通知 主体=团购水果 start=2026-05-03 end=2026-05-04"
+        in classify_text
+    )
+    assert "times=[start=2026-05-03 15:00（开始）]" in classify_text
+    assert "expected 之外的 index 视为闲聊/噪声" in classify_text
+
+    empty_expected = _classify_case()
+    empty_expected["expected"] = []
+    assert "期望：（无；全部消息视为闲聊/噪声）" in render_case_detail(
+        "classify", empty_expected
+    )
+
+    dedup_text = render_case_detail("dedup", _dedup_case())
+    assert "历史卡片 items（1 张）" in dedup_text
+    assert "query（新消息）" in dedup_text
+    assert "期望：same=False" in dedup_text
+
+    merge_text = render_case_detail("merge", _merge_case())
+    assert "head（先出现）" in merge_text
+    assert "tail（后出现）" in merge_text
+    assert "期望：merge=False" in merge_text
+
+    title_text = render_case_detail("title", _title_case())
+    assert "message" in title_text
+    assert "期望：keywords=团购" in title_text
+
+    title_with_fields = _title_case()
+    title_with_fields["old_title"] = "旧标题"
+    title_with_fields["key_info"] = "关键词信息"
+    title_with_fields["expected"] = {"title": "新标题"}
+    title_with_fields_text = render_case_detail("title", title_with_fields)
+    assert "old_title：旧标题" in title_with_fields_text
+    assert "key_info：关键词信息" in title_with_fields_text
+    assert "期望：title=新标题" in title_with_fields_text
+
+    leading_blank = _classify_case()
+    leading_blank["messages"] = [
+        {"msg_id": "m1", "content": "\n第二行", "timestamp": "2026-05-01 14:30"}
+    ]
+    assert "    内容：\n      第二行" in render_case_detail("classify", leading_blank)
+
+
+def test_interactive_discard_exit_writes_nothing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(
+        cases, "classify", [_classify_case("case-a"), _classify_case("case-b")]
+    )
+    manual_dir = tmp_path / "data" / "manual"
+    _feed_input(monkeypatch, ["y", "x"])
+
+    code = main(
+        [
+            "--interactive",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "放弃本轮" in out
+    assert "已放弃本轮确认结果，未写入任何文件" in out
+    assert not manual_dir.exists()
+
+
+def test_interactive_empty_queue_does_not_prompt(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case("case-a")])
+    manual_dir = tmp_path / "data" / "manual"
+    base = ["--cases-dir", str(cases), "--manual-dir", str(manual_dir)]
+    assert main([*base, "--approve", str(_ids_file(tmp_path, ["case-a"]))]) == 0
+    capsys.readouterr()
+
+    def fail_input(_prompt: str = "") -> str:
+        raise AssertionError("空队列不应进入输入")
+
+    monkeypatch.setattr("builtins.input", fail_input)
+    code = main(["--interactive", *base])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "没有需要核对的候选。" in out
+
+
+def test_interactive_precheck_rejects_conflicting_categories_before_input(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(
+        cases,
+        "classify",
+        [_classify_case()],
+        categories=[{"name": "候选类别"}],
+    )
+    manual_dir = tmp_path / "data" / "manual"
+    manual_dir.mkdir(parents=True)
+    (manual_dir / "classify.json").write_text(
+        json.dumps(
+            {
+                "feature": "classify",
+                "description": "既有核对集",
+                "categories": [{"name": "既有类别"}],
+                "cases": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    def fail_input(_prompt: str = "") -> str:
+        raise AssertionError("预检失败不应进入输入")
+
+    monkeypatch.setattr("builtins.input", fail_input)
+    code = main(
+        [
+            "--interactive",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "类别配置与既有人工核对集不一致" in err
+
+
+def test_interactive_precheck_rejects_invalid_categories_before_input(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(
+        cases,
+        "classify",
+        [_classify_case()],
+        categories=[None],
+    )
+    manual_dir = tmp_path / "data" / "manual"
+
+    def fail_input(_prompt: str = "") -> str:
+        raise AssertionError("预检失败不应进入输入")
+
+    monkeypatch.setattr("builtins.input", fail_input)
+    code = main(
+        [
+            "--interactive",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "未通过基准加载模型校验" in err
+
+
+def test_interactive_rejects_unsafe_manual_dir_before_input(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])
+
+    def fail_input(_prompt: str = "") -> str:
+        raise AssertionError("路径预检失败不应进入输入")
+
+    monkeypatch.setattr("builtins.input", fail_input)
+    outside = tmp_path / "outside"
+    code = main(
+        [
+            "--interactive",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(outside),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "只允许写入用户数据目录内" in err
+
+    code = main(
+        [
+            "--interactive",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(_REPO / "manual-should-not-exist"),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "仓库工作区" in err
+
+
+def test_interactive_rejects_corrupt_existing_manual_before_input(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])
+    manual_dir = tmp_path / "data" / "manual"
+    manual_dir.mkdir(parents=True)
+    (manual_dir / "classify.json").write_text("{bad json", encoding="utf-8")
+
+    def fail_input(_prompt: str = "") -> str:
+        raise AssertionError("既有核对集损坏不应进入输入")
+
+    monkeypatch.setattr("builtins.input", fail_input)
+    code = main(
+        [
+            "--interactive",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "既有手工核对集不可读" in err
+
+
+def test_interactive_cross_feature_duplicate_id_with_feature_filter(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case("shared-id")])
+    _write_fromweb(cases, "dedup", [_dedup_case("shared-id")])
+    manual_dir = tmp_path / "data" / "manual"
+    _feed_input(monkeypatch, ["y"])
+
+    code = main(
+        [
+            "--interactive",
+            "--feature",
+            "dedup",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "dedup · shared-id" in out
+    payload = _manual_payload(manual_dir, "dedup")
+    assert [case["id"] for case in payload["cases"]] == ["shared-id"]
+    assert not (manual_dir / "classify.json").exists()
+
+
+def test_feature_filter_ignores_unselected_bad_files(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    cases.mkdir(parents=True)
+    (cases / "classify.fromweb.json").write_text("{bad json", encoding="utf-8")
+    _write_fromweb(cases, "dedup", [_dedup_case("case-dd-1")])
+    manual_dir = tmp_path / "data" / "manual"
+    _feed_input(monkeypatch, ["y"])
+
+    code = main(
+        [
+            "--interactive",
+            "--feature",
+            "dedup",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    assert "classify.fromweb.json" not in captured.err
+    payload = _manual_payload(manual_dir, "dedup")
+    assert [case["id"] for case in payload["cases"]] == ["case-dd-1"]
+
+
+def test_interactive_multiple_features_single_audit(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case("case-cls-1")])
+    _write_fromweb(cases, "dedup", [_dedup_case("case-dd-1")])
+    manual_dir = tmp_path / "data" / "manual"
+    _feed_input(monkeypatch, ["y", "y"])
+
+    code = main(
+        [
+            "--interactive",
+            "--feature",
+            "classify",
+            "--feature",
+            "dedup",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+        ]
+    )
+    assert code == 0
+    capsys.readouterr()
+    assert [case["id"] for case in _manual_payload(manual_dir, "classify")["cases"]] == [
+        "case-cls-1"
+    ]
+    assert [case["id"] for case in _manual_payload(manual_dir, "dedup")["cases"]] == [
+        "case-dd-1"
+    ]
+    audit_lines = (manual_dir / "annotations.log").read_text(encoding="utf-8").splitlines()
+    assert len(audit_lines) == 1
+    audit = json.loads(audit_lines[0])
+    assert audit["ids"] == ["case-cls-1", "case-dd-1"]
+    assert audit["features"] == ["classify", "dedup"]
+    assert audit["count"] == 2
+
+
+def test_interactive_uppercase_whitespace_and_s_skip(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(
+        cases,
+        "classify",
+        [
+            _classify_case("case-a"),
+            _classify_case("case-b"),
+            _classify_case("case-c"),
+        ],
+    )
+    manual_dir = tmp_path / "data" / "manual"
+    _feed_input(monkeypatch, [" S ", " Y ", " Q "])
+
+    code = main(
+        [
+            "--interactive",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "通过 1，不通过 0，跳过 1；未处理 1 条" in out
+    payload = _manual_payload(manual_dir, "classify")
+    assert [case["id"] for case in payload["cases"]] == ["case-b"]
+
+
+def test_interactive_unicode_decode_error_reprompts(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case("case-a")])
+    manual_dir = tmp_path / "data" / "manual"
+    calls = {"count": 0}
+
+    def fake_input(_prompt: str = "") -> str:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad input")
+        return "n"
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    code = main(
+        [
+            "--interactive",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert calls["count"] == 2
+    assert "输入解码失败，请重新输入" in out
+    assert not manual_dir.exists()
+
+
+def test_interactive_save_failure_rolls_back(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scripts.mark_benchmark_manual as module
+
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case("case-cls-1")])
+    _write_fromweb(cases, "dedup", [_dedup_case("case-dd-1")])
+    manual_dir = tmp_path / "data" / "manual"
+    _feed_input(monkeypatch, ["y", "y"])
+    real_replace = os.replace
+    calls = {"count": 0}
+
+    def flaky_replace(src: os.PathLike[str], dst: os.PathLike[str]) -> None:
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("模拟磁盘故障")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(module.os, "replace", flaky_replace)
+    code = main(
+        [
+            "--interactive",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "回滚" in err
+    assert not (manual_dir / "classify.json").exists()
+    assert not (manual_dir / "dedup.json").exists()
+    assert not (manual_dir / "annotations.log").exists()
+    assert not list(manual_dir.glob(".rollback-*"))
+
+
+def test_review_sheet_interactive_command_includes_feature_filter(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case()])
+    code = main(
+        ["--cases-dir", str(cases), "--feature", "classify", "--feature", "classify"]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "python scripts/mark_benchmark_manual.py --interactive" in out
+    assert '--cases-dir "' + str(cases) + '" --feature classify' in out
+    assert "--feature classify --feature classify" not in out
+
+
+def test_interactive_keyboard_interrupt_before_approval_message(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case("case-a")])
+    manual_dir = tmp_path / "data" / "manual"
+
+    def fake_input(_prompt: str = "") -> str:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.input", fake_input)
+    code = main(
+        [
+            "--interactive",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "收到中断，结束本轮，未确认任何用例" in out
+    assert "保存已确认的用例" not in out
+    assert not manual_dir.exists()
+
+
+def test_interactive_quit_without_approval_message(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    _write_fromweb(cases, "classify", [_classify_case("case-a")])
+    manual_dir = tmp_path / "data" / "manual"
+    _feed_input(monkeypatch, ["q"])
+    code = main(
+        [
+            "--interactive",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "结束本轮，未确认任何用例" in out
+    assert not manual_dir.exists()
+
+
+def test_interactive_precheck_rejects_source_alias_before_input(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    source = _write_fromweb(cases, "classify", [_classify_case("case-a")])
+    manual_dir = tmp_path / "data" / "manual"
+    manual_dir.mkdir(parents=True)
+    try:
+        os.link(source, manual_dir / "classify.json")
+    except OSError as exc:
+        pytest.skip(f"当前环境不支持硬链接：{exc}")
+
+    def fail_input(_prompt: str = "") -> str:
+        raise AssertionError("路径别名预检失败不应进入输入")
+
+    monkeypatch.setattr("builtins.input", fail_input)
+    code = main(
+        [
+            "--interactive",
+            "--cases-dir",
+            str(cases),
+            "--manual-dir",
+            str(manual_dir),
+        ]
+    )
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "同一实体" in err
