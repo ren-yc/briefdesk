@@ -53,6 +53,10 @@ class TestShortFilter(unittest.TestCase):
             "👍🏻",
             "👨‍👩‍👧‍👦",  # ZWJ 组合表情
             "❤️✨",  # 变体选择符 U+FE0F
+            "1️⃣",  # 键帽表情整体丢弃，但不把裸数字 "1" 视为装饰符
+            "1️⃣2️⃣",
+            "#️⃣",
+            "*️⃣",
             "……！！？！",  # >= 5 字但仍是纯标点
             "🎉🎉🎉🎉🎉🎉",  # >= 5 字但仍是纯表情
         ):
@@ -97,6 +101,7 @@ class TestShortFilter(unittest.TestCase):
             "自提",
             "99新",
             "明晚8点",
+            "1️⃣ 改明晚",
         ):
             with self.subTest(text=text):
                 assert not is_pure_symbol_or_emoji(text)
@@ -286,6 +291,19 @@ class TestWeflowQuoteReplyXml(unittest.TestCase):
         assert (
             _extract_appmsg_own_title(
                 '<!DOCTYPE x><msg><appmsg><title>改明晚</title></appmsg></msg>'
+            )
+            == ""
+        )
+        # title 内部未闭合标签与嵌套 refermsg 不得绕过校验或泄漏被引用正文
+        assert (
+            _extract_appmsg_own_title(
+                "<msg><appmsg><title><broken>有效回复正文</title></appmsg></msg>"
+            )
+            == ""
+        )
+        assert (
+            _extract_appmsg_own_title(
+                "<msg><appmsg><title><refermsg>被引用正文</refermsg></title></appmsg></msg>"
             )
             == ""
         )

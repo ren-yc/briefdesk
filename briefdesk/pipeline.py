@@ -680,7 +680,13 @@ async def process_all_batches(
             asyncio.create_task(_drain_session(call_tickets[key], bis))
             for key, bis in session_batches.items()
         ]
-        await asyncio.gather(*session_tasks)
+        # 等待全部会话消费者各自收尾后再传播异常：避免某会话失败触发 gather 早退，
+        # 导致另一会话已持锁提交的批次被强取消而漏发 items_updated 或漏跑 after_run；
+        # 外层被取消（CancelledError）时仍会中断此处并进入 finally 强回收全部任务。
+        session_results = await asyncio.gather(*session_tasks, return_exceptions=True)
+        for res in session_results:
+            if isinstance(res, BaseException):
+                raise res
     finally:
         try:
             for st in session_tasks:

@@ -97,59 +97,33 @@ def _parse_tag_at(xml: str, lt: int) -> tuple[str, str, int] | None:
     return None
 
 
-def _read_title_body(xml: str, start: int) -> tuple[str, int] | None:
-    """线性提取 `<title>...</title>` 正文及结束偏移，兼容 `</title >` 与内部 CDATA。
-
-    未遇到合法 `</title>` 或内部 CDATA 未闭合时返回 None（表示截断/损坏 XML）。
-    """
-    parts: list[str] = []
-    pos = start
-    n = len(xml)
-    while pos < n:
-        lt = xml.find("<", pos)
-        if lt < 0:
-            return None
-        if lt > pos:
-            parts.append(xml[pos:lt])
-        if xml.startswith("<![CDATA[", lt):
-            end_cdata = xml.find("]]>", lt + 9)
-            if end_cdata < 0:
-                return None
-            parts.append(xml[lt + 9 : end_cdata])
-            pos = end_cdata + 3
-            continue
-        if xml.startswith("</title", lt):
-            parsed_close = _parse_tag_at(xml, lt)
-            if (
-                parsed_close is not None
-                and parsed_close[0] == "close"
-                and parsed_close[1] == "title"
-            ):
-                return html.unescape("".join(parts)).strip(), parsed_close[2]
-        parts.append("<")
-        pos = lt + 1
-    return None
-
-
 def _extract_appmsg_own_title(xml: str) -> str:
     """线性单遍提取 `<appmsg>` 自身 `<title>`，严格忽略 `<refermsg>` 子树与 CDATA 内伪标签。
 
     不使用外部 XML 解析器（零 XXE 风险）与复杂回溯正则（O(N) 线性时间）；
     支持带 `<?xml ...?>` 声明、`<msg><appmsg>...</appmsg></msg>` 与独立 `<appmsg>...</appmsg>`；
-    维护完整标签栈校验全部标签闭合与匹配（含 `</tag >` 空白变体），遇超长、截断、
-    未闭合、交叉嵌套或多余关闭一律安全返回空串，绝不误抽 `<refermsg>` 中的被引用标题。
+    全程（含 `<title>` 内部）使用同一标签栈与 O(1) 祖先深度计数校验标签闭合与匹配
+    （兼容 `</tag >` 空白变体），遇超长、DOCTYPE、截断、未闭合、交叉嵌套或多余关闭
+    一律安全返回空串，绝不误抽 `<refermsg>` 子树内容。
     """
     if not xml or len(xml) > _MAX_QUOTE_XML_LEN:
         return ""
     n = len(xml)
     pos = 0
     stack: list[str] = []
+    appmsg_depth = 0
+    refermsg_depth = 0
     saw_appmsg = False
     found_title: str | None = None
+    capturing_title = False
+    title_depth = -1
+    title_parts: list[str] = []
     while pos < n:
         lt = xml.find("<", pos)
         if lt < 0:
             break
+        if capturing_title and refermsg_depth == 0 and lt > pos:
+            title_parts.append(xml[pos:lt])
         if xml.startswith("<?", lt):
             end_pi = xml.find("?>", lt + 2)
             if end_pi < 0:
@@ -160,6 +134,8 @@ def _extract_appmsg_own_title(xml: str) -> str:
             end_cdata = xml.find("]]>", lt + 9)
             if end_cdata < 0:
                 return ""
+            if capturing_title and refermsg_depth == 0:
+                title_parts.append(xml[lt + 9 : end_cdata])
             pos = end_cdata + 3
             continue
         if xml.startswith("<!--", lt):
@@ -177,19 +153,19 @@ def _extract_appmsg_own_title(xml: str) -> str:
         kind, name, next_pos = tag_info
         if kind == "open":
             if name == "appmsg":
+                appmsg_depth += 1
                 saw_appmsg = True
-            # 仅在 <appmsg> 内且不在 <refermsg> 子树内时提取首个 <title>
-            if (
-                found_title is None
+            elif name == "refermsg":
+                refermsg_depth += 1
+            elif (
+                not capturing_title
+                and found_title is None
                 and name == "title"
-                and "appmsg" in stack
-                and "refermsg" not in stack
+                and appmsg_depth > 0
+                and refermsg_depth == 0
             ):
-                parsed = _read_title_body(xml, next_pos)
-                if parsed is None:
-                    return ""
-                found_title, pos = parsed
-                continue
+                capturing_title = True
+                title_depth = len(stack)
             stack.append(name)
             pos = next_pos
             continue
@@ -200,6 +176,13 @@ def _extract_appmsg_own_title(xml: str) -> str:
         if not stack or stack[-1] != name:
             return ""
         stack.pop()
+        if name == "appmsg":
+            appmsg_depth -= 1
+        elif name == "refermsg":
+            refermsg_depth -= 1
+        elif capturing_title and name == "title" and len(stack) == title_depth:
+            found_title = html.unescape("".join(title_parts)).strip()
+            capturing_title = False
         pos = next_pos
 
     if stack or not saw_appmsg:

@@ -2373,17 +2373,23 @@ class TestSessionOrderedCommit:
                         origin="test",
                     )
                 )
-                await asyncio.wait_for(s1_b0_started.wait(), timeout=2.0)
-                await asyncio.wait_for(s1_b1_started.wait(), timeout=2.0)
-                # s1_1 已完成 classify，且 s2_0 应在 s1_0 放行前就完成 dedup + after
-                for _ in range(30):
-                    if "after:s2_0" in events:
-                        break
-                    await asyncio.sleep(0.01)
-                assert "after:s2_0" in events, "不同会话不得被 s1_0 阻塞"
-                assert "dedup:s1_1" not in events, "同会话批1不得越过未完成的批0入锁"
-                release_s1_b0.set()
-                ok = await task
+                try:
+                    await asyncio.wait_for(s1_b0_started.wait(), timeout=2.0)
+                    await asyncio.wait_for(s1_b1_started.wait(), timeout=2.0)
+                    # s1_1 已完成 classify，且 s2_0 应在 s1_0 放行前就完成 dedup + after
+                    for _ in range(30):
+                        if "after:s2_0" in events:
+                            break
+                        await asyncio.sleep(0.01)
+                    assert "after:s2_0" in events, "不同会话不得被 s1_0 阻塞"
+                    assert "dedup:s1_1" not in events, "同会话批1不得越过未完成的批0入锁"
+                    release_s1_b0.set()
+                    ok = await task
+                finally:
+                    release_s1_b0.set()
+                    if not task.done():
+                        task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
             assert ok
             assert events.index("after:s1_0") < events.index("dedup:s1_1")
             assert not pipeline_mod._session_commit_tails
@@ -2452,20 +2458,29 @@ class TestSessionOrderedCommit:
                         origin="backfill",
                     )
                 )
-                await asyncio.wait_for(a_in_entry.wait(), timeout=2.0)
-                task_b = asyncio.create_task(
-                    process_all_batches(
-                        [_pipeline_msg("b1", session_id="s1", ts=2)],
-                        _pipeline_client(),
-                        batch_size=10,
-                        origin="realtime",
+                started = [task_a]
+                try:
+                    await asyncio.wait_for(a_in_entry.wait(), timeout=2.0)
+                    task_b = asyncio.create_task(
+                        process_all_batches(
+                            [_pipeline_msg("b1", session_id="s1", ts=2)],
+                            _pipeline_client(),
+                            batch_size=10,
+                            origin="realtime",
+                        )
                     )
-                )
-                await asyncio.wait_for(b_classified.wait(), timeout=2.0)
-                await asyncio.sleep(0.02)
-                assert order == [], "A 仍在入口查询，B 绝不得抢先入锁提交"
-                release_a_entry.set()
-                ok_a, ok_b = await asyncio.gather(task_a, task_b)
+                    started.append(task_b)
+                    await asyncio.wait_for(b_classified.wait(), timeout=2.0)
+                    await asyncio.sleep(0.02)
+                    assert order == [], "A 仍在入口查询，B 绝不得抢先入锁提交"
+                    release_a_entry.set()
+                    ok_a, ok_b = await asyncio.gather(task_a, task_b)
+                finally:
+                    release_a_entry.set()
+                    for t in started:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*started, return_exceptions=True)
             assert ok_a and ok_b
             assert order == ["dedup:a1", "after:a1", "dedup:b1", "after:b1"]
             assert not pipeline_mod._session_commit_tails
@@ -2531,50 +2546,59 @@ class TestSessionOrderedCommit:
                         origin="test",
                     )
                 )
-                await asyncio.wait_for(a_in_after.wait(), timeout=2.0)
+                started = [task_a]
+                try:
+                    await asyncio.wait_for(a_in_after.wait(), timeout=2.0)
 
-                # 两个中间调用（先多批、后单批）先后入队等待前驱
-                task_b = asyncio.create_task(
-                    process_all_batches(
-                        [
-                            _pipeline_msg("b1", session_id="s1", ts=2),
-                            _pipeline_msg("b2", session_id="s1", ts=3),
-                        ],
-                        _pipeline_client(),
-                        batch_size=1,
-                        origin="test",
+                    # 两个中间调用（先多批、后单批）先后入队等待前驱
+                    task_b = asyncio.create_task(
+                        process_all_batches(
+                            [
+                                _pipeline_msg("b1", session_id="s1", ts=2),
+                                _pipeline_msg("b2", session_id="s1", ts=3),
+                            ],
+                            _pipeline_client(),
+                            batch_size=1,
+                            origin="test",
+                        )
                     )
-                )
-                task_b2 = asyncio.create_task(
-                    process_all_batches(
-                        [_pipeline_msg("b3", session_id="s1", ts=4)],
-                        _pipeline_client(),
-                        batch_size=1,
-                        origin="test",
+                    task_b2 = asyncio.create_task(
+                        process_all_batches(
+                            [_pipeline_msg("b3", session_id="s1", ts=4)],
+                            _pipeline_client(),
+                            batch_size=1,
+                            origin="test",
+                        )
                     )
-                )
-                task_c = asyncio.create_task(
-                    process_all_batches(
-                        [_pipeline_msg("c1", session_id="s1", ts=5)],
-                        _pipeline_client(),
-                        batch_size=1,
-                        origin="test",
+                    task_c = asyncio.create_task(
+                        process_all_batches(
+                            [_pipeline_msg("c1", session_id="s1", ts=5)],
+                            _pipeline_client(),
+                            batch_size=1,
+                            origin="test",
+                        )
                     )
-                )
-                await asyncio.wait_for(c_classified.wait(), timeout=2.0)
+                    started.extend([task_b, task_b2, task_c])
+                    await asyncio.wait_for(c_classified.wait(), timeout=2.0)
 
-                # 连续取消两个中间调用：必须立刻取消完毕不阻塞等待前驱
-                task_b.cancel()
-                task_b2.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await asyncio.wait_for(task_b, timeout=1.0)
-                with pytest.raises(asyncio.CancelledError):
-                    await asyncio.wait_for(task_b2, timeout=1.0)
+                    # 连续取消两个中间调用：必须立刻取消完毕不阻塞等待前驱
+                    task_b.cancel()
+                    task_b2.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(task_b, timeout=1.0)
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(task_b2, timeout=1.0)
 
-                await asyncio.sleep(0.02)
-                assert "dedup:c1" not in events, "取消中间调用绝不得切断前驱屏障让末尾调用抢跑"
-                release_a_after.set()
-                ok_a, ok_c = await asyncio.gather(task_a, task_c)
+                    await asyncio.sleep(0.02)
+                    assert "dedup:c1" not in events, "取消中间调用绝不得切断前驱屏障让末尾调用抢跑"
+                    release_a_after.set()
+                    ok_a, ok_c = await asyncio.gather(task_a, task_c)
+                finally:
+                    release_a_after.set()
+                    for t in started:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*started, return_exceptions=True)
 
             assert ok_a and ok_c
             assert events.index("after_end:a1") < events.index("dedup:c1")
@@ -2748,21 +2772,108 @@ class TestSessionOrderedCommit:
                         origin="test",
                     )
                 )
-                await asyncio.wait_for(in_after.wait(), timeout=2.0)
-                t_succ = asyncio.create_task(
+                started = [t_active]
+                try:
+                    await asyncio.wait_for(in_after.wait(), timeout=2.0)
+                    t_succ = asyncio.create_task(
+                        process_all_batches(
+                            [_pipeline_msg("succ1", session_id="s1")],
+                            _pipeline_client(),
+                            batch_size=10,
+                            origin="test",
+                        )
+                    )
+                    started.append(t_succ)
+                    t_active.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(t_active, timeout=1.0)
+                    ok_succ = await asyncio.wait_for(t_succ, timeout=2.0)
+                finally:
+                    never.set()
+                    for t in started:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*started, return_exceptions=True)
+            assert ok_succ
+            assert done_ids == ["succ1"]
+            assert get_sync_progress()["pendingCount"] == 0
+            assert not pipeline_mod._session_commit_tails
+        finally:
+            await db.close()
+
+    async def test_other_session_failure_does_not_cancel_committed_session_tail(self):
+        """另一会话前端失败时，已入库会话仍完成 after_run 与 items_updated 通知后再上抛异常。"""
+        import briefdesk.pipeline as pipeline_mod
+        from briefdesk.status import get_sync_progress
+
+        db = await aiosqlite.connect(":memory:")
+        db.row_factory = aiosqlite.Row
+        await init_schema(db)
+        s1_in_after = asyncio.Event()
+        s2_can_fail = asyncio.Event()
+        notified: list[dict] = []
+
+        async def fake_classify(msgs):
+            if msgs[0].session_id == "s2":
+                await s2_can_fail.wait()
+                raise RuntimeError("s2 classify boom")
+            return ClassifyOutcome(
+                results=[
+                    ClassifyResult(
+                        msg_index=0,
+                        category="活动通知",
+                        summary="s1卡片",
+                        quote=msgs[0].content,
+                    )
+                ],
+                failed=[],
+            )
+
+        async def slow_after(bctx, ctx):
+            if bctx.messages[0].session_id == "s1":
+                s1_in_after.set()
+                await asyncio.sleep(0.03)
+
+        async def record_notify(payload):
+            notified.append(payload)
+
+        try:
+            stages.register_stage(_classify_stage(fake_classify))
+            _install_dedup_stage(_dedup_engine_mock())
+            stages.register_stage(_Stage("post_insert", _noop_async, after=slow_after))
+            with patch(
+                "briefdesk.pipeline.get_enabled_sessions",
+                new=AsyncMock(return_value=[{"session_id": "s1"}, {"session_id": "s2"}]),
+            ), patch(
+                "briefdesk.pipeline.get_enabled_categories",
+                new=AsyncMock(return_value=[{"name": "活动通知"}]),
+            ), patch(
+                "briefdesk.pipeline.publish_items_updated", new=record_notify
+            ), patch(
+                "briefdesk.pipeline.publish_sync_progress", new=AsyncMock()
+            ), patch("briefdesk.db.get_db", new=AsyncMock(return_value=db)):
+                task = asyncio.create_task(
                     process_all_batches(
-                        [_pipeline_msg("succ1", session_id="s1")],
+                        [
+                            _pipeline_msg("s1_m1", content="第一会话通知消息", session_id="s1"),
+                            _pipeline_msg("s2_m1", content="第二会话通知消息", session_id="s2"),
+                        ],
                         _pipeline_client(),
-                        batch_size=10,
+                        batch_size=1,
                         origin="test",
                     )
                 )
-                t_active.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await asyncio.wait_for(t_active, timeout=1.0)
-                ok_succ = await asyncio.wait_for(t_succ, timeout=2.0)
-            assert ok_succ
-            assert done_ids == ["succ1"]
+                try:
+                    await asyncio.wait_for(s1_in_after.wait(), timeout=2.0)
+                    s2_can_fail.set()
+                    with pytest.raises(RuntimeError, match="s2 classify boom"):
+                        await task
+                finally:
+                    s2_can_fail.set()
+                    if not task.done():
+                        task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            assert len(notified) == 1 and notified[0]["inserted"] == 1
             assert get_sync_progress()["pendingCount"] == 0
             assert not pipeline_mod._session_commit_tails
         finally:

@@ -101,7 +101,8 @@ def is_pure_symbol_or_emoji(text: str) -> bool:
     """整条文本去除空白、标点、符号/表情及格式修饰符后为空返回 True。"""
     if not text:
         return True
-    return all(_is_decorative_char(ch) for ch in text)
+    without_keycaps = _KEYCAP_SEQ_RE.sub("", text)
+    return all(_is_decorative_char(ch) for ch in without_keycaps)
 
 
 def is_phatic_short(text: str) -> bool:
@@ -135,3 +136,6 @@ def should_drop_text_noise(text: str | None) -> bool:
     if is_pure_symbol_or_emoji(text):
         return True
     return len(text.strip()) < 5 and is_phatic_short(text)
+# 完整键帽表情序列（如 1️⃣、#️⃣、*️⃣）：由 ASCII 基字符 + 可选 U+FE0F + U+20E3 组成；
+# 必须按整体剥离后再做纯表情判定，既丢弃纯键帽表情又绝不把裸数字 "1" 视为装饰符。
+_KEYCAP_SEQ_RE = re.compile(r"[0-9#*]\ufe0f?\u20e3")
