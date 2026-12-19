@@ -5545,7 +5545,13 @@ class TestRagIndexWriteSettlement(_MemoryEngineBase):
             try:
                 yield reader, write_db
             finally:
-                await reader.close()
+                # 若用例触发了 store.quarantine()，后台 _close_task 可能正在关闭托管连接；
+                # 先经 store.close() 复用同一关闭任务，避免并发第二次调 aiosqlite.close() 挂死。
+                try:
+                    await store.close()
+                finally:
+                    if store._connection is not reader:
+                        await reader.close()
 
     @pytest.fixture
     async def _bad_embedding_version(self, _wal_connections, monkeypatch):
@@ -5814,11 +5820,17 @@ class TestRagIndexWriteSettlement(_MemoryEngineBase):
                     asyncio.gather(refresh, return_exceptions=True), label="RAG 遗留任务回收", timeout=5,
                 )
 
-        try:
-            assert not edb.in_transaction
-        except ValueError:
-            assert cancel_at == "rollback-error"
+        if cancel_at == "rollback-error":
+            # 隔离后后台 _close_task 正在异步关闭连接：在 worker 已关 sqlite3 连接但
+            # 事件循环尚未将 _connection 置 None 的窗口内读 in_transaction 会抛
+            # sqlite3.ProgrammingError。此处按隔离契约等待后台关闭收敛，再断言连接已清。
             assert self.engine.storage.is_quarantined
+            assert self.engine.storage._close_task is not None
+            await asyncio.wait_for(asyncio.shield(self.engine.storage._close_task), timeout=5)
+            assert edb._connection is None
+        else:
+            assert not self.engine.storage.is_quarantined
+            assert not edb.in_transaction
         assert not get_embed_lock().locked()
         row = await fetch_one(independent, sql, self.key)
         row_gone = row is None
@@ -6269,7 +6281,9 @@ class TestRagIndexWriteSettlement(_MemoryEngineBase):
                     ), label="RAG 遗留任务回收", timeout=5,
                 )
 
-        assert edb._connection is None or not edb.in_transaction
+        assert self.engine.storage._close_task is not None
+        await asyncio.wait_for(asyncio.shield(self.engine.storage._close_task), timeout=5)
+        assert edb._connection is None
         assert all(task.done() for task in settlements)
 
     async def test_bad_vector_readback_never_reacquires_contended_index_lock(

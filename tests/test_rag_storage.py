@@ -1520,3 +1520,70 @@ async def test_cancelled_unit_revokes_view_before_queue_settlement(index_store, 
         await asyncio.gather(worker, return_exceptions=True)
     assert not index_store.is_quarantined
     assert not index_store._connection.in_transaction
+
+
+async def test_quarantine_and_close_reuse_single_close_task_across_closing_window(
+    tmp_path, monkeypatch, rag_storage_clock
+):
+    """隔离启动后台关闭后，store.close() 复用同一关闭任务，不与后台并发二次关闭。
+
+    失败模式：aiosqlite worker 线程已执行完 sqlite3.Connection.close()、事件循环尚未把
+    _connection 置 None 的窗口内，读 in_transaction 抛 ProgrammingError，而并发再次调用
+    raw.close() 可能向已退出的 worker 投递 stop() 导致永久挂死。
+    """
+    store = RagStorage(tmp_path / "fictional-core.sqlite", data_root=tmp_path)
+    close_calls = 0
+    closing_window_reached = asyncio.Event()
+    release_close_finally = asyncio.Event()
+    closer = None
+    try:
+        await store.open()
+        connection = store._connection
+        assert connection is not None
+        real_close = connection.close
+        real_execute = connection._execute
+        raw_close_fn = connection._conn.close
+
+        async def counted_close():
+            nonlocal close_calls
+            close_calls += 1
+            await real_close()
+
+        async def paused_execute(fn, *args, **kwargs):
+            result = await real_execute(fn, *args, **kwargs)
+            if fn == raw_close_fn:
+                closing_window_reached.set()
+                await release_close_finally.wait()
+            return result
+
+        monkeypatch.setattr(connection, "close", counted_close)
+        monkeypatch.setattr(connection, "_execute", paused_execute)
+
+        store.quarantine("模拟收尾失败")
+        close_task = store._close_task
+        assert close_task is not None
+        await asyncio.wait_for(closing_window_reached.wait(), timeout=5)
+        assert store.is_quarantined
+        assert connection._connection is not None
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            _ = connection.in_transaction
+
+        closer = asyncio.create_task(store.close())
+        await asyncio.wait_for(rag_storage_clock.close_started.get(), timeout=5)
+        assert store.is_closed
+        assert store._close_task is close_task
+        assert not closer.done()
+        assert close_calls == 1
+        release_close_finally.set()
+        await asyncio.wait_for(closer, timeout=5)
+    finally:
+        release_close_finally.set()
+        if closer is not None and not closer.done():
+            closer.cancel()
+            await asyncio.wait_for(asyncio.gather(closer, return_exceptions=True), timeout=5)
+        await asyncio.wait_for(asyncio.gather(store.close(), return_exceptions=True), timeout=5)
+
+    assert close_calls == 1
+    assert store.is_closed
+    assert connection._connection is None
+    assert not _connection_worker(connection).is_alive()
