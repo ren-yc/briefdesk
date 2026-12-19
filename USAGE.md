@@ -183,7 +183,7 @@ OCR 依赖为**可选**（`pip install -e ".[ocr]"`）：
 命令中的 `<review-sheet-path>`、`<ids-file>`、`<manual-cases>` 与 `<目录中存在的功能>` 替换为实际路径或功能名。
 
 ```bash
-# 1) 交互式逐条核对（推荐）：显示完整输入、期望与摘要，按 y/n/s/x/q 确认并保存
+# 1) 交互式逐条核对（推荐）：按 y/n/s/x/q 确认并保存，n 后录入状态码与备注
 python scripts/mark_benchmark_manual.py --interactive --feature classify --limit 20
 
 # 2) 或离线盘点后按 ids 文件审批（不加 --review-sheet 只打印到终端，不写文件）
@@ -193,9 +193,12 @@ python scripts/mark_benchmark_manual.py --approve <ids-file>
 # 3) 基于人工核对集执行基准验收与分母统计
 python -m briefdesk.plugins.benchmark.cli --feature <目录中存在的功能> --cases-dir <manual-cases>
 python scripts/eval_denominators.py --cases-dir <manual-cases> --acceptance-only
+
+# 4) 查看不通过记录（标注是否已通过）
+python scripts/mark_benchmark_manual.py --list-rejections
 ```
 
-- **交互式核对**：按 `y` 通过、`n` 不通过、`s` 跳过、`x` 放弃并退出、`q` 结束并保存，每条通过均需人工显式按键；可用 `--feature` 限定功能、`--limit N` 限制本轮条数，已标注且内容未变的用例默认跳过（加 `--include-approved` 可重新核对）。
+- **交互式核对**：按 `y` 通过、`n` 不通过、`s` 跳过、`x` 放弃并退出、`q` 结束并保存，每条通过均需人工显式按键；按 `n` 后录入数字状态码（可多选：11–14 时间相关、21–23 类别相关、31–34 index 相关、41–44 输入质量、51–59 判定/其他）与可选备注，记录写入 `benchmark/manual-cases/rejections.jsonl`（不存正文），后续交互会显示上次不通过原因，`--list-rejections` 只读查看并标注是否已通过；可用 `--feature` 限定功能、`--limit N` 限制本轮条数，已标注且内容未变的用例默认跳过（加 `--include-approved` 可重新核对）。
 - **离线 ids 文件**：每行一个 id，仅行首 `#` 视为注释，其余位置的 `#` 按字面保留；建议从核对清单整行复制 `<id> sha256:<摘要>`，候选被重新导出覆盖时会因摘要不一致整批拒绝。
 - **安全与边界**：核对清单与人工核对集只允许落在用户数据目录内；同一 id 在候选中重复出现视为歧义，交互模式会跳过、审批模式整批拒绝。
 

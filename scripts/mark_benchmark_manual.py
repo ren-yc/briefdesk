@@ -16,6 +16,12 @@
   保存），不提供「全部通过」式批量确认；交互前预检输出路径与类别配置，
   已标注项按 `n`/`s` 保留现有版本不删除；每条通过的用例在确认时绑定当前
   内容摘要，保存仍走与 `--approve` 相同的校验、暂存、回滚与审计路径；
+- 按 `n` 不通过后询问数字状态码（可多选：11–14 时间相关、21–23 类别相关、
+  31–34 index 相关、41–44 输入质量、51–59 判定/其他）与可选备注；不通过
+  记录追加到 `<manual-dir>/rejections.jsonl`（含 ts/feature/id/source/
+  content_digest/codes/note，不存正文），与批准项同批原子提交，`x` 放弃
+  整轮时一并丢弃；后续交互会显示「上次不通过」状态码与备注，`--list-rejections`
+  只读列出记录并标注是否已通过；
 - 写入必须显式 `--approve <ids-file>`（每行一个 id；行首 `#` 为注释，`#` 出现
   在其它位置按字面 id 保留），不提供 `--all`/范围式批量标记——验收分母的掺假
   风险全压在「人逐条确认」这一环；
@@ -33,7 +39,7 @@
   文件——不留「一个功能写了、另一个没写」的半批状态；audit 记录与数据同批提交；
 - 合并写按 id 去重：同 id 重复标注不产生重复用例，源文件字节不变；
 - 输出只允许落在用户数据目录内；路径逐条校验：符号链接/仓库工作区内/候选源
-  文件/既有核对集/审计日志目标一律拒绝；`--review-sheet` 不能写进候选目录
+  文件/既有核对集/审计日志/拒绝记录目标一律拒绝；`--review-sheet` 不能写进候选目录
   （避免截断源 fromweb 文件）；
 - 核对清单与人工核对集都用同目录唯一临时文件 + `os.replace` 提交：不截断与
   目标共享 inode 的硬链接（清单目标被硬链到工作区文件时，直接 `write_text`
@@ -73,6 +79,60 @@ _MANUAL_DESCRIPTION = (
     "人工核对用例（逐条人工确认后由网页导出候选复制而来，标注 origin=manual）"
 )
 _AUDIT_LOG_NAME = "annotations.log"
+_REJECTION_LOG_NAME = "rejections.jsonl"
+# 不通过状态码：两位数字，按时间/类别/index/输入质量/判定分组。码表是稳定的
+# 统计口径；新增码只能追加，不能复用旧码表示不同原因。
+_REJECTION_CODE_GROUPS: tuple[tuple[str, tuple[tuple[int, str], ...]], ...] = (
+    (
+        "时间相关",
+        (
+            (11, "时间缺失/未提取"),
+            (12, "时间值错误"),
+            (13, "时间锚点/相对时间换算错误"),
+            (14, "时间格式/时区错误"),
+        ),
+    ),
+    (
+        "类别相关",
+        (
+            (21, "类别错误"),
+            (22, "主体(subject)错误"),
+            (23, "分类边界模糊/无法确定"),
+        ),
+    ),
+    (
+        "index 相关",
+        (
+            (31, "index 指向错误消息"),
+            (32, "应分类消息漏标"),
+            (33, "不应分类消息多标"),
+            (34, "index 重复/越界/格式错误"),
+        ),
+    ),
+    (
+        "输入/质量",
+        (
+            (41, "正文缺失/截断/占位符"),
+            (42, "候选重复/重复导出"),
+            (43, "期望自相矛盾/格式错误"),
+            (44, "非 benchmark/闲聊噪声"),
+        ),
+    ),
+    (
+        "判定/其他",
+        (
+            (51, "判定结果错误(same/merge/title/keywords)"),
+            (52, "上下文不足无法判定"),
+            (53, "样本歧义/无法唯一判定"),
+            (59, "其他（需备注说明）"),
+        ),
+    ),
+)
+_REJECTION_CODES: dict[int, str] = {
+    code: label for _group, items in _REJECTION_CODE_GROUPS for code, label in items
+}
+_REJECTION_CODE_STRS: frozenset[str] = frozenset(str(code) for code in _REJECTION_CODES)
+_REJECTION_CODE_SPLIT_RE = re.compile(r"[\s,，、;；]+")
 # ids 文件里可选的「内容摘要」尾标：`<id> sha256:<16 位十六进制>`。
 # 十六进制长度与 batch_fingerprint 一致（16 位），人眼抄写成本低；非对抗场景
 # 只用于发现「核对后候选被重新导出覆盖」，不做密码学承诺。
@@ -599,7 +659,9 @@ def build_review_sheet(
                 "也可以交互式逐条核对：终端会显示每条候选的完整输入、期望与摘要，"
                 "按 `y` 通过 / `n` 不通过 / `s` 跳过 / `x` 放弃并退出 / `q` 结束"
                 "并保存（每条通过仍需人工显式确认，可用 `--feature` 限定功能、"
-                "`--limit N` 限制本轮条数；已标注且内容未变的用例默认跳过）："
+                "`--limit N` 限制本轮条数；已标注且内容未变的用例默认跳过；按 `n` "
+                "会追问数字状态码与可选备注并记入 `rejections.jsonl`，可用 "
+                "`--list-rejections` 查看）："
             ),
             "",
             "```bash",
@@ -1070,6 +1132,7 @@ def _ensure_review_sheet_safe(
             )
     protected = [manual_path(manual_dir, feature) for feature in _FEATURES]
     protected.append(manual_dir / _AUDIT_LOG_NAME)
+    protected.append(rejection_log_path(manual_dir))
     for item in protected:
         if _same_entity(review_path, item):
             raise SafetyError(f"核对清单路径与受保护文件重合，拒绝写入：{item}")
@@ -1089,6 +1152,145 @@ def _default_review_sheet() -> Path:
         / "review"
         / f"review-{time.strftime('%Y%m%d')}.md"
     )
+
+
+def rejection_log_path(manual_dir: Path) -> Path:
+    """拒绝记录 JSONL 路径：与人工核对集同目录，随 --manual-dir 迁移。"""
+    return manual_dir / _REJECTION_LOG_NAME
+
+
+def _format_rejection_codes(codes: Any) -> str:
+    """拒绝状态码的展示文本：空列表显示「—」，多个码用逗号分隔。"""
+    if not isinstance(codes, list) or not codes:
+        return "—"
+    return ",".join(str(code) for code in codes)
+
+
+def _format_rejection_code_table() -> str:
+    """不通过状态码表（交互式 n 分支首次询问与 `?` 查看时打印）。"""
+    lines = ["不通过状态码（可多选，空格或逗号分隔）："]
+    for group, items in _REJECTION_CODE_GROUPS:
+        rendered = "；".join(f"{code} {label}" for code, label in items)
+        lines.append(f"  {group}：{rendered}")
+    return "\n".join(lines)
+
+
+def _parse_rejection_codes(raw: str) -> list[int]:
+    """解析多个数字状态码；空输入返回 []，非法/未知码抛 ValueError。"""
+    text = raw.strip()
+    if not text:
+        return []
+    codes: list[int] = []
+    invalid: list[str] = []
+    for token in _REJECTION_CODE_SPLIT_RE.split(text):
+        if not token:
+            continue
+        if token not in _REJECTION_CODE_STRS:
+            invalid.append(token)
+            continue
+        code = int(token)
+        if code not in codes:
+            codes.append(code)
+    if invalid:
+        raise ValueError("、".join(invalid))
+    return codes
+
+
+def load_rejections(manual_dir: Path) -> list[dict[str, Any]]:
+    """读取拒绝记录 JSONL（缺失返回空；坏文件/坏行拒绝放行）。"""
+    path = rejection_log_path(manual_dir)
+    if not path.exists():
+        return []
+    try:
+        text = path.read_bytes().decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError) as e:
+        raise SafetyError(f"拒绝记录不可读：{path}（{e}）") from e
+    records: list[dict[str, Any]] = []
+    for lineno, raw in enumerate(text.split("\n"), 1):
+        line = raw.rstrip("\r")
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError as e:
+            raise SafetyError(
+                f"拒绝记录第 {lineno} 行不是合法 JSON：{path}（{e}）"
+            ) from e
+        if not isinstance(obj, dict):
+            raise SafetyError(f"拒绝记录第 {lineno} 行不是对象：{path}")
+        feature = obj.get("feature")
+        case_id = obj.get("id")
+        codes = obj.get("codes")
+        note = obj.get("note", "")
+        source = obj.get("source")
+        digest = obj.get("content_digest")
+        ts = obj.get("ts")
+        if (
+            feature not in _FEATURES
+            or not isinstance(case_id, str)
+            or not case_id
+            or not isinstance(codes, list)
+            or not all(
+                isinstance(code, int) and not isinstance(code, bool) for code in codes
+            )
+            or not isinstance(note, str)
+            or not isinstance(source, str)
+            or not isinstance(digest, str)
+            or not isinstance(ts, str)
+        ):
+            raise SafetyError(f"拒绝记录第 {lineno} 行结构非法：{path}")
+        records.append(obj)
+    return records
+
+
+def _list_rejections(
+    manual_dir: Path, features: list[str] | None = None
+) -> int:
+    """只读列出拒绝记录，并标注该用例当前是否已进入人工核对集。"""
+    try:
+        records = load_rejections(manual_dir)
+    except SafetyError as e:
+        print(f"错误：{e}", file=sys.stderr)
+        return 2
+    if features:
+        selected = set(features)
+        records = [record for record in records if record["feature"] in selected]
+    if not records:
+        print(f"没有拒绝记录（{rejection_log_path(manual_dir)}）")
+        return 0
+    approved: dict[str, set[str] | None] = {}
+    for feature in sorted({str(record["feature"]) for record in records}):
+        try:
+            approved[feature] = {
+                str(case["id"]) for case in read_manual_cases(manual_dir, feature)
+            }
+        except SafetyError as e:
+            approved[feature] = None
+            print(
+                f"警告：无法读取人工核对集判断是否已通过：{e}",
+                file=sys.stderr,
+            )
+    print(f"拒绝记录 {len(records)} 条（{rejection_log_path(manual_dir)}）：")
+    for record in records:
+        feature = str(record["feature"])
+        case_id = str(record["id"])
+        approved_ids = approved.get(feature)
+        if approved_ids is None:
+            status = "状态未知"
+        elif case_id in approved_ids:
+            status = "已通过"
+        else:
+            status = "未通过"
+        print(
+            f"- {record.get('ts', '')} {feature} {case_id} [{status}] "
+            f"状态码={_format_rejection_codes(record.get('codes'))} "
+            f"摘要={record.get('content_digest', '—')} "
+            f"来源={record.get('source', '—')}"
+        )
+        note = str(record.get("note") or "")
+        if note:
+            print(f"  备注：{note}")
+    return 0
 
 
 def _print_inventory(
@@ -1154,16 +1356,20 @@ def _approve_entries(
     cases_dir: Path,
     manual_dir: Path,
     dry_run: bool,
+    rejections: list[dict[str, Any]] | None = None,
 ) -> int:
-    """校验一批显式确认的用例并写入人工核对集与 audit 日志。
+    """校验一批显式确认的用例并写入人工核对集、audit 与拒绝记录。
 
     `entries` 为 `(id, 内容摘要或 None)`；交互式核对与 ids 文件走同一入口，
     保证未知 id、歧义 id、摘要不一致、校验失败、路径别名与回滚语义完全一致。
+    `rejections` 为交互式不通过记录；批准项与拒绝记录进同一批暂存/提交，
+    任一步失败整体回滚，避免只写了其中一侧。
     """
     from briefdesk.plugins.benchmark.schema import DatasetError
 
     ids = [case_id for case_id, _digest in entries]
-    if not ids:
+    rejection_records = list(rejections or [])
+    if not ids and not rejection_records:
         print("错误：没有要标注的用例", file=sys.stderr)
         return 2
 
@@ -1266,7 +1472,11 @@ def _approve_entries(
 
     audit_path = manual_dir / _AUDIT_LOG_NAME
     output_targets = [manual_path(manual_dir, feature) for feature in features]
-    output_targets.append(audit_path)
+    if ids:
+        output_targets.append(audit_path)
+    rejection_path = rejection_log_path(manual_dir)
+    if rejection_records:
+        output_targets.append(rejection_path)
     # 预演不落盘，但必须和正式写入共享同一套目标检查：读既有集时悬空符号链接
     # 会被当作「文件不存在」，预演会打印一份去掉 --dry-run 就必然失败的计划；
     # 目标与源文件是同一实体时同理（回归见
@@ -1289,19 +1499,25 @@ def _approve_entries(
             for case in incoming[feature]:
                 print(f"[dry-run]   id={case['id']}")
                 print("[dry-run]   " + json.dumps(case, ensure_ascii=False))
-        print(f"[dry-run] 将追加 audit 记录：{audit_path}（ids {len(ids)} 条）")
-        print("[dry-run] 未写入任何文件（含 audit 日志）。")
+        if ids:
+            print(f"[dry-run] 将追加 audit 记录：{audit_path}（ids {len(ids)} 条）")
+        if rejection_records:
+            print(
+                f"[dry-run] 将追加拒绝记录：{rejection_path}"
+                f"（{len(rejection_records)} 条）"
+            )
+        if ids and rejection_records:
+            suffix = "（含 audit 日志与拒绝记录）"
+        elif rejection_records:
+            suffix = "（含拒绝记录）"
+        else:
+            suffix = "（含 audit 日志）"
+        print(f"[dry-run] 未写入任何文件{suffix}。")
         return 0
 
     # 数据文件与 audit 记录进同一批：任一步失败整体回滚，不留「数据写了、
     # 审计没写」的不一致状态。审计采用整文件替换（读旧内容 + 追加一行）。
     try:
-        if audit_path.exists():
-            previous_audit = audit_path.read_bytes()
-            if previous_audit and not previous_audit.endswith(b"\n"):
-                previous_audit += b"\n"
-        else:
-            previous_audit = b""
         payloads: list[tuple[Path, bytes]] = []
         for feature, merged, _added, _updated, _unchanged in plans:
             payload: dict[str, Any] = {
@@ -1330,23 +1546,45 @@ def _approve_entries(
             target_path = manual_path(manual_dir, feature)
             _validate_dataset_payload(payload, target_path)
             payloads.append((target_path, _json_payload_bytes(payload)))
-        audit_entry = {
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "ids": ids,
-            "count": len(ids),
-            "features": features,
-            "sources": sources_used,
-            "written_files": [str(manual_path(manual_dir, feature)) for feature in features],
-            # 不只看 id：记下本次批准时各候选的内容摘要，事后可核对「当时批准的
-            # 是哪个版本的期望」。
-            "content_digests": {
-                case_id: case_content_digest(candidates[case_id][1]) for case_id in ids
-            },
-        }
-        audit_line = (
-            json.dumps(audit_entry, ensure_ascii=False) + "\n"
-        ).encode("utf-8")
-        payloads.append((audit_path, previous_audit + audit_line))
+        if ids:
+            if audit_path.exists():
+                previous_audit = audit_path.read_bytes()
+                if previous_audit and not previous_audit.endswith(b"\n"):
+                    previous_audit += b"\n"
+            else:
+                previous_audit = b""
+            audit_entry = {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "ids": ids,
+                "count": len(ids),
+                "features": features,
+                "sources": sources_used,
+                "written_files": [
+                    str(manual_path(manual_dir, feature)) for feature in features
+                ],
+                # 不只看 id：记下本次批准时各候选的内容摘要，事后可核对「当时批准的
+                # 是哪个版本的期望」。
+                "content_digests": {
+                    case_id: case_content_digest(candidates[case_id][1])
+                    for case_id in ids
+                },
+            }
+            audit_line = (
+                json.dumps(audit_entry, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+            payloads.append((audit_path, previous_audit + audit_line))
+        if rejection_records:
+            if rejection_path.exists():
+                previous_rejections = rejection_path.read_bytes()
+                if previous_rejections and not previous_rejections.endswith(b"\n"):
+                    previous_rejections += b"\n"
+            else:
+                previous_rejections = b""
+            rejection_lines = b"".join(
+                (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+                for record in rejection_records
+            )
+            payloads.append((rejection_path, previous_rejections + rejection_lines))
         staged = _stage_writes(payloads)
         cleanup_leftovers = _commit_writes(staged, manual_dir)
     except SafetyError as e:
@@ -1356,13 +1594,13 @@ def _approve_entries(
         residual = "、".join(str(path) for path in e.leftovers)
         if e.leftovers:
             print(
-                "错误：写入人工核对集失败，未写入任何目标；但以下残留清理未完成"
+                "错误：写入人工核对结果失败，未写入任何目标；但以下残留清理未完成"
                 f"（请手工删除）：{residual}；原因：{e.cause}",
                 file=sys.stderr,
             )
         else:
             print(
-                f"错误：写入人工核对集失败，未写入任何目标（暂存与恢复包已清理）："
+                f"错误：写入人工核对结果失败，未写入任何目标（暂存与恢复包已清理）："
                 f"{e.cause}",
                 file=sys.stderr,
             )
@@ -1382,7 +1620,7 @@ def _approve_entries(
                 else ""
             )
             print(
-                "错误：写入人工核对集失败，且以下目标回滚未完成"
+                "错误：写入人工核对结果失败，且以下目标回滚未完成"
                 f"（可能残留本次新内容，请手工核对后修复）：{leftovers}"
                 f"{recovery}{residual}；原因：{e.cause}",
                 file=sys.stderr,
@@ -1395,13 +1633,13 @@ def _approve_entries(
                 else ""
             )
             print(
-                f"错误：写入人工核对集失败，已回滚本次写入{residual}：{e.cause}",
+                f"错误：写入人工核对结果失败，已回滚本次写入{residual}：{e.cause}",
                 file=sys.stderr,
             )
         return 2
     except OSError as e:  # 替换前读取旧内容等早期失败（尚未暂存任何目标）
         print(
-            f"错误：写入人工核对集失败，未写入任何目标：{e}",
+            f"错误：写入人工核对结果失败，未写入任何目标：{e}",
             file=sys.stderr,
         )
         return 2
@@ -1413,30 +1651,37 @@ def _approve_entries(
             file=sys.stderr,
         )
 
-    print(f"已标注 {len(ids)} 条用例：")
-    for feature, merged, added, updated, unchanged in plans:
+    if ids:
+        print(f"已标注 {len(ids)} 条用例：")
+        for feature, merged, added, updated, unchanged in plans:
+            print(
+                f"  {feature}: 本次确认 {len(incoming[feature])} 条"
+                f"（新增 {added} / 更新 {updated} / 未变 {unchanged}），"
+                f"文件内共 {len(merged)} 条 → {manual_path(manual_dir, feature)}"
+            )
+        print(f"audit 记录已追加：{audit_path}")
+        # 验收跑法必须用真正的评测入口：`briefdesk benchmark` 走服务启动逻辑、不跑
+        # 评测；评测 CLI 缺省 `--feature all` 会去加载不存在的数据集（只批准分类
+        # 用例时目录里只有 classify.json），因此按目录里实际存在的人工核对集生成
+        # --feature 列表，输出可直接粘贴执行（回归见
+        # test_approve_writes_manual_cases_and_audit 的 CLI --dry-run 校验）。
+        accepted_features = [
+            feature for feature in _FEATURES if manual_path(manual_dir, feature).exists()
+        ] or features
         print(
-            f"  {feature}: 本次确认 {len(incoming[feature])} 条"
-            f"（新增 {added} / 更新 {updated} / 未变 {unchanged}），"
-            f"文件内共 {len(merged)} 条 → {manual_path(manual_dir, feature)}"
+            "验收跑法：python -m briefdesk.plugins.benchmark.cli "
+            f'--feature {" ".join(accepted_features)} --cases-dir "{manual_dir}"'
         )
-    print(f"audit 记录已追加：{audit_path}")
-    # 验收跑法必须用真正的评测入口：`briefdesk benchmark` 走服务启动逻辑、不跑
-    # 评测；评测 CLI 缺省 `--feature all` 会去加载不存在的数据集（只批准分类
-    # 用例时目录里只有 classify.json），因此按目录里实际存在的人工核对集生成
-    # --feature 列表，输出可直接粘贴执行（回归见
-    # test_approve_writes_manual_cases_and_audit 的 CLI --dry-run 校验）。
-    accepted_features = [
-        feature for feature in _FEATURES if manual_path(manual_dir, feature).exists()
-    ] or features
-    print(
-        "验收跑法：python -m briefdesk.plugins.benchmark.cli "
-        f'--feature {" ".join(accepted_features)} --cases-dir "{manual_dir}"'
-    )
-    print(
-        "分母统计：python scripts/eval_denominators.py "
-        f"--cases-dir {manual_dir} --acceptance-only"
-    )
+        print(
+            "分母统计：python scripts/eval_denominators.py "
+            f"--cases-dir {manual_dir} --acceptance-only"
+        )
+    if rejection_records:
+        print(f"已记录 {len(rejection_records)} 条不通过 → {rejection_path}")
+        print(
+            "查看拒绝记录：python scripts/mark_benchmark_manual.py "
+            f'--list-rejections --manual-dir "{manual_dir}"'
+        )
     return 0
 
 
@@ -1461,6 +1706,37 @@ def _prompt_review_choice() -> str:
             "请输入 y（通过）/ n（不通过）/ s（跳过）/ x（放弃并退出）/ "
             "q（结束并保存）。"
         )
+
+
+def _prompt_rejection_details(show_table: bool) -> tuple[list[int], str]:
+    """按 n 后录入不通过状态码（可多个）与可选备注；回车均可跳过。"""
+    if show_table:
+        print(_format_rejection_code_table())
+    codes: list[int] = []
+    while True:
+        try:
+            raw = input(
+                "不通过状态码（数字，可多个用空格/逗号分隔；? 查看码表；回车跳过）："
+            ).strip()
+        except UnicodeDecodeError:
+            print("输入解码失败，请重新输入。")
+            continue
+        if raw == "?":
+            print(_format_rejection_code_table())
+            continue
+        try:
+            codes = _parse_rejection_codes(raw)
+        except ValueError as e:
+            print(f"未知或非法状态码：{e}；请输入码表中的数字（? 查看码表）。")
+            continue
+        break
+    while True:
+        try:
+            note = input("不通过备注（可选，回车跳过）：").strip()
+        except UnicodeDecodeError:
+            print("输入解码失败，请重新输入。")
+            continue
+        return codes, note
 
 
 def _run_interactive(
@@ -1488,6 +1764,7 @@ def _run_interactive(
             if feature in candidate_features
         ]
         output_targets.append(manual_dir / _AUDIT_LOG_NAME)
+        output_targets.append(rejection_log_path(manual_dir))
         for target in output_targets:
             _ensure_safe_write_path(target, "输出文件")
         _ensure_targets_not_source_aliases(output_targets, _source_paths(cases_dir))
@@ -1496,6 +1773,7 @@ def _run_interactive(
             for feature in _FEATURES
             if feature in candidate_features
         }
+        previous_rejections = load_rejections(manual_dir)
         if "classify" in candidate_features:
             existing_categories = read_manual_categories(manual_dir, "classify")
             incoming_categories = _declared_categories(sources.get("classify"))
@@ -1532,11 +1810,14 @@ def _run_interactive(
     for feature, cases in existing_by_feature.items():
         for case in cases:
             existing_by_key[(feature, str(case["id"]))] = case
+    latest_rejection: dict[tuple[str, str], dict[str, Any]] = {}
+    for record in previous_rejections:
+        latest_rejection[(str(record["feature"]), str(record["id"]))] = record
 
     # candidates 是进入交互前一次性读入的内存快照：确认时绑定其内容摘要，保存
     # 时比对同一内存对象，保证「所见即所写」；交互期间磁盘上的 fromweb 被重新
     # 导出覆盖不会影响本轮，下一轮才会看到新内容。
-    queue: list[tuple[str, str, dict[str, Any], bool, bool]] = []
+    queue: list[tuple[str, str, dict[str, Any], bool, bool, dict[str, Any] | None]] = []
     ambiguous_skipped: list[str] = []
     invalid: list[str] = []
     approved_skipped = 0
@@ -1558,7 +1839,16 @@ def _run_interactive(
             if already and not stale and not include_approved:
                 approved_skipped += 1
                 continue
-            queue.append((case_id, feature, case, stale, already))
+            queue.append(
+                (
+                    case_id,
+                    feature,
+                    case,
+                    stale,
+                    already,
+                    latest_rejection.get((feature, case_id)),
+                )
+            )
 
     if ambiguous_skipped:
         print(
@@ -1587,10 +1877,13 @@ def _run_interactive(
         print(f"队列共 {total_pending} 条，本轮按 --limit 显示前 {len(queue)} 条。")
 
     approved: list[tuple[str, str | None]] = []
-    rejected: list[str] = []
+    rejection_records: list[dict[str, Any]] = []
     skipped: list[str] = []
     discarded = False
-    for index, (case_id, feature, case, stale, already) in enumerate(queue, 1):
+    code_table_shown = False
+    for index, (case_id, feature, case, stale, already, rejection) in enumerate(
+        queue, 1
+    ):
         print()
         print("=" * 64)
         if stale:
@@ -1601,6 +1894,16 @@ def _run_interactive(
             suffix = ""
         print(f"[{index}/{len(queue)}] {feature} · {case_id}{suffix}")
         print(render_case_detail(feature, case))
+        if rejection is not None:
+            codes_text = _format_rejection_codes(rejection.get("codes"))
+            note_text = str(rejection.get("note") or "（无备注）")
+            digest_matches = rejection.get("content_digest") == (
+                f"sha256:{case_content_digest(case)}"
+            )
+            stale_note = "" if digest_matches else "（候选内容已变化，原备注可能过期）"
+            print(
+                f"上次不通过{stale_note}：状态码 {codes_text}；备注：{note_text}"
+            )
         if stale:
             print(
                 "提示：人工核对集里已有同 id 用例，但内容与当前候选不同；"
@@ -1610,16 +1913,46 @@ def _run_interactive(
             print("提示：该用例已标注；选 n/s 会保留现有版本，不会删除。")
         try:
             choice = _prompt_review_choice()
+            codes: list[int] = []
+            note = ""
+            if choice == "n":
+                codes, note = _prompt_rejection_details(show_table=not code_table_shown)
         except KeyboardInterrupt:
-            if approved:
+            if approved and rejection_records:
+                print("\n收到中断，结束本轮并保存已确认的用例与不通过记录。")
+            elif approved:
                 print("\n收到中断，结束本轮并保存已确认的用例。")
+            elif rejection_records:
+                print("\n收到中断，结束本轮并保存不通过记录。")
             else:
                 print("\n收到中断，结束本轮，未确认任何用例。")
             break
+        except EOFError:
+            if approved and rejection_records:
+                print("\n输入结束，结束本轮并保存已确认的用例与不通过记录。")
+            elif approved:
+                print("\n输入结束，结束本轮并保存已确认的用例。")
+            elif rejection_records:
+                print("\n输入结束，结束本轮并保存不通过记录。")
+            else:
+                print("\n输入结束，结束本轮，未确认任何用例。")
+            break
+        if choice == "n":
+            code_table_shown = True
         if choice == "y":
             approved.append((case_id, f"sha256:{case_content_digest(case)}"))
         elif choice == "n":
-            rejected.append(case_id)
+            rejection_records.append(
+                {
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "feature": feature,
+                    "id": case_id,
+                    "source": f"{feature}.fromweb.json",
+                    "content_digest": f"sha256:{case_content_digest(case)}",
+                    "codes": codes,
+                    "note": note,
+                }
+            )
         elif choice == "s":
             skipped.append(case_id)
         elif choice == "x":
@@ -1627,30 +1960,41 @@ def _run_interactive(
             print("\n放弃本轮，不写入任何文件。")
             break
         else:
-            if approved:
+            if approved and rejection_records:
+                print("\n结束本轮并保存已确认的用例与不通过记录。")
+            elif approved:
                 print("\n结束本轮并保存已确认的用例。")
+            elif rejection_records:
+                print("\n结束本轮并保存不通过记录。")
             else:
                 print("\n结束本轮，未确认任何用例。")
             break
 
-    reviewed = len(approved) + len(rejected) + len(skipped)
+    reviewed = len(approved) + len(rejection_records) + len(skipped)
     remaining = len(queue) - reviewed
     print()
     print(
-        f"本轮审阅 {reviewed} 条：通过 {len(approved)}，不通过 {len(rejected)}，"
+        f"本轮审阅 {reviewed} 条：通过 {len(approved)}，"
+        f"不通过 {len(rejection_records)}，"
         f"跳过 {len(skipped)}；未处理 {remaining} 条。"
     )
     if total_pending > len(queue):
         print(f"队列外另有 {total_pending - len(queue)} 条未显示（--limit {limit}）。")
-    if rejected:
-        print("不通过：" + "、".join(rejected))
+    if rejection_records:
+        print("不通过：")
+        for record in rejection_records:
+            print(
+                f"  - {record['id']}"
+                f"（状态码 {_format_rejection_codes(record['codes'])}；"
+                f"备注：{record['note'] or '（无备注）'}）"
+            )
     if skipped:
         print("跳过：" + "、".join(skipped))
     if discarded:
         print("已放弃本轮确认结果，未写入任何文件。")
         return 0
-    if not approved:
-        print("没有确认通过的用例，未写入任何文件。")
+    if not approved and not rejection_records:
+        print("没有通过或不通过记录，未写入任何文件。")
         return 0
     return _approve_entries(
         approved,
@@ -1660,6 +2004,7 @@ def _run_interactive(
         cases_dir=cases_dir,
         manual_dir=manual_dir,
         dry_run=dry_run,
+        rejections=rejection_records,
     )
 
 
@@ -1715,7 +2060,8 @@ def main(argv: list[str] | None = None) -> int:
         "-i",
         action="store_true",
         help="交互式逐条核对：显示完整输入与期望，按 y 通过 / n 不通过 / s 跳过 / "
-        "x 放弃并退出 / q 结束并保存；每条通过仍需人工显式确认并绑定内容摘要",
+        "x 放弃并退出 / q 结束并保存；按 n 后录入数字状态码与可选备注；"
+        "每条通过仍需人工显式确认并绑定内容摘要",
     )
     parser.add_argument(
         "--feature",
@@ -1735,6 +2081,11 @@ def main(argv: list[str] | None = None) -> int:
         "--include-approved",
         action="store_true",
         help="交互式核对时重新显示已标注且内容未变的用例（缺省跳过）",
+    )
+    parser.add_argument(
+        "--list-rejections",
+        action="store_true",
+        help="只读列出拒绝记录（manual-dir/rejections.jsonl），并标注是否已通过",
     )
     parser.add_argument(
         "--dry-run",
@@ -1761,12 +2112,30 @@ def main(argv: list[str] | None = None) -> int:
     if args.include_approved and not args.interactive:
         print("错误：--include-approved 只能与 --interactive 连用", file=sys.stderr)
         return 2
+    if args.list_rejections and (
+        args.approve is not None
+        or args.interactive
+        or args.review_sheet is not None
+        or args.cases_dir is not None
+        or args.dry_run
+        or args.limit is not None
+        or args.include_approved
+    ):
+        print(
+            "错误：--list-rejections 只能只读列出拒绝记录，不能与 "
+            "--cases-dir/核对/审批/预演参数同时使用",
+            file=sys.stderr,
+        )
+        return 2
     if args.dry_run and args.review_sheet is not None:
         print("错误：--dry-run 不能与 --review-sheet 连用（预演不落盘）", file=sys.stderr)
         return 2
 
     cases_dir = args.cases_dir or paths.benchmark_cases_dir()
     manual_dir = args.manual_dir or _default_manual_dir()
+
+    if args.list_rejections:
+        return _list_rejections(manual_dir, args.feature)
 
     candidates, sources, warnings, ambiguous = load_candidates(cases_dir, args.feature)
     for warning in warnings:
