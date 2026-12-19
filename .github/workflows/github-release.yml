@@ -1,0 +1,114 @@
+# 索引式 GitHub Release 自动化 workflow：推送正式 vX.Y.Z tag 后自动同步 CHANGELOG.md 创建无附件 Release。
+#
+# 为什么独立于 publish.yml：
+# - 本仓发版顺序是「先在 master 触发 publish.yml 发 PyPI 并双路径验绿 → 后本地打 GPG 签名 tag 并推送」；
+# - 拆成独立 workflow 后，publish.yml 仍不需要 contents: write，本 workflow 也不需要 id-token / attestations 权限；
+# - 本 workflow 仅依赖 Python 标准库与 runner 内置 gh CLI，不引入第三方 Release Action。
+name: GitHub Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+concurrency:
+  group: github-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Create index-only Release (${{ github.ref_name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout tag with full history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # 安全闸门：
+      # 1) 显式拉取 origin/master 与全部远端 tags（不依赖隐式 fetch refspec）；
+      # 2) tag 必须是 annotated tag 且剥离后确实指向 commit 对象（本地 GPG 签名 tag 均为 annotated）；
+      # 3) tag 指向的提交必须位于 origin/master 历史中，防止误推分支 tag 触发发布；
+      # 4) 分别收集 $tag_commit 祖先链（用于算 prev_tag）与 origin/master 全部已合并 tag（用于算 is_latest）。
+      - name: Verify annotated tag on master & collect merged tags
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master
+          git fetch --tags origin
+          tag_obj_type="$(git cat-file -t "refs/tags/$TAG_NAME")"
+          if [ "$tag_obj_type" != "tag" ]; then
+            echo "拒绝为轻量 tag ($TAG_NAME) 创建 Release：请按 AGENTS.md 打 GPG 签名 annotated tag" >&2
+            exit 1
+          fi
+          tag_commit="$(git rev-parse --verify "refs/tags/$TAG_NAME^{commit}")"
+          if ! git merge-base --is-ancestor "$tag_commit" refs/remotes/origin/master; then
+            echo "tag $TAG_NAME ($tag_commit) 不在 origin/master 历史中，拒绝创建 Release" >&2
+            exit 1
+          fi
+          git tag --merged "$tag_commit" --list 'v*' > "$RUNNER_TEMP/merged-tags.txt"
+          git tag --merged refs/remotes/origin/master --list 'v*' > "$RUNNER_TEMP/master-tags.txt"
+
+      # 校验 tag 形态（仅正式 vX.Y.Z）、pyproject.toml 静态版本、CHANGELOG.md 唯一版本节与 PyPI 上架状态，
+      # 并渲染无附件索引式 Release 正文与元数据（含 is_latest）。
+      - name: Build release notes & verify PyPI
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python scripts/release_notes.py \
+            --tag="$TAG_NAME" \
+            --repo="$REPO_SLUG" \
+            --candidate-tags-file "$RUNNER_TEMP/merged-tags.txt" \
+            --master-tags-file "$RUNNER_TEMP/master-tags.txt" \
+            --verify-pypi \
+            --out "$RUNNER_TEMP/release-notes.md" \
+            --json-meta "$RUNNER_TEMP/release-meta.json"
+
+      # 幂等创建无附件索引式 Release：
+      # 严格区分 HTTP 200（已存在→跳过）、HTTP 404（未创建→继续）与其它网络/权限异常（失败退出）；
+      # 按 release-meta.json 的 is_latest 显式指定 --latest 或 --latest=false，防止补推旧 tag 劫持 Latest。
+      - name: Create GitHub Release (index-only)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          err_file="$RUNNER_TEMP/release-check-err.txt"
+          if gh api "repos/$REPO_SLUG/releases/tags/$TAG_NAME" >/dev/null 2>"$err_file"; then
+            echo "Release $TAG_NAME 已存在，跳过重复创建"
+            exit 0
+          fi
+          if ! grep -q "HTTP 404" "$err_file"; then
+            echo "查询 Release 状态失败（非 404 错误），中止创建：" >&2
+            cat "$err_file" >&2
+            exit 1
+          fi
+          is_latest="$(python -c 'import json, sys; f = open(sys.argv[1], encoding="utf-8"); data = json.load(f); f.close(); print("true" if data["is_latest"] else "false")' "$RUNNER_TEMP/release-meta.json")"
+          if [ "$is_latest" = "true" ]; then
+            latest_flag="--latest"
+          else
+            latest_flag="--latest=false"
+          fi
+          gh release create "$TAG_NAME" \
+            --repo "$REPO_SLUG" \
+            --verify-tag \
+            --title "$TAG_NAME" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            "$latest_flag"

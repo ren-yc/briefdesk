@@ -73,7 +73,7 @@ powershell -ExecutionPolicy Bypass -File scripts/install-hooks.ps1
   - tag 在正式索引上传**成功之后**打：`publish.yml` 的 `pypi` 目标上传成功、`verify` 双路径绿之后再动。索引版本不可撤回，上传失败往往要改版本重发，先打 tag 会留下指向未发布版本的 tag，删它得 force-push。
   - 形态：annotated + GPG 签名，消息用 `briefdesk X.Y.Z` 一行（与既有 tag 同形），变更细节写进 `CHANGELOG.md`、不在消息里重复。
   - 指向：`master` 上「含该版本号、且 `publish.yml` 实际构建」的那个提交，不是 PR 分支上的提交。
-  - **索引式 GitHub Release**：推 tag 后使用 `gh release create vX.Y.Z --notes-file <FILE>` 为该正式版本创建纯索引式 Release——正文同步 `CHANGELOG.md` 对应版本节并附 `https://pypi.org/project/briefdesk/X.Y.Z/` 链接，**不上传构建附件**（分发包统一以 PyPI 为准）。
+  - **索引式 GitHub Release**：推送正式 `vX.Y.Z` tag 后，`.github/workflows/github-release.yml` 自动校验 annotated tag、位于 `master` 历史、与 `pyproject.toml` 静态版本一致及 PyPI 已上架，调用 `scripts/release_notes.py` 从 `CHANGELOG.md` 提取唯一版本节、附 PyPI 链接并按 `master` 历史判定 `is_latest`，幂等创建无附件索引式 Release（分发包统一以 PyPI 为准）；历史补建或应急场景可手工调用 `gh release create <tag> --verify-tag --notes-file <FILE> --latest=false`。
 - **写入路径覆盖分工**（只发 GET 证明不了写入隔离，两侧都要看：冒烟在 CI 的 `wheel-smoke` job，隔离回归在 `isolation-smoke` job）：
 
 - 写入路径：配置保存（`PUT /api/settings/env`，带与端口一致的同源 `Origin`） — 覆盖位置：`scripts/wheel_smoke.py`
