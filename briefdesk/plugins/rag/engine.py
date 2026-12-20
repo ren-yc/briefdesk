@@ -474,6 +474,7 @@ class RagEngine:
         skipped_keys: list[tuple[str, str]] | None = None,
         unindexable_chunk_keys: list[tuple[str, str]] | None = None,
         preserve_current_route: bool = False,
+        authoritative_item_id: bool = False,
     ) -> bool:
         """先持久化意图，再把 chunk、FTS 与向量作为一个索引单元发布。
 
@@ -551,8 +552,21 @@ class RagEngine:
                 ]
                 await self._clear_unindexable_chunks(index, unindexable_chunk_keys or [])
                 await mark_skipped(index, skipped_keys or [])
-                await upsert_chunks(index, rows, sender_id_fill_only=sender_id_fill_only,
-                                    clear_skipped=clear_skipped)
+                if authoritative_item_id:
+                    await upsert_chunks(
+                        index,
+                        rows,
+                        sender_id_fill_only=sender_id_fill_only,
+                        clear_skipped=clear_skipped,
+                        authoritative_item_id=True,
+                    )
+                else:
+                    await upsert_chunks(
+                        index,
+                        rows,
+                        sender_id_fill_only=sender_id_fill_only,
+                        clear_skipped=clear_skipped,
+                    )
                 if self._fts_enabled:
                     await sync_fts(index, rows)
                 if rewritten_keys:
@@ -749,6 +763,7 @@ class RagEngine:
                             current_rows, [(row.source, row.msg_id) for row in current_rows],
                             current_vectors, model, sender_id_fill_only=True, clear_skipped=True,
                             preserve_current_route=True,
+                            authoritative_item_id=True,
                         ):
                             raise RuntimeError("恢复索引写入未完成")
                 if self._journal.read():
@@ -991,6 +1006,16 @@ class RagEngine:
         # 其余行仍入 chunks（反连接下轮按缺向量重新选回）
         paired = min(len(vectors), len(rows))
         async with storage_lock:
+            # 锁外等待嵌入期间，实时 merge 可能已完成 B→A 归属转移；持锁写入前重查核心权威
+            # item_id，避免把过期快照中的旧 UUID 反写回 rag_chunks 撤销即时重定向。
+            core = await self._db_factory()
+            fresh_item_map = await _core_item_map_for_keys(
+                core, [(r.source, r.msg_id) for r in rows]
+            )
+            rows = [
+                replace(r, item_id=fresh_item_map.get((r.source, r.msg_id), ""))
+                for r in rows
+            ]
             await self._persist_chunks(
                 rows,
                 [(r.source, r.msg_id) for r in rows[:paired]],

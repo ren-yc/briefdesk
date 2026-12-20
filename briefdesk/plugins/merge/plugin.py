@@ -17,6 +17,7 @@ from briefdesk import ai_ports, ai_roles, telemetry
 from briefdesk.burst import IMAGE_SHORTCUT_SOURCES, is_pure_image_text
 from briefdesk.config import config
 from briefdesk.db import (
+    get_item_by_id,
     get_merge_candidates,
     merge_absorbed_item,
     update_item_title,
@@ -141,14 +142,59 @@ class MergePlugin(StagePlugin):
         # 存储锁）；未配置时保持旧路径：run 内即时重拟、结果直接写库。
         defer_title = ai_roles.resolve_role(config, ai_ports.ROLE_GEN).active
         window_seconds = config.merge_window_minutes * 60
+        # 同批前序合并中被更新过的存活卡 id 集合：后续遍历到该行时必须从 DB 重读最新整卡快照，
+        # 避免拿最初的 row.msg/row.result 覆写掉刚吸收进来的正文、图片、关键信息与时间点。
+        updated_survivors: set[str] = set()
         for row in batch.inserted:
             if row.item_id in batch.item_redirects:
                 continue
+            row_title = row.title
+            row_key_info = row.result.key_info or ""
+            row_quote = row.msg.content
+            row_subject = normalize_subject(row.result.subject) or ""
+            row_start = row.result.start or ""
+            row_end = row.result.end or ""
+            row_extra_times: Any = row.result.extra_times
+            row_msg_time = row.msg.timestamp
+            row_images_json = (
+                json.dumps(row.msg.image_urls) if row.msg.image_urls else ""
+            )
+            row_images_list = list(row.msg.image_urls)
+            row_article_url = row.msg.article_url or ""
+            row_category = row.result.category
+            row_allow_shortcut_override: bool | None = None
+            if row.item_id in updated_survivors:
+                fresh = await get_item_by_id(row.item_id)
+                if fresh is None or fresh.get("is_verified", 0) != 0 or fresh.get("remind_at"):
+                    continue
+                row_title = fresh["title"] or ""
+                row_key_info = fresh["key_info"] or ""
+                row_quote = fresh["source_quote"] or ""
+                row_subject = fresh["subject"] or ""
+                row_start = fresh["start"] or ""
+                row_end = fresh["end"] or ""
+                row_extra_times = fresh.get("extra_times") or ""
+                row_msg_time = fresh["msg_time"]
+                row_images_json = fresh["image_urls"] or ""
+                row_images_list = _images_from_db(row_images_json)
+                row_article_url = fresh.get("article_url") or ""
+                row_category = fresh["category"] or row_category
+                get_shortcut_now = getattr(
+                    ctx.dedup, "cached_allow_image_shortcut", None
+                )
+                cached_now = (
+                    get_shortcut_now(row.item_id)
+                    if get_shortcut_now is not None
+                    else None
+                )
+                row_allow_shortcut_override = (
+                    cached_now if isinstance(cached_now, bool) else False
+                )
             candidates = await get_merge_candidates(
                 source=row.msg.source,
                 session_id=row.msg.session_id,
-                category=row.result.category,
-                around_ts=row.msg.timestamp,
+                category=row_category,
+                around_ts=row_msg_time,
                 window_seconds=window_seconds,
                 exclude_ids=[row.item_id],
                 limit=config.merge_max_candidates,
@@ -169,7 +215,7 @@ class MergePlugin(StagePlugin):
                 # 与判官实际所见不一致。
                 new_desc = " ".join(
                     x
-                    for x in (row.title, row.result.key_info, row.msg.content)
+                    for x in (row_title, row_key_info, row_quote)
                     if x
                 )
                 # 余弦预筛门（判官减负，与 dedup 阈值体系独立）：候选对余弦
@@ -190,7 +236,7 @@ class MergePlugin(StagePlugin):
                 same = await judge_merge(
                     cand["title"] or "",
                     cand_desc,
-                    row.title,
+                    row_title,
                     new_desc,
                     # 源维度取新消息侧（tail）：与下方余弦-真值记录同侧
                     source=row.msg.source,
@@ -219,18 +265,18 @@ class MergePlugin(StagePlugin):
                         image_urls=_images_from_db(cand.get("image_urls") or ""),
                     ),
                     tail=MergeCard(
-                        title=row.title,
+                        title=row_title,
                         desc=new_desc,
-                        key_info=row.result.key_info or "",
-                        subject=normalize_subject(row.result.subject) or "",
+                        key_info=row_key_info,
+                        subject=row_subject,
                         sender_name=row.msg.sender_name,
                         session_id=row.msg.session_id,
                         group_name=row.msg.group_name,
-                        msg_time=row.msg.timestamp,
+                        msg_time=row_msg_time,
                         source=row.msg.source,
                         msg_id=row.msg.msg_id,
-                        source_quote=row.msg.content,
-                        image_urls=list(row.msg.image_urls),
+                        source_quote=row_quote,
+                        image_urls=row_images_list,
                     ),
                 )
                 batch.merge_checks.append(mcheck)
@@ -239,7 +285,7 @@ class MergePlugin(StagePlugin):
                 # 存活卡 = msg_time 最早的话题头卡（保证同一话题收敛到同一张卡）
                 survive: dict[str, Any]
                 absorb: dict[str, Any]
-                if cand["msg_time"] <= row.msg.timestamp:
+                if cand["msg_time"] <= row_msg_time:
                     survive = {
                         "id": cand["id"],
                         "source": cand["source"],
@@ -259,40 +305,32 @@ class MergePlugin(StagePlugin):
                         "id": row.item_id,
                         "source": row.msg.source,
                         "msg_id": row.msg.msg_id,
-                        "title": row.title,
-                        "key_info": row.result.key_info or "",
-                        "quote": row.msg.content,
-                        "subject": normalize_subject(row.result.subject) or "",
-                        "start": row.result.start or "",
-                        "end": row.result.end or "",
-                        "extra_times": row.result.extra_times,
-                        "msg_time": row.msg.timestamp,
-                        "image_urls": (
-                            json.dumps(row.msg.image_urls)
-                            if row.msg.image_urls
-                            else ""
-                        ),
-                        "article_url": row.msg.article_url or "",
+                        "title": row_title,
+                        "key_info": row_key_info,
+                        "quote": row_quote,
+                        "subject": row_subject,
+                        "start": row_start,
+                        "end": row_end,
+                        "extra_times": row_extra_times,
+                        "msg_time": row_msg_time,
+                        "image_urls": row_images_json,
+                        "article_url": row_article_url,
                     }
                 else:
                     survive = {
                         "id": row.item_id,
                         "source": row.msg.source,
                         "msg_id": row.msg.msg_id,
-                        "title": row.title,
-                        "key_info": row.result.key_info or "",
-                        "quote": row.msg.content,
-                        "subject": normalize_subject(row.result.subject) or "",
-                        "start": row.result.start or "",
-                        "end": row.result.end or "",
-                        "extra_times": row.result.extra_times,
-                        "msg_time": row.msg.timestamp,
-                        "image_urls": (
-                            json.dumps(row.msg.image_urls)
-                            if row.msg.image_urls
-                            else ""
-                        ),
-                        "article_url": row.msg.article_url or "",
+                        "title": row_title,
+                        "key_info": row_key_info,
+                        "quote": row_quote,
+                        "subject": row_subject,
+                        "start": row_start,
+                        "end": row_end,
+                        "extra_times": row_extra_times,
+                        "msg_time": row_msg_time,
+                        "image_urls": row_images_json,
+                        "article_url": row_article_url,
                     }
                     absorb = {
                         "id": cand["id"],
@@ -363,12 +401,20 @@ class MergePlugin(StagePlugin):
                         and (cand.get("source") or "") in IMAGE_SHORTCUT_SOURCES
                         and is_pure_image_text(cand.get("source_quote") or "")
                     )
-                row_shortcut = (
-                    bool(row.is_pure_image_only)
-                    and bool(row.msg.image_urls)
-                    and row.msg.source in IMAGE_SHORTCUT_SOURCES
-                    and is_pure_image_text(row.msg.content)
-                )
+                if row_allow_shortcut_override is not None:
+                    row_shortcut = (
+                        row_allow_shortcut_override
+                        and bool(row_images_list)
+                        and row.msg.source in IMAGE_SHORTCUT_SOURCES
+                        and is_pure_image_text(row_quote)
+                    )
+                else:
+                    row_shortcut = (
+                        bool(row.is_pure_image_only)
+                        and bool(row_images_list)
+                        and row.msg.source in IMAGE_SHORTCUT_SOURCES
+                        and is_pure_image_text(row_quote)
+                    )
                 merged_allow_shortcut = (
                     cand_shortcut
                     and row_shortcut
@@ -395,6 +441,7 @@ class MergePlugin(StagePlugin):
                     article_url=survive["article_url"] or absorb["article_url"],
                 )
                 batch.item_redirects[absorb["id"]] = survive["id"]
+                updated_survivors.add(survive["id"])
                 batch.reembed_queue = [
                     entry for entry in batch.reembed_queue if entry[0] != absorb["id"]
                 ]

@@ -2212,6 +2212,15 @@ async def get_due_reminders(now_local: str) -> list[ReminderRow]:
     return [cast(ReminderRow, dict(row)) for row in rows]
 
 
+async def get_item_by_id(item_id: str) -> ItemRow | None:
+    """按 id 读取单条卡片完整行（供同批合并存活卡重读最新快照）。"""
+    if not item_id:
+        return None
+    db = await get_db()
+    row = await _fetchone(db, "SELECT * FROM items WHERE id = ?", (item_id,))
+    return cast(ItemRow, dict(row)) if row is not None else None
+
+
 async def get_items_verified_flags(item_ids: list[str]) -> dict[str, int]:
     """批量读取卡片人工核验状态：id → is_verified（缺失 id 得 0）。
 

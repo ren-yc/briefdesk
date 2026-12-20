@@ -1181,15 +1181,210 @@ class TestMergeRagRestartCascadeChain:
                     )
                 assert recovered is not None and recovered["item_id"] == item_a
 
-                # 6) 核心删卡（keep_raw_messages=True）后 journal 恢复不得借用旧 chunk UUID，必须清为 ""
+                # 6) 核心删卡（keep_raw_messages=True）后真实 recover_pending() 落库必须清空旧 chunk UUID 为 ""
                 await delete_items([item_a], keep_raw_messages=True)
                 pending_row_cleared, hosted_cleared = await rag_engine._pending_content(
                     db, ("weflow-legacy", "b2"), {("weflow-legacy", "g_demo")}
                 )
                 assert hosted_cleared is True
                 assert pending_row_cleared is not None and pending_row_cleared.item_id == ""
+                journal.append([("weflow-legacy", "b2")])
+                with patch(
+                    "briefdesk.ai_ports.embed_texts",
+                    new=AsyncMock(side_effect=lambda texts: [[0.3, 0.4] for _ in texts]),
+                ):
+                    await rag_engine.recover_pending()
+                assert rag_engine.recovery_ready is True
+                async with rag_engine.storage.read() as idx:
+                    persisted_cleared = await fetch_one(
+                        idx, "SELECT item_id FROM rag_chunks WHERE msg_id = 'b2'"
+                    )
+                assert persisted_cleared is not None and persisted_cleared["item_id"] == ""
         finally:
             await rag_engine.teardown()
+            await db.close()
+
+    async def test_backfill_step_rechecks_core_item_id_after_concurrent_merge(
+        self, tmp_path: Path
+    ):
+        """回填锁外嵌入期间若实时合并完成 B→A，持锁落库前重查核心归属不得反写旧 UUID B。"""
+        db = await aiosqlite.connect(":memory:")
+        db.row_factory = aiosqlite.Row
+        await init_schema(db)
+        rag_db_path = tmp_path / "rag_bf_race.sqlite"
+        rag_engine = RagEngine(
+            RagSettings(group_only=False, backfill_days=-1),
+            db_factory=AsyncMock(return_value=db),
+        )
+        await db.execute(
+            "INSERT INTO sessions(source, session_id, name, is_group, enabled, last_seen) "
+            "VALUES ('weflow-legacy', 'g_demo', '测试群', 1, 1, '2026-01-01')"
+        )
+        await db.commit()
+        try:
+            with (
+                patch.object(config, "db_path", str(rag_db_path)),
+                patch("briefdesk.db.get_db", new=AsyncMock(return_value=db)),
+                patch("briefdesk.ai_ports.is_embedding_enabled", return_value=True),
+                patch("briefdesk.ai_ports.embed_model_name", return_value="m-test"),
+            ):
+                rag_engine.storage = RagStorage(str(rag_db_path))
+                await rag_engine.prepare()
+                await bulk_insert_raw_messages(
+                    [
+                        {
+                            "source": "weflow-legacy",
+                            "msg_id": "m_a",
+                            "session_id": "g_demo",
+                            "group_name": "测试群",
+                            "sender_id": "u1",
+                            "sender_name": "甲",
+                            "content": "摄影社周六招新通知头句",
+                            "timestamp": 1000,
+                        },
+                        {
+                            "source": "weflow-legacy",
+                            "msg_id": "m_b",
+                            "session_id": "g_demo",
+                            "group_name": "测试群",
+                            "sender_id": "u2",
+                            "sender_name": "乙",
+                            "content": "摄影社招新面试地点二教",
+                            "timestamp": 1010,
+                        },
+                    ]
+                )
+                msg_a = _msg("m_a", "摄影社周六招新通知头句", sender_id="u1", ts=1000)
+                msg_b = _msg("m_b", "摄影社招新面试地点二教", sender_id="u2", ts=1010)
+                res_a = ClassifyResult(msg_index=0, category="活动通知", summary="招新甲")
+                res_b = ClassifyResult(msg_index=0, category="活动通知", summary="招新乙")
+                item_a = await insert_item(build_item_input(msg_a, res_a, "招新甲"))
+                item_b = await insert_item(build_item_input(msg_b, res_b, "招新乙"))
+                await mark_message_processed("weflow-legacy", "m_a", msg_a.content)
+                await mark_message_processed("weflow-legacy", "m_b", msg_b.content)
+
+                embed_started = asyncio.Event()
+                release_embed = asyncio.Event()
+
+                async def slow_embed(texts: list[str]) -> list[list[float]]:
+                    embed_started.set()
+                    await release_embed.wait()
+                    return [[0.2, 0.8] for _ in texts]
+
+                with patch("briefdesk.ai_ports.embed_texts", new=AsyncMock(side_effect=slow_embed)):
+                    bf_task = asyncio.create_task(rag_engine.backfill_step(2000))
+                    await embed_started.wait()
+                    # 锁外等待嵌入期间，实时合并把 item_b 吸收进 item_a
+                    merge_batch = BatchContext(
+                        messages=[msg_b],
+                        client=_pipeline_client("weflow-legacy"),
+                        inserted=[InsertedRow(item_id=item_b, msg=msg_b, result=res_b, title="招新乙")],
+                    )
+                    with (
+                        patch("briefdesk.plugins.merge.plugin.judge_merge", new=AsyncMock(return_value=True)),
+                        patch("briefdesk.plugins.merge.plugin.summarize_title", new=AsyncMock(return_value="招新合并")),
+                    ):
+                        await MergePlugin().run(merge_batch, _make_plugin_ctx())
+                    release_embed.set()
+                    await bf_task
+
+                assert rag_engine.storage is not None
+                async with rag_engine.storage.read() as idx:
+                    row_b = await fetch_one(
+                        idx, "SELECT item_id FROM rag_chunks WHERE msg_id = 'm_b'"
+                    )
+                assert row_b is not None and row_b["item_id"] == item_a, (
+                    "回填持锁写回前必须重查核心权威归属，不得反写已吸收的旧 UUID"
+                )
+        finally:
+            await rag_engine.teardown()
+            await db.close()
+
+    async def test_same_second_three_card_survivor_refresh_preserves_all_content(self):
+        """同秒三卡 A/B/C（不同发送者，时间 100/100/101）：A 合入 B 后，后续遍历 B 再与 C 合并须重读 DB 快照，绝不覆盖 A。"""
+        db = await aiosqlite.connect(":memory:")
+        db.row_factory = aiosqlite.Row
+        await init_schema(db)
+        dedup_engine = DedupEngine()
+        dedup_engine._cache_loaded = True
+        ctx = _make_plugin_ctx(dedup_engine)
+        try:
+            with patch("briefdesk.db.get_db", new=AsyncMock(return_value=db)):
+                m_a = _msg(
+                    "m_a",
+                    "A句正文：周六下午两点讲座",
+                    sender_id="u_a",
+                    sender_name="甲",
+                    ts=100,
+                    image_urls=["a.jpg"],
+                )
+                m_b = _msg(
+                    "m_b",
+                    "B句正文：地点在二教报告厅",
+                    sender_id="u_b",
+                    sender_name="乙",
+                    ts=100,
+                    image_urls=["b.jpg"],
+                )
+                m_c = _msg(
+                    "m_c",
+                    "C句正文：扫码报名领学时",
+                    sender_id="u_c",
+                    sender_name="丙",
+                    ts=101,
+                    image_urls=["c.jpg"],
+                )
+                r_a = ClassifyResult(
+                    msg_index=0, category="活动通知", summary="讲座A", key_info="周六两点", start="2026-05-02 14:00"
+                )
+                r_b = ClassifyResult(
+                    msg_index=1, category="活动通知", summary="讲座B", key_info="二教报告厅"
+                )
+                r_c = ClassifyResult(
+                    msg_index=2, category="活动通知", summary="讲座C", key_info="扫码报名", end="2026-05-01 23:59"
+                )
+                id_a = await insert_item(build_item_input(m_a, r_a, "讲座A"))
+                id_b = await insert_item(build_item_input(m_b, r_b, "讲座B"))
+                id_c = await insert_item(build_item_input(m_c, r_c, "讲座C"))
+                dedup_engine.add_to_cache(id_a, "讲座A", image_urls=["a.jpg"], source="weflow-legacy", source_quote=m_a.content, allow_image_shortcut=False)
+                dedup_engine.add_to_cache(id_b, "讲座B", image_urls=["b.jpg"], source="weflow-legacy", source_quote=m_b.content, allow_image_shortcut=False)
+                dedup_engine.add_to_cache(id_c, "讲座C", image_urls=["c.jpg"], source="weflow-legacy", source_quote=m_c.content, allow_image_shortcut=False)
+
+                batch = BatchContext(
+                    messages=[m_a, m_b, m_c],
+                    client=_pipeline_client("weflow-legacy"),
+                    inserted=[
+                        InsertedRow(item_id=id_a, msg=m_a, result=r_a, title="讲座A"),
+                        InsertedRow(item_id=id_b, msg=m_b, result=r_b, title="讲座B"),
+                        InsertedRow(item_id=id_c, msg=m_c, result=r_c, title="讲座C"),
+                    ],
+                )
+                with (
+                    patch("briefdesk.plugins.merge.plugin.judge_merge", new=AsyncMock(return_value=True)),
+                    patch("briefdesk.plugins.merge.plugin.summarize_title", new=AsyncMock(return_value="讲座汇总")),
+                ):
+                    await MergePlugin().run(batch, ctx)
+
+                # 三卡全部收敛到存活卡 B，A/B/C 的正文、图片、关键信息、主时间点与成员归属全部保留
+                cur = await db.execute("SELECT * FROM items")
+                items = [dict(r) for r in await cur.fetchall()]
+                assert len(items) == 1
+                survivor = items[0]
+                assert survivor["id"] == id_b
+                assert "A句正文：周六下午两点讲座" in survivor["source_quote"]
+                assert "B句正文：地点在二教报告厅" in survivor["source_quote"]
+                assert "C句正文：扫码报名领学时" in survivor["source_quote"]
+                assert set(json.loads(survivor["image_urls"])) == {"a.jpg", "b.jpg", "c.jpg"}
+                assert survivor["start"] == "2026-05-02 14:00"
+                assert survivor["end"] == "2026-05-01 23:59"
+                cur = await db.execute(
+                    "SELECT msg_id, item_id FROM burst_members WHERE msg_id IN ('m_a', 'm_c') ORDER BY msg_id"
+                )
+                assert [(r["msg_id"], r["item_id"]) for r in await cur.fetchall()] == [
+                    ("m_a", id_b),
+                    ("m_c", id_b),
+                ]
+        finally:
             await db.close()
 
     async def test_merge_same_batch_skips_already_absorbed_row_and_cleans_queues(self):
