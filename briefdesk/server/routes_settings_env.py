@@ -175,6 +175,10 @@ _CORE_UI: dict[str, dict[str, Any]] = {
     "IGNORE_SELF": {"label": "过滤自己发送的消息"},
     "REALTIME_BATCH_MAX_COUNT": {"label": "实时批缓冲条数", "hint": "攒够条数触发 AI 处理；调大可省 token、实时性略降"},
     "REALTIME_BATCH_TIMEOUT_MS": {"label": "实时批缓冲超时（毫秒）"},
+    "REALTIME_BURST_DEBOUNCE_SECONDS": {
+        "label": "实时连发防抖（秒）",
+        "hint": "按会话隔离等待同发送者连发补全的静默秒数（默认 25，范围 0-300）；设为 0 关闭并退回即时批缓冲",
+    },
     "BACKFILL_BATCH_MAX_COUNT": {"label": "回填批量（条）", "hint": "回填时单次 AI 分类合并条数；调大省 token"},
     "POLL_INTERVAL_SECONDS": {
         "label": "周期同步间隔（秒）",

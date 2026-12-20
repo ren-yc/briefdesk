@@ -554,8 +554,9 @@ class TestWeflowSseDedup:
             settings=WeFlowLegacySettings(),
         )
         ev = _wf_event()
-        await listener._handle_event(ev)
-        await listener._handle_event(ev)
+        with patch.object(config, "realtime_burst_debounce_seconds", 0):
+            await listener._handle_event(ev)
+            await listener._handle_event(ev)
         await asyncio.sleep(0)  # 让 fire-and-forget 的批刷新任务跑完
         assert len(received) == 1, "重复投递的事件只允许进管道一次"
         assert listener._stats_deduped == 1
@@ -570,8 +571,9 @@ class TestWeflowSseDedup:
             WeFlowLegacyClient("http://127.0.0.1:5031", "tok"), on_batch,
             settings=WeFlowLegacySettings(),
         )
-        await listener._handle_event(_wf_event(rawid="a"))
-        await listener._handle_event(_wf_event(rawid="b"))
+        with patch.object(config, "realtime_burst_debounce_seconds", 0):
+            await listener._handle_event(_wf_event(rawid="a"))
+            await listener._handle_event(_wf_event(rawid="b"))
         await asyncio.sleep(0)
         assert len(received) == 2
 
@@ -790,7 +792,8 @@ class TestStopDrainsBuffer:
 
         client = WeFlowLegacyClient("http://127.0.0.1:5031", "tok")
         listener = WeFlowLegacySseClient(client, slow_on_batch, settings=WeFlowLegacySettings())
-        await listener._handle_event(_wf_event())  # 默认 max_count=1 → in-flight
+        with patch.object(config, "realtime_burst_debounce_seconds", 0):
+            await listener._handle_event(_wf_event())  # 即时模式 max_count=1 → in-flight
         assert len(received) == 0
         listener.stop()
         release.set()
@@ -845,42 +848,120 @@ class TestDrainTaskReset:
         await host.aclose()
 
     async def test_three_sources_start_resets_drain_task(self):
-        """三源 SSE 的 start() 均履行复位义务：stop→aclose→start→stop 后
-        产生新的 drain 任务（同一参数化断言）。"""
+        """三源 SSE 的 start() 均履行复位义务：两轮生命周期各含残余防抖消息与在途批，
+        stop→aclose→start→stop→aclose 均产生新的 drain 任务且全部消息送达、桶与票据清空。"""
+        from briefdesk.types import InternalMessage
+
+        def _make_sample(src: str, mid: str) -> InternalMessage:
+            return InternalMessage(
+                msg_id=mid,
+                content="二次启停防抖排空测试消息",
+                sender_name="甲",
+                sender_id="u1",
+                session_id="g1",
+                group_name="测试群",
+                timestamp=1000,
+                source=src,
+            )
+
+        weflow_client = Mock()
+        weflow_client.name = "weflow"
+        received_by_source: dict[str, list[str]] = {
+            "weflow-legacy": [],
+            "qqflow": [],
+            "weflow": [],
+        }
+        inflight_gate = asyncio.Event()
+
+        def _make_cb(src: str):
+            async def _cb(batch):
+                if any(m.msg_id.startswith("inflight_") for m in batch):
+                    await inflight_gate.wait()
+                received_by_source[src].extend(m.msg_id for m in batch)
+
+            return _cb
+
         listeners = [
             ("weflow-legacy", WeFlowLegacySseClient(
                 WeFlowLegacyClient("http://127.0.0.1:5031", "tok"),
-                lambda batch: None,
+                _make_cb("weflow-legacy"),
                 settings=WeFlowLegacySettings(),
             )),
             ("qqflow", QqFlowSseClient(
                 QqFlowClient("http://127.0.0.1:5032", "tok", qq="1", key="k"),
-                lambda batch: None,
+                _make_cb("qqflow"),
                 settings=QqFlowSettings(),
             )),
             ("weflow", WeFlowSseClient(
-                Mock(),
-                lambda batch: None,
+                weflow_client,
+                _make_cb("weflow"),
                 settings=WeFlowSettings(),
             )),
         ]
         for name, listener in listeners:
+            inflight_gate.clear()
             with (
                 patch.object(listener, "_connect_loop", new=AsyncMock()),
                 patch.object(listener, "_stats_loop", new=AsyncMock()),
+                patch.object(config, "realtime_burst_debounce_seconds", 25),
             ):
-                    listener.stop()
-                    drain1 = listener._drain_task
-                    assert drain1 is not None
-                    await listener.aclose()
-                    assert drain1.done()
-                    listener.start()
-                    assert listener._drain_task is None, "start() 应复位 drain 任务引用"
-                    listener.stop()
-                    drain2 = listener._drain_task
-                    assert drain2 is not None, "第二次 stop 必须启动新的 drain"
-                    assert drain1 is not drain2
-                    await listener.aclose()
+                # 第一轮生命周期：塞入在途批（换人即刷）+ 残余防抖桶消息
+                listener._batch_buffer.add(_make_sample(name, "inflight_1"))
+                listener._batch_buffer.add(
+                    InternalMessage(
+                        msg_id="pending_1",
+                        content="第一轮残余防抖消息",
+                        sender_name="乙",
+                        sender_id="u2",
+                        session_id="g1",
+                        group_name="测试群",
+                        timestamp=1001,
+                        source=name,
+                    )
+                )
+                listener.stop()
+                drain1 = listener._drain_task
+                assert drain1 is not None
+                inflight_gate.set()
+                await listener.aclose()
+                assert drain1.done()
+                assert received_by_source[name] == ["inflight_1", "pending_1"]
+                assert listener._batch_buffer.pending_messages == []
+                assert listener._batch_buffer._buckets == {}
+                assert listener._batch_buffer._flush_tails == {}
+
+                # 第二轮生命周期：重启后再次塞入在途批 + 残余防抖桶消息并完整排空
+                inflight_gate.clear()
+                listener.start()
+                assert listener._drain_task is None, "start() 应复位 drain 任务引用"
+                listener._batch_buffer.add(_make_sample(name, "inflight_2"))
+                listener._batch_buffer.add(
+                    InternalMessage(
+                        msg_id="pending_2",
+                        content="第二轮残余防抖消息",
+                        sender_name="乙",
+                        sender_id="u2",
+                        session_id="g1",
+                        group_name="测试群",
+                        timestamp=1002,
+                        source=name,
+                    )
+                )
+                listener.stop()
+                drain2 = listener._drain_task
+                assert drain2 is not None, "第二次 stop 必须启动新的 drain"
+                assert drain1 is not drain2
+                inflight_gate.set()
+                await listener.aclose()
+                assert received_by_source[name] == [
+                    "inflight_1",
+                    "pending_1",
+                    "inflight_2",
+                    "pending_2",
+                ]
+                assert listener._batch_buffer.pending_messages == []
+                assert listener._batch_buffer._buckets == {}
+                assert listener._batch_buffer._flush_tails == {}
 
 
 class TestQqFlowControlEventStats:
@@ -909,7 +990,8 @@ class TestQqFlowControlEventStats:
         assert listener._stats_events == 0
         assert listener._stats_filtered == 0
 
-        await listener._handle_event(_qq_message_new_event())
+        with patch.object(config, "realtime_burst_debounce_seconds", 0):
+            await listener._handle_event(_qq_message_new_event())
         await asyncio.sleep(0)
         assert listener._stats_events == 1
         assert len(received) == 1

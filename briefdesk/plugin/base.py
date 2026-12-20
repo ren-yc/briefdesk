@@ -114,6 +114,7 @@ class DedupService(Protocol):
         image_urls: list[str] | None = None,
         source: str = "",
         source_quote: str = "",
+        allow_image_shortcut: bool | None = None,
     ) -> DedupResult: ...
     def add_to_cache(
         self,
@@ -123,6 +124,7 @@ class DedupService(Protocol):
         image_urls: list[str] | None = None,
         source: str = "",
         source_quote: str = "",
+        allow_image_shortcut: bool | None = None,
     ) -> None: ...
     def remove_items(self, item_ids: list[str]) -> None: ...
     def invalidate_negcache(self, item_ids: list[str]) -> None: ...

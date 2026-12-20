@@ -12,12 +12,21 @@ from unittest.mock import AsyncMock, Mock
 from briefdesk.types import InternalMessage
 
 
-def _pipeline_msg(mid, content="默认测试消息内容", session_id="s", ts=1, is_self=False):
+def _pipeline_msg(
+    mid,
+    content="默认测试消息内容",
+    session_id="s",
+    ts=1,
+    is_self=False,
+    *,
+    sender_id="u",
+    sender_name="A",
+):
     return InternalMessage(
         msg_id=mid,
         content=content,
-        sender_name="A",
-        sender_id="u",
+        sender_name=sender_name,
+        sender_id=sender_id,
         session_id=session_id,
         group_name="g",
         timestamp=ts,

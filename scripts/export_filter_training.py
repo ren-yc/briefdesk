@@ -391,6 +391,7 @@ class RawMessageReader:
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
         self._conn: sqlite3.Connection | None = None
+        self._tables: set[str] | None = None
 
     def _connect(self) -> sqlite3.Connection:
         if self._conn is not None:
@@ -409,6 +410,20 @@ class RawMessageReader:
             ) from error
         return self._conn
 
+    def _has_table(self, name: str) -> bool:
+        conn = self._connect()
+        if self._tables is None:
+            try:
+                rows = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            except sqlite3.Error as error:
+                raise ObservationJoinError(
+                    f"原文库元信息查询失败（{self._db_path}）：{error}"
+                ) from error
+            self._tables = {str(r[0]) for r in rows}
+        return name in self._tables
+
     def lookup(self, source: str, msg_id: str) -> dict[str, Any] | None:
         conn = self._connect()
         try:
@@ -423,8 +438,21 @@ class RawMessageReader:
             ) from error
         if row is None:
             return None
+        content = row[0] or ""
+        if self._has_table("enriched_messages"):
+            try:
+                enriched = conn.execute(
+                    "SELECT content FROM enriched_messages WHERE source = ? AND msg_id = ?",
+                    (source, msg_id),
+                ).fetchone()
+            except sqlite3.Error as error:
+                raise ObservationJoinError(
+                    f"富化正文档案查询失败（{self._db_path}）：{error}"
+                ) from error
+            if enriched is not None and enriched[0]:
+                content = str(enriched[0])
         return {
-            "content": row[0] or "",
+            "content": content,
             "sender_name": row[1] or "",
             "sender_id": row[2] or "",
             "session_id": row[3] or "",
@@ -432,10 +460,29 @@ class RawMessageReader:
             "timestamp": int(row[5] or 0),
         }
 
+    def is_multi_member_burst(self, source: str, msg_id: str) -> bool:
+        """核查 (source, msg_id) 在 burst_members 中是否隶属多成员聚合单元。"""
+        if not self._has_table("burst_members"):
+            return False
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM burst_members b1 "
+                "JOIN burst_members b2 ON b1.source = b2.source AND b1.burst_id = b2.burst_id "
+                "WHERE b1.source = ? AND b1.msg_id = ?",
+                (source, msg_id),
+            ).fetchone()
+        except sqlite3.Error as error:
+            raise ObservationJoinError(
+                f"聚合关系查询失败（{self._db_path}）：{error}"
+            ) from error
+        return bool(row and int(row[0] or 0) > 1)
+
     def close(self) -> None:
         if self._conn is not None:
             self._conn.close()
             self._conn = None
+            self._tables = None
 
 
 async def build_observation_records(
@@ -503,12 +550,77 @@ async def build_observation_records(
                 skipped.get("duplicate_observation", 0) + 1
             )
             continue
+        raw: dict[str, Any] | None
+        if "burst_msg_ids" in observation:
+            # 按键存在性严格分流：显式带 burst_msg_ids（含空列表等坏形态）绝不降级单条路径
+            raw_burst = observation["burst_msg_ids"]
+            if (
+                not isinstance(raw_burst, list)
+                or len(raw_burst) < 2
+                or any(
+                    not isinstance(mid, str) or not mid or mid != mid.strip()
+                    for mid in raw_burst
+                )
+                or len(set(raw_burst)) != len(raw_burst)
+                or raw_burst[0] != msg_id
+            ):
+                skipped["invalid_burst_members"] = (
+                    skipped.get("invalid_burst_members", 0) + 1
+                )
+                continue
+            member_rows: list[dict[str, Any]] = []
+            missing_member = False
+            for mid in raw_burst:
+                mraw = reader.lookup(source, mid)
+                if mraw is None:
+                    missing_member = True
+                    break
+                member_rows.append(mraw)
+            if missing_member:
+                skipped["missing_content"] = skipped.get("missing_content", 0) + 1
+                continue
+            head_raw = member_rows[0]
+            head_session = str(head_raw.get("session_id") or "")
+            head_group = str(head_raw.get("group_name") or "").strip()
+            head_ts = head_raw.get("timestamp")
+            valid_ts = (
+                isinstance(head_ts, int)
+                and not isinstance(head_ts, bool)
+                and head_ts > 0
+            )
+            if (
+                not head_session
+                or not head_group
+                or not valid_ts
+                or any(str(m.get("session_id") or "") != head_session for m in member_rows)
+                or not (
+                    str(head_raw.get("sender_name") or "").strip()
+                    or str(head_raw.get("sender_id") or "").strip()
+                )
+                or any(not str(m.get("content") or "") for m in member_rows)
+            ):
+                skipped["invalid_burst_members"] = (
+                    skipped.get("invalid_burst_members", 0) + 1
+                )
+                continue
+            raw = {
+                **head_raw,
+                "content": "\n".join(str(m["content"]) for m in member_rows),
+            }
+        else:
+            if reader.is_multi_member_burst(source, msg_id):
+                # 历史/残缺多成员观察缺少 burst_msg_ids：拒绝按单条头消息错配导出
+                skipped["incomplete_burst_observation"] = (
+                    skipped.get("incomplete_burst_observation", 0) + 1
+                )
+                continue
+            raw = reader.lookup(source, msg_id)
+            if raw is None:
+                # join 缺失可能是原文已删/换库：只计数，不拿观察里的残缺字段凑一条
+                skipped["missing_content"] = skipped.get("missing_content", 0) + 1
+                continue
+        # 仅在成员与基础元数据校验全部通过后才占去重键，防止前序坏记录挡掉同键合法观察
         seen_keys.add(dedupe_key)
-        raw = reader.lookup(source, msg_id)
-        if raw is None:
-            # join 缺失可能是原文已删/换库：只计数，不拿观察里的残缺字段凑一条
-            skipped["missing_content"] = skipped.get("missing_content", 0) + 1
-            continue
         input_fields = await sanitizer.canonical_input(
             content=raw["content"],
             sender_name=raw["sender_name"],

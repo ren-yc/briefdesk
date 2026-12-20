@@ -28,6 +28,7 @@ from briefdesk.ai_ports import (
     loads_json,
     top_k_similar,
 )
+from briefdesk.burst import IMAGE_SHORTCUT_SOURCES, is_pure_image_text
 from briefdesk.config import config
 from briefdesk.db import (
     ItemInput,
@@ -51,11 +52,10 @@ from briefdesk.types import (
 
 logger = logging.getLogger(__name__)
 
-# 图片精确短路适用的消息源：仅限"图片消息无混合文本、同图必同文"的源。
-# weflow-legacy 图片消息 content 恒为占位符（无图片+文字混合消息），同图重发必为重复；
-# qqflow 实测存在图片+文字混合消息（同图可配不同文字），同图不等同于重复，
-# 不得参与短路。查询与缓存条目双方都须属于本集合才命中。
-_IMAGE_SHORTCUT_SOURCES = frozenset({"weflow-legacy"})
+# 图片精确短路适用的消息源（单一事实源见 briefdesk.burst.IMAGE_SHORTCUT_SOURCES）：
+# 查询与缓存条目双方都须属于本集合，且双方原始形态均为纯图片占位符/纯 [OCR]
+# （不含人工附加文字或连发图文混合）才允许命中短路。
+_IMAGE_SHORTCUT_SOURCES = IMAGE_SHORTCUT_SOURCES
 
 
 @dataclass
@@ -73,6 +73,7 @@ class CachedItem:
     )
     image_urls: frozenset[str] = frozenset()  # 图片路径集合；空 = 无图（不参与图片短路）
     source_quote: str = ""  # 原文（与 build_item_input 的 source_quote 同源）；空 = 未知（不参与原文短路）
+    allow_image_shortcut: bool | None = None  # 显式纯图短路资格（None 时由 source_quote 推导）
 
 
 def _parse_images(raw: str | list[str] | None) -> frozenset[str]:
@@ -260,6 +261,7 @@ class DedupEngine(DedupService):
                 content_hash=it.get("content_hash") or "",
                 image_urls=_parse_images(it.get("image_urls") or ""),
                 source_quote=it.get("source_quote") or "",
+                allow_image_shortcut=it.get("allow_image_shortcut"),
             )
             for it in items
         ]
@@ -301,6 +303,7 @@ class DedupEngine(DedupService):
         image_urls: list[str] | None = None,
         source: str = "",
         source_quote: str = "",
+        allow_image_shortcut: bool | None = None,
     ) -> None:
         """同步内存追加（嵌入由调用方预计算，本方法不调嵌入 API）。
 
@@ -315,6 +318,11 @@ class DedupEngine(DedupService):
         """
         images = _parse_images(image_urls)
         content_hash = self._content_hash(source_quote)
+        shortcut_ok = (
+            bool(images) and is_pure_image_text(source_quote)
+            if allow_image_shortcut is None
+            else bool(allow_image_shortcut)
+        )
         target: CachedItem | None = None
         for it in self._cache:
             if it.id == item_id:
@@ -327,6 +335,7 @@ class DedupEngine(DedupService):
             target.image_urls = images
             target.source = source
             target.source_quote = source_quote
+            target.allow_image_shortcut = shortcut_ok
         else:
             target = CachedItem(
                 id=item_id,
@@ -335,6 +344,7 @@ class DedupEngine(DedupService):
                 content_hash=content_hash,
                 image_urls=images,
                 source_quote=source_quote,
+                allow_image_shortcut=shortcut_ok,
             )
             self._cache.append(target)
         # 负缓存失效钩子（全路径，含新建）：条目文本可能已变（合并重写/
@@ -349,6 +359,17 @@ class DedupEngine(DedupService):
         if embedding is not None and self._embed_cache_ok:
             target.embedding = embedding
             self._pending_embeds.append((item_id, embed_model_name(), embedding))
+
+    def cached_allow_image_shortcut(self, item_id: str) -> bool | None:
+        """只读查询缓存条目的纯图短路资格（供 merge 阶段保守合成用）。"""
+        for it in self._cache:
+            if it.id == item_id:
+                if it.allow_image_shortcut is not None:
+                    return it.allow_image_shortcut and is_pure_image_text(
+                        it.source_quote
+                    )
+                return bool(it.image_urls) and is_pure_image_text(it.source_quote)
+        return None
 
     def remove_items(self, item_ids: list[str]) -> None:
         """从内存去重缓存移除条目（级联删除类别后调用）。
@@ -741,6 +762,8 @@ class DedupEngine(DedupService):
         image_urls: list[str] | None,
         source: str,
         source_quote: str,
+        *,
+        allow_image_shortcut: bool | None = None,
     ) -> tuple[CachedItem, str] | None:
         """零 AI 的精确短路：命中返回 (缓存条目, 命中路径描述)，未命中返回 None。
 
@@ -750,15 +773,30 @@ class DedupEngine(DedupService):
         否则一次命中要两行日志（本处一行 + _hit 一行），且 _hit 收到的 note
         恒为 "SAME"，等于把它 docstring 承诺的"标注命中路径"丢在了外面。
         """
-        # ── 图片精确短路：同属限定源的 image_urls 集合完全一致 → 判重，零 AI ──
-        # 同图重发是确定性重复证据：图片消息原文为占位符（哈希短路对其显式跳过）、
-        # 余弦可能擦边未召回、单候选 AI 判定不稳定，而图片路径（上游内容寻址）
-        # 在重发场景逐字节一致。仅当双方都有图时参与，集合相等而非子集，
-        # 防多图卡片共享装饰图误判。源限定理由见 _IMAGE_SHORTCUT_SOURCES 处注释。
+        # ── 图片精确短路：同属限定源、集合完全一致且双侧均为纯图片形态 → 判重，零 AI ──
+        # 仅当查询与缓存条目双方均为纯图片占位符或纯 [OCR]（无人工附加文字、
+        # 非连发图文聚合或文字合并产物）时才允许短路，避免图文聚合被旧图误判重。
         q_images = _parse_images(image_urls)
-        if q_images and source in _IMAGE_SHORTCUT_SOURCES:
+        query_shortcut_ok = (
+            is_pure_image_text(source_quote)
+            if allow_image_shortcut is None
+            else (bool(allow_image_shortcut) and is_pure_image_text(source_quote))
+        )
+        if q_images and source in _IMAGE_SHORTCUT_SOURCES and query_shortcut_ok:
             for it in self._cache:
-                if it.source == source and it.image_urls == q_images:
+                item_shortcut_ok = (
+                    is_pure_image_text(it.source_quote)
+                    if it.allow_image_shortcut is None
+                    else (
+                        it.allow_image_shortcut
+                        and is_pure_image_text(it.source_quote)
+                    )
+                )
+                if (
+                    it.source == source
+                    and it.image_urls == q_images
+                    and item_shortcut_ok
+                ):
                     return it, "[image] 图片完全一致 (image_urls)"
 
         # ── 原文哈希精确短路：仅对原文取哈希 ──
@@ -782,6 +820,7 @@ class DedupEngine(DedupService):
         image_urls: list[str] | None = None,
         source: str = "",
         source_quote: str = "",
+        allow_image_shortcut: bool | None = None,
     ) -> DedupResult:
         """判重检查。q_emb 由调用方在锁外预计算（批内一次 API 调用）；
         None 时不再锁内补嵌，直接降级字符重叠通道。image_urls 参与
@@ -795,7 +834,12 @@ class DedupEngine(DedupService):
         # setup 预热规避，勿在此新增其它远程调用。
         await self.ensure_cache()
 
-        exact = self._exact_shortcut(image_urls, source, source_quote)
+        exact = self._exact_shortcut(
+            image_urls,
+            source,
+            source_quote,
+            allow_image_shortcut=allow_image_shortcut,
+        )
         if exact is not None:
             exact_item, exact_note = exact
             return await self._hit(exact_item, source_group, exact_note)

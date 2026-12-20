@@ -51,7 +51,7 @@ class WeFlowLegacySseClient(
         self._settings = settings
         self._running = False
         self._reconnect_attempt = 0
-        self._batch_buffer = BatchBuffer(self._on_batch)
+        self._batch_buffer = BatchBuffer(self._on_batch, source=weflow.name)
         self._task: asyncio.Task | None = None
         # 近期事件去重缓存（event, rawid)，FIFO 有界（见模块级 _SEEN_LIMIT）
         self._seen: set[tuple[str, str]] = set()

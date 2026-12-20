@@ -825,7 +825,7 @@ class TestImageUrlShortCircuit:
     async def test_identical_images_skip_ai(self):
         """weflow-legacy 同图重发（标题措辞不同也不影响）→ 不调 AI，直接判重合并。"""
         engine = self._engine(
-            [("img1", "模政社团招新", "杨高模政社团招新", ["a/b.jpg"], "weflow-legacy")]
+            [("img1", "模政社团招新", "[OCR]\n杨高模政社团招新", ["a/b.jpg"], "weflow-legacy")]
         )
         with (
             patch("briefdesk.plugins.dedup.engine.chat", new=AsyncMock()) as chat_mock,
@@ -838,6 +838,7 @@ class TestImageUrlShortCircuit:
                 "我们四个",
                 image_urls=["a/b.jpg"],
                 source="weflow-legacy",
+                source_quote="[OCR]\n模拟政协招新海报",
             )
         assert result.is_duplicate
         assert result.similar_to_id == "img1"
@@ -847,7 +848,7 @@ class TestImageUrlShortCircuit:
     async def test_order_insensitive_set_equality(self):
         """weflow-legacy 多图乱序（集合相等）→ 仍判重。"""
         engine = self._engine(
-            [("img1", "摄影展", "内容", ["a.jpg", "b.jpg"], "weflow-legacy")]
+            [("img1", "摄影展", "[OCR]\n内容", ["a.jpg", "b.jpg"], "weflow-legacy")]
         )
         with (
             patch(
@@ -859,6 +860,7 @@ class TestImageUrlShortCircuit:
                 "群A",
                 image_urls=["b.jpg", "a.jpg"],
                 source="weflow-legacy",
+                source_quote="[图片]",
             )
         assert result.is_duplicate
         assert result.similar_to_id == "img1"
@@ -886,7 +888,7 @@ class TestImageUrlShortCircuit:
     async def test_weflow_query_qqflow_cache_not_short_circuit(self):
         """查询 weflow-legacy 但缓存条目属 qqflow（源不一致）→ 不短路。"""
         engine = self._engine(
-            [("img1", "abc", "def", ["a.jpg"], "qqflow")]
+            [("img1", "abc", "[图片]", ["a.jpg"], "qqflow")]
         )
         with (
             patch("briefdesk.plugins.dedup.engine.chat", new=AsyncMock()) as chat_mock,
@@ -895,7 +897,11 @@ class TestImageUrlShortCircuit:
             ) as merge_mock,
         ):
             result = await engine.check_dedup(
-                "xyz", "群A", image_urls=["a.jpg"], source="weflow-legacy"
+                "xyz",
+                "群A",
+                image_urls=["a.jpg"],
+                source="weflow-legacy",
+                source_quote="[图片]",
             )
         assert not result.is_duplicate
         merge_mock.assert_not_awaited()
@@ -904,7 +910,7 @@ class TestImageUrlShortCircuit:
     async def test_unknown_source_not_short_circuit(self):
         """查询 source 为空（未知）→ 保守不短路。"""
         engine = self._engine(
-            [("img1", "abc", "def", ["a.jpg"], "weflow-legacy")]
+            [("img1", "abc", "[图片]", ["a.jpg"], "weflow-legacy")]
         )
         with (
             patch("briefdesk.plugins.dedup.engine.chat", new=AsyncMock()) as chat_mock,
@@ -913,7 +919,7 @@ class TestImageUrlShortCircuit:
             ) as merge_mock,
         ):
             result = await engine.check_dedup(
-                "xyz", "群A", image_urls=["a.jpg"]
+                "xyz", "群A", image_urls=["a.jpg"], source_quote="[图片]"
             )
         assert not result.is_duplicate
         merge_mock.assert_not_awaited()
@@ -922,7 +928,7 @@ class TestImageUrlShortCircuit:
     async def test_different_images_falls_through(self):
         """图片不同 → 不触发短路，正常走候选路径（此处无候选 → 不判重）。"""
         engine = self._engine(
-            [("img1", "abc", "def", ["a.jpg"], "weflow-legacy")]
+            [("img1", "abc", "[图片]", ["a.jpg"], "weflow-legacy")]
         )
         with (
             patch("briefdesk.plugins.dedup.engine.chat", new=AsyncMock()) as chat_mock,
@@ -931,7 +937,11 @@ class TestImageUrlShortCircuit:
             ) as merge_mock,
         ):
             result = await engine.check_dedup(
-                "xyz", "群A", image_urls=["b.jpg"], source="weflow-legacy"
+                "xyz",
+                "群A",
+                image_urls=["b.jpg"],
+                source="weflow-legacy",
+                source_quote="[图片]",
             )
         assert not result.is_duplicate
         merge_mock.assert_not_awaited()
@@ -940,7 +950,7 @@ class TestImageUrlShortCircuit:
     async def test_query_without_images_falls_through(self):
         """查询无图 → 图片短路不参与；缓存有图也不误判。"""
         engine = self._engine(
-            [("img1", "abc", "def", ["a.jpg"], "weflow-legacy")]
+            [("img1", "abc", "[图片]", ["a.jpg"], "weflow-legacy")]
         )
         with (
             patch("briefdesk.plugins.dedup.engine.chat", new=AsyncMock()) as chat_mock,
@@ -949,7 +959,7 @@ class TestImageUrlShortCircuit:
             ) as merge_mock,
         ):
             result = await engine.check_dedup(
-                "xyz", "群A", source="weflow-legacy"
+                "xyz", "群A", source="weflow-legacy", source_quote="[图片]"
             )
         assert not result.is_duplicate
         merge_mock.assert_not_awaited()
@@ -958,7 +968,7 @@ class TestImageUrlShortCircuit:
     async def test_partial_overlap_not_short_circuit(self):
         """集合相等而非子集：查询 1 图命中缓存多图之一 → 不短路（防装饰图误判）。"""
         engine = self._engine(
-            [("img1", "abc", "def", ["a.jpg", "b.jpg"], "weflow-legacy")]
+            [("img1", "abc", "[图片]", ["a.jpg", "b.jpg"], "weflow-legacy")]
         )
         with (
             patch("briefdesk.plugins.dedup.engine.chat", new=AsyncMock()) as chat_mock,
@@ -967,7 +977,11 @@ class TestImageUrlShortCircuit:
             ) as merge_mock,
         ):
             result = await engine.check_dedup(
-                "xyz", "群A", image_urls=["a.jpg"], source="weflow-legacy"
+                "xyz",
+                "群A",
+                image_urls=["a.jpg"],
+                source="weflow-legacy",
+                source_quote="[图片]",
             )
         assert not result.is_duplicate
         merge_mock.assert_not_awaited()
@@ -981,7 +995,7 @@ class TestImageUrlShortCircuit:
             CachedItem(
                 id="img1",
                 title="模政社团招新",
-                source_quote="杨高模政社团招新",
+                source_quote="[OCR]\n杨高模政社团招新",
                 image_urls=_parse_images('["a/b.jpg"]'),
                 source="weflow-legacy",
             )
@@ -997,6 +1011,7 @@ class TestImageUrlShortCircuit:
                 "我们四个",
                 image_urls=["a/b.jpg"],
                 source="weflow-legacy",
+                source_quote="[图片]",
             )
         assert result.is_duplicate
         assert result.similar_to_id == "img1"

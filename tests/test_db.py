@@ -2712,7 +2712,7 @@ class TestPurgeExpiredIgnoredEvent(_InMemoryDbTest):
             orig_execute = self.db.execute
 
             async def failing_execute(sql, params=()):
-                if "DELETE FROM items WHERE is_verified" in sql:
+                if "DELETE FROM items WHERE " in sql:
                     raise RuntimeError("injected: final delete failed")
                 return await orig_execute(sql, params)
 

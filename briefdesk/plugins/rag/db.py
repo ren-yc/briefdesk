@@ -462,10 +462,13 @@ async def upsert_chunks(
     *,
     sender_id_fill_only: bool = False,
     clear_skipped: bool = False,
+    authoritative_item_id: bool = False,
 ) -> None:
     """批量 upsert 索引行；回填仅补空身份，实时重处理仍覆盖为最新身份。
 
     clear_skipped 时清除同名跳过账本，与本批 chunk 写入同进同退。
+    authoritative_item_id=True 表示调用方已持存储锁从核心权威核验归属，
+    允许将已删卡/失联的 chunk 归属直接清空为 ""，不被旧 UUID 抵消。
     本函数只写入，不提交或回滚；存储对象负责整个索引单元的终态。
     """
 
@@ -479,10 +482,9 @@ async def upsert_chunks(
         "session_id=excluded.session_id, group_name=excluded.group_name, "
         "msg_time=excluded.msg_time, "
         "content=excluded.content, "
-        # item_id 条件覆盖：核心事实无关联时回填仍传空串，
-        # 无条件覆盖会把运行期已写入的「消息→卡片」引用永久清空
-        # 空串时保留既有值，非空时（消息重处理）才覆盖。
-        "item_id=CASE WHEN excluded.item_id='' THEN rag_chunks.item_id "
+        # item_id 条件覆盖：非权威调用遇空串保留既有值（避免独立单测或无关联回填清掉引用）；
+        # 权威调用（journal 恢复持核心锁核验后）允许空串覆盖，避免保留已删除卡片的悬空 UUID。
+        "item_id=CASE WHEN excluded.item_id='' AND NOT ? THEN rag_chunks.item_id "
         "ELSE excluded.item_id END, "
         # 回填在锁外等待嵌入，快照中的非空身份也可能落后于实时重索引；
         # 只补空值才能保住实时身份，实时写入则仍允许非空新值覆盖旧值。
@@ -499,6 +501,7 @@ async def upsert_chunks(
             (
                 r.source, r.msg_id, r.session_id, r.group_name,
                 r.sender_name, r.msg_time, r.content, r.item_id, r.sender_id,
+                authoritative_item_id,
                 sender_id_fill_only,
                 sender_id_fill_only,
             )
@@ -664,6 +667,57 @@ async def gc_orphans(
         cursor = await db.execute("DELETE FROM " + table + predicate)
         await cursor.close()
     return removed
+
+
+async def redirect_chunk_item_ids(
+    db: aiosqlite.Connection, redirects: dict[str, str]
+) -> int:
+    """按重定向表批量更新既有 rag_chunks.item_id（仅改归属，不动正文/路由/向量）。"""
+    pairs = [
+        (target, old)
+        for old, target in redirects.items()
+        if old and target and old != target
+    ]
+    if not pairs:
+        return 0
+    updated = 0
+    for target, old in pairs:
+        cursor = await db.execute(
+            "UPDATE rag_chunks SET item_id = ? WHERE item_id = ?",
+            (target, old),
+        )
+        updated += int(cursor.rowcount or 0)
+        await cursor.close()
+    return updated
+
+
+async def reconcile_chunk_item_ids(
+    db: aiosqlite.Connection, core_item_map: dict[tuple[str, str], str]
+) -> int:
+    """以核心库权威 (source, msg_id) → item_id 对账修正既有 rag_chunks.item_id。
+
+    仅更新与核心权威不一致的非空正文 chunk；绝不修改正文、会话路由或触发嵌入。
+    """
+    rows = await fetch_all(
+        db,
+        "SELECT source, msg_id, item_id FROM rag_chunks WHERE content <> ''",
+    )
+    updates: list[tuple[str, str, str]] = []
+    for row in rows:
+        key = (str(row["source"]), str(row["msg_id"]))
+        current = str(row["item_id"] or "")
+        expected = core_item_map.get(key, "")
+        if expected != current:
+            updates.append((expected, key[0], key[1]))
+    if not updates:
+        return 0
+    cursor = await db.executemany(
+        "UPDATE rag_chunks SET item_id = ? WHERE source = ? AND msg_id = ?",
+        updates,
+    )
+    updated = int(cursor.rowcount or 0)
+    await cursor.close()
+    return updated
 
 
 async def backfill_candidates(

@@ -185,8 +185,16 @@ async def _listener_lifecycle(monkeypatch):
     try:
         yield
     finally:
-        timers = [listener._batch_buffer._timer for listener in listeners
-                  if listener._batch_buffer._timer is not None]
+        timers = []
+        for listener in listeners:
+            buf = listener._batch_buffer
+            if buf._timer is not None:
+                timers.append(buf._timer)
+            for bucket in buf._buckets.values():
+                if bucket.idle_timer is not None:
+                    timers.append(bucket.idle_timer)
+                if bucket.max_wait_timer is not None:
+                    timers.append(bucket.max_wait_timer)
         for listener in listeners:
             listener.stop()
         await asyncio.gather(*(listener.aclose() for listener in listeners))
@@ -243,20 +251,20 @@ class TestQqflowSseLookback:
         )
         client.lookup_message.assert_awaited_once_with("g1", "42", 1000)
         # 自消息在监听器层直接丢弃（不进攒批缓冲），独立计入统计
-        assert listener._batch_buffer._buffer == []
+        assert listener._batch_buffer.pending_messages == []
         assert listener._stats_self == 1
 
     async def test_lookback_miss_fails_open(self):
         listener, client, _ = await self._handle(None)
         client.lookup_message.assert_awaited_once()
-        buf = listener._batch_buffer._buffer
+        buf = listener._batch_buffer.pending_messages
         assert len(buf) == 1
         assert not buf[0].is_self, "回查未命中 → 按非自己放行"
 
     async def test_lookback_error_fails_open(self):
         listener, client, _ = await self._handle(None, lookback_error=RuntimeError("503"))
         client.lookup_message.assert_awaited_once()
-        buf = listener._batch_buffer._buffer
+        buf = listener._batch_buffer.pending_messages
         assert len(buf) == 1
         assert not buf[0].is_self, "回查异常 → 按非自己放行，不拖垮监听"
 
@@ -285,7 +293,7 @@ class TestQqflowSseLookback:
         ):
             await listener._handle_event(event)
         client.lookup_message.assert_not_called()
-        assert not listener._batch_buffer._buffer[0].is_self
+        assert not listener._batch_buffer.pending_messages[0].is_self
 
 
 class TestWeflowPollerSelfDrop:
@@ -555,7 +563,7 @@ class TestSelfCheckCache:
             config, "realtime_batch_max_count", 10
         ):
             await self._handle(listener, rawid="42")
-            first_msg = listener._batch_buffer._buffer[-1]
+            first_msg = listener._batch_buffer.pending_messages[-1]
             assert first_msg.sender_id == "u_0"
             assert listener._self_check_cache["42"][2] == "u_0"
 
@@ -563,7 +571,7 @@ class TestSelfCheckCache:
             listener._seen.clear()
             listener._seen_order.clear()
             await self._handle(listener, rawid="42")
-            second_msg = listener._batch_buffer._buffer[-1]
+            second_msg = listener._batch_buffer.pending_messages[-1]
             assert second_msg.sender_id == "u_0"
         client.lookup_message.assert_awaited_once()
 
@@ -585,17 +593,17 @@ class TestSelfCheckCache:
                         "timestamp": 1000,
                     }
                 )
-            assert listener._batch_buffer._buffer[-1].sender_id == ""
+            assert listener._batch_buffer.pending_messages[-1].sender_id == ""
             client.lookup_message.assert_not_awaited()
 
             # 2) 回查未命中（返回 None）
             client.lookup_message = AsyncMock(return_value=None)
             with patch.object(config, "ignore_self", True):
                 await self._handle(listener, rawid="102")
-            assert listener._batch_buffer._buffer[-1].sender_id == ""
+            assert listener._batch_buffer.pending_messages[-1].sender_id == ""
 
             # 3) 回查抛错
             client.lookup_message = AsyncMock(side_effect=RuntimeError("boom"))
             with patch.object(config, "ignore_self", True):
                 await self._handle(listener, rawid="103")
-            assert listener._batch_buffer._buffer[-1].sender_id == ""
+            assert listener._batch_buffer.pending_messages[-1].sender_id == ""

@@ -95,6 +95,31 @@ async def run_poll_cycle(source: SourceRuntime) -> None:
             lambda ids: are_messages_processed(source.name, ids),
             window_start_by_session=windows,
         )
+        # 避让实时监听中尚未关闭的防抖桶：历史同步不得抢先单独提交正在等待同人续发的成员，
+        # 否则会拆散防抖组（被避让的成员随后由防抖桶完整刷出并推进处理）。
+        pending_ids: set[str] = set()
+        listener = getattr(source, "listener", None)
+        get_pending = (
+            getattr(listener, "pending_debounce_msg_ids", None)
+            if listener is not None
+            else None
+        )
+        if callable(get_pending):
+            raw_pending = get_pending()
+            if isinstance(raw_pending, set):
+                pending_ids = raw_pending
+        messages_to_process = result.messages
+        if pending_ids:
+            deferred = [m for m in result.messages if m.msg_id in pending_ids]
+            if deferred:
+                messages_to_process = [
+                    m for m in result.messages if m.msg_id not in pending_ids
+                ]
+                logger.debug(
+                    "[%s] 历史同步避让 %d 条活跃防抖桶成员，交由实时防抖成组提交",
+                    source.name,
+                    len(deferred),
+                )
         # 源只产出数据，写库统一在此完成（contacts 先、sessions 后）。
         # contacts/sessions 批量 upsert 与全应用写路径共用 storage_lock 串行化
         # （不变量见 db.storage_lock 的权威论证）。
@@ -104,7 +129,7 @@ async def run_poll_cycle(source: SourceRuntime) -> None:
             )
             await upsert_sessions_from_infos(result.sessions)
         ok = await process_all_batches(
-            result.messages,
+            messages_to_process,
             source.client,
             batch_size=config.backfill_batch_max_count,
             origin="backfill",

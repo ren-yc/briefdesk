@@ -44,6 +44,7 @@ class InternalMessage:
     article_url: str = ""  # 公众号/文章卡片的消息原文链接（独立于 content，供前端可点跳转）
     reply_to_msg_id: str = ""  # 被回复消息的同源 msg_id（上游无契约或跨命名空间未命中时留空）
     reply_quote: str = ""  # 被回复消息的正文摘录（构造即清洗控制字符/换行并脱敏）
+    is_article: bool = False  # 内存态文章拆条标记（公众号/转发卡片无 url 时仍可识别排除跨条聚合）
 
     def __post_init__(self) -> None:
         """构造即脱敏/净化：保证隐私与脏数据在入库、AI、前端展示前已被处理。"""
@@ -211,6 +212,25 @@ class DedupResult:
     judgment_known: bool = True
 
 
+@dataclass(frozen=True)
+class BurstUnit:
+    """同人连发聚合后的分类/去重原子单元（enrich 后、classify 前构造）。
+
+    容器字段与成员序列均不可重新绑定；各成员 `InternalMessage` 在 enrich 结束后
+    按契约保持只读，下游阶段不得原地改写成员对象。单条富化档案与 RAG 索引仍消费
+    `BatchContext.messages`，本单元仅驱动 classify / `_split_retry` / dedup。
+    """
+
+    unit_id: str
+    head_msg: InternalMessage
+    member_msgs: tuple[InternalMessage, ...]
+    member_indexes: tuple[int, ...]
+    merged_content: str
+    merged_image_urls: tuple[str, ...]
+    is_pure_image_only: bool
+    classify_msg: InternalMessage
+
+
 @dataclass
 class InsertedRow:
     """入库后的卡片行（dedup 阶段产出，merge 阶段消费）。"""
@@ -219,6 +239,8 @@ class InsertedRow:
     msg: InternalMessage
     result: ClassifyResult
     title: str
+    member_msg_ids: tuple[str, ...] = ()
+    is_pure_image_only: bool = False
 
 
 @dataclass
@@ -279,6 +301,7 @@ class PendingTitleRewrite:
     quote: str
     source: str
     image_urls: list[str] | None = None
+    allow_image_shortcut: bool | None = None
 
 
 @dataclass
@@ -295,6 +318,12 @@ class MergeCheck:
     head: MergeCard
     tail: MergeCard
     title: MergeTitleCheck | None = None
+
+
+ReembedEntry = (
+    tuple[str, str, str, list[str] | None, str]
+    | tuple[str, str, str, list[str] | None, str, bool | None]
+)
 
 
 @dataclass
@@ -316,6 +345,11 @@ class BatchContext:
     vision_images: dict[tuple[str, str], list[bytes]] = field(default_factory=dict)
     # (source, msg_id) → enrich 阶段归一化后的图片字节（vision 开启时填充；
     # 按消息身份作键，_split_retry 切片递归无需搬移）
+    classify_units: list[BurstUnit] = field(default_factory=list)
+    # enrich 之后、classify 之前构造的聚合原子单元；未显式填充时由 effective_units()
+    # 按单条 messages 兼容生成，保障直接构造 BatchContext 的既有调用/测试零回归。
+    overlap_done_units: set[int] = field(default_factory=set)
+    overlap_partial_units: set[int] = field(default_factory=set)
     rows: list[tuple[InternalMessage, ClassifyResult, str, list[float] | None]] = field(
         default_factory=list
     )  # dedup 阶段锁外规划：（消息/结果/标题/预嵌入向量）；原文取 msg.content，不另存副本
@@ -330,7 +364,7 @@ class BatchContext:
     # 阶段锁外写入、post_insert 锁内消费，批对象单线程传递无竞争，批结束
     # 即弃——与 dedup_checks/merge_checks 同生命周期）
     classify_skipped_indexes: set[int] = field(default_factory=set)
-    # enrich 之后因仍为孤立短句而跳过 classify 的消息下标（相对完整 batch.messages）：
+    # enrich 之后因仍为孤立短句而跳过 classify 的单元下标（相对 effective_units()）：
     # 它们不消耗分类调用、不产出 exclude 观察，但在 _storage_lock 内经 _mark_skipped
     # 写入 processed_messages 与 enriched_messages 防钉窗；recorder 构造批级用例时
     # 据此排除未送审短句并重排 expected 下标。
@@ -338,12 +372,36 @@ class BatchContext:
     # 锁外阶段（before_run）写入的本批预嵌入向量，存储相按 (source, msg_id)
     # 消费。挂批上下文而非引擎实例：BatchContext 每批新建、天然隔离——
     # rag 曾用引擎级共享字典，实时批与回填并发时互相 clear 丢向量
-    reembed_queue: list[tuple[str, str, str, list[str] | None, str]] = field(
-        default_factory=list
-    )
+    reembed_queue: list[ReembedEntry] = field(default_factory=list)
     # 阶段插件锁内登记、锁外 after_run 消化的补嵌请求
-    # (item_id, title, quote, image_urls, source)：merge 合并后存活卡文本
+    # (item_id, title, quote, image_urls, source[, allow_image_shortcut])：merge 合并后存活卡文本
     # 已变需补嵌入回归余弦候选；挂批上下文与 preembeddings 同理
     title_rewrite_queue: list[PendingTitleRewrite] = field(default_factory=list)
     # 生成通道激活时 merge 阶段锁内登记、after_run 锁外消化的标题重拟待办；
     # 未激活时为空（旧路径在 run 内即时重拟，不产生待办）
+    item_redirects: dict[str, str] = field(default_factory=dict)
+    # merge 阶段吸收合并后的卡片重定向映射（absorb_id → survive_id），供同批后续
+    # merge 迭代跳过已吸收行，以及 rag 阶段同步/重定向 chunk 归属。
+
+    def effective_units(self) -> list[BurstUnit]:
+        """返回本批生效的分类/去重单元列表；未构造聚合单元时按单条消息兼容包装。"""
+        if self.classify_units:
+            return self.classify_units
+        from briefdesk.burst import is_pure_image_text
+
+        units: list[BurstUnit] = []
+        for idx, msg in enumerate(self.messages):
+            imgs = tuple(dict.fromkeys(u for u in msg.image_urls if u))
+            units.append(
+                BurstUnit(
+                    unit_id=msg.msg_id,
+                    head_msg=msg,
+                    member_msgs=(msg,),
+                    member_indexes=(idx,),
+                    merged_content=msg.content,
+                    merged_image_urls=imgs,
+                    is_pure_image_only=bool(imgs) and is_pure_image_text(msg.content),
+                    classify_msg=msg,
+                )
+            )
+        return units
