@@ -240,6 +240,22 @@ class TestBurstPureFunctions:
         assert v_units[0].is_pure_image_only is False
         assert v_units[1].is_pure_image_only is True
 
+    def test_reply_metadata_paired_from_same_member(self):
+        """首成员带 reply_to_msg_id 但摘录为空时，不得从次成员混拼不同消息的 reply_quote。"""
+        m1 = _msg("r1", "第一句回复", ts=1000, reply_to_msg_id="orig_A", reply_quote="")
+        m2 = _msg("r2", "第二句补充", ts=1002, reply_to_msg_id="orig_B", reply_quote="B的正文")
+        units, _ = build_burst_units([m1, m2])
+        assert len(units) == 1
+        assert units[0].classify_msg.reply_to_msg_id == "orig_A"
+        assert units[0].classify_msg.reply_quote == ""
+
+        # 首成员无引用、次成员完整引用：成对取次成员
+        m3 = _msg("r3", "先发一句", ts=1000)
+        m4 = _msg("r4", "再引用回复", ts=1002, reply_to_msg_id="orig_C", reply_quote="C的正文")
+        units2, _ = build_burst_units([m3, m4])
+        assert units2[0].classify_msg.reply_to_msg_id == "orig_C"
+        assert units2[0].classify_msg.reply_quote == "C的正文"
+
 
 class TestPerSessionDebounceBuffer:
     """按会话隔离的实时防抖状态机、硬上限与传递屏障回归测试。"""
@@ -698,6 +714,8 @@ class TestBurstPipelineEndToEnd:
 
             # 模拟并发交叠：入口查 processed 时 m1/m2 尚未提交，到锁内提交前 m1/m2 已由前驱完成
             stages.reset()
+            bench_recorder.reset()
+            bench_recorder.set_enabled(True)
             orig_are_processed = __import__(
                 "briefdesk.db", fromlist=["are_messages_processed"]
             ).are_messages_processed
@@ -710,17 +728,34 @@ class TestBurstPipelineEndToEnd:
                     return set()  # 模拟入口过时快照
                 return await orig_are_processed(source, msg_ids)
 
-            # 部分交叠 (m2, m3)：fail-closed 退让，绝不抢占 m2、绝不标 m3 为 processed
-            with patch(
-                "briefdesk.pipeline.are_messages_processed",
-                new=AsyncMock(side_effect=stale_entry_then_fresh),
-            ):
-                ok_partial = await self._run_pipeline_with_real_db(
-                    db,
-                    [_msg("m2", "15r自提", ts=105), _msg("m3", "带全套习题册", ts=108)],
-                    ok_classify,
+            async def ok_classify_with_obs(bctx: BatchContext) -> ClassifyOutcome:
+                return ClassifyOutcome(
+                    results=[
+                        ClassifyResult(msg_index=0, category="交易", summary="出旧书", quote=bctx.messages[0].content)
+                    ],
+                    failed=[],
+                    observations=[
+                        ClassifyObservation(msg_index=0, outcome="include", category="交易", key="课本", quote="q")
+                    ],
                 )
-            assert ok_partial is False
+
+            # 部分交叠 (m2, m3)：fail-closed 退让，绝不抢占 m2、绝不标 m3 为 processed，且不记录训练观察/用例
+            try:
+                with patch(
+                    "briefdesk.pipeline.are_messages_processed",
+                    new=AsyncMock(side_effect=stale_entry_then_fresh),
+                ):
+                    ok_partial = await self._run_pipeline_with_real_db(
+                        db,
+                        [_msg("m2", "15r自提", ts=105), _msg("m3", "带全套习题册", ts=108)],
+                        ok_classify_with_obs,
+                        extra_post_stages=[BenchmarkPlugin()],
+                    )
+                assert ok_partial is False
+                assert bench_recorder.stats()["observations"] == 0
+                assert bench_recorder.stats()["total"] == 0
+            finally:
+                bench_recorder.reset()
             cur = await db.execute("SELECT item_id FROM burst_members WHERE msg_id = 'm2'")
             assert (await cur.fetchone())["item_id"] == item1_id
             cur = await db.execute("SELECT msg_id FROM processed_messages WHERE msg_id = 'm3'")
@@ -792,6 +827,92 @@ class TestBurstPipelineEndToEnd:
             await registered_cb[0]([_msg("r1"), _msg("r2"), _msg("r3")])
         assert captured_sizes == [3]
 
+    async def test_poll_cycle_defers_active_debounce_bucket_members(self):
+        """历史同步须避让实时防抖桶中尚未关闭的成员，防拆散连发组。"""
+        from briefdesk.poll_cycle import run_poll_cycle
+        from briefdesk.sources_base import DrainableListenerMixin
+        from briefdesk.types import PollResult
+
+        class _FakeListener(DrainableListenerMixin):
+            def __init__(self) -> None:
+                self._batch_buffer = BatchBuffer(AsyncMock(), source="weflow")
+
+        listener = _FakeListener()
+        with patch.object(config, "realtime_burst_debounce_seconds", 25):
+            listener._batch_buffer.add(_msg("deb1", "头句", source="weflow", session_id="g_demo", ts=1000))
+
+            seen_history_ids: list[str] = []
+
+            async def spy_process(msgs, _client, batch_size=None, *, origin="unknown"):
+                seen_history_ids.extend(m.msg_id for m in msgs)
+                return True
+
+            class _FakeSource:
+                name = "weflow"
+                client = _pipeline_client("weflow")
+
+                def __init__(self) -> None:
+                    self.listener = listener
+
+                async def fetch_history(self, enabled, is_processed, *, window_start_by_session=None):
+                    return PollResult(
+                        messages=[
+                            _msg("old1", "更早历史消息", source="weflow", session_id="g_demo", ts=900),
+                            _msg("deb1", "头句", source="weflow", session_id="g_demo", ts=1000),
+                        ],
+                        sessions=[],
+                        contacts=[],
+                        session_count=1,
+                    )
+
+            try:
+                with (
+                    patch(
+                        "briefdesk.poll_cycle.get_enabled_sessions",
+                        new=AsyncMock(return_value=[{"source": "weflow", "session_id": "g_demo", "name": "群", "is_group": 1}]),
+                    ),
+                    patch(
+                        "briefdesk.poll_cycle._compute_session_windows",
+                        new=AsyncMock(return_value={"g_demo": 0}),
+                    ),
+                    patch("briefdesk.poll_cycle.bulk_upsert_contacts", new=AsyncMock()),
+                    patch("briefdesk.poll_cycle.upsert_sessions_from_infos", new=AsyncMock()),
+                    patch("briefdesk.poll_cycle.update_session_last_polls", new=AsyncMock()),
+                    patch("briefdesk.poll_cycle.process_all_batches", new=AsyncMock(side_effect=spy_process)),
+                ):
+                    await run_poll_cycle(_FakeSource())  # type: ignore[arg-type]
+            finally:
+                await listener._batch_buffer.flush()
+
+        assert seen_history_ids == ["old1"], "活跃防抖桶内的 deb1 不得被历史同步抢先拆散提交"
+
+    async def test_rag_core_item_map_propagates_non_missing_operational_error(self):
+        """非「无 burst_members 表」的 OperationalError（如库锁繁忙）必须上抛，不得误判无归属。"""
+        from briefdesk.plugins.rag.engine import (
+            _all_core_item_map,
+            _core_item_map_for_keys,
+        )
+
+        db = await aiosqlite.connect(":memory:")
+        try:
+            with (
+                patch(
+                    "briefdesk.plugins.rag.engine.fetch_all",
+                    new=AsyncMock(side_effect=aiosqlite.OperationalError("database is locked")),
+                ),
+                pytest.raises(aiosqlite.OperationalError, match="database is locked"),
+            ):
+                await _core_item_map_for_keys(db, [("weflow", "m1")])
+            with (
+                patch(
+                    "briefdesk.plugins.rag.engine.fetch_all",
+                    new=AsyncMock(side_effect=aiosqlite.OperationalError("database is locked")),
+                ),
+                pytest.raises(aiosqlite.OperationalError, match="database is locked"),
+            ):
+                await _all_core_item_map(db)
+        finally:
+            await db.close()
 
 class TestMergeRagRestartCascadeChain:
     """正/反向 Merge 成员归属转移、RAG 三入口与对账、重启图片短路与级联删除串联测试。"""

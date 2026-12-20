@@ -320,7 +320,9 @@ def _classify_case(
     # sender_id/session_id 等身份字段——缩小用例文件的 PII 面与训练导出面
     # 排除 enrich 后跳过 classify 的孤立短句，并把 expected 下标压缩对齐到
     # 实际送审消息列表，避免未送审短句混入用例成为伪负例。
-    skipped = batch.classify_skipped_indexes
+    # 同时排除提交前复查退让的部分交叠单元：它们未归档单条 enriched_messages，
+    # 若写入观察或用例会在导出回退 raw 占位符时把 OCR 标签错配给非 OCR 输入。
+    skipped = batch.classify_skipped_indexes | batch.overlap_partial_units
     units = batch.effective_units()
     orig_to_compact: dict[int, int] = {}
     messages: list[dict[str, Any]] = []
@@ -500,7 +502,10 @@ def _record_classify_observations(batch: BatchContext) -> None:
                 len(units),
             )
             continue
-        if observation.msg_index in batch.classify_skipped_indexes:
+        if (
+            observation.msg_index in batch.classify_skipped_indexes
+            or observation.msg_index in batch.overlap_partial_units
+        ):
             continue
         unit = units[observation.msg_index]
         msg = unit.classify_msg

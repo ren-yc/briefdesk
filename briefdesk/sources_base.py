@@ -482,6 +482,15 @@ class BatchBuffer:
             out.extend(bucket.messages)
         return out
 
+    def pending_msg_ids(self) -> set[str]:
+        """返回当前所有尚未关闭的防抖桶内消息 ID 集合（供历史同步避让未闭防抖组）。"""
+        ids: set[str] = set()
+        for bucket in self._buckets.values():
+            for msg in bucket.messages:
+                if msg.msg_id:
+                    ids.add(msg.msg_id)
+        return ids
+
     def add(self, msg: InternalMessage) -> None:
         debounce = float(config.realtime_burst_debounce_seconds)
         if debounce <= 0:
@@ -726,6 +735,9 @@ class DrainableListenerMixin:
         """复位 drain 任务引用（重启方 start() 开头调用，义务见类 docstring）。"""
         self._drain_task = None
 
+    def pending_debounce_msg_ids(self) -> set[str]:
+        """暴露当前活跃防抖桶内尚未刷出的消息 ID，供 poll_cycle 避让未关闭的连发组。"""
+        return self._batch_buffer.pending_msg_ids()
     async def _final_drain(self) -> None:
         try:
             await self._batch_buffer.flush()

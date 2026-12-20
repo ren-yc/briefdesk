@@ -213,10 +213,22 @@ def _resolve_redirect(item_id: str, redirects: dict[str, str]) -> str:
     return cur
 
 
+def _is_missing_burst_members_table(exc: aiosqlite.OperationalError) -> bool:
+    """仅放行「旧库无 burst_members 表」的 OperationalError，其余锁/IO 故障必须上抛。"""
+    msg = str(exc).lower()
+    return "no such table" in msg and "burst_members" in msg
+
+
 async def _core_item_map_for_keys(
     core: aiosqlite.Connection, keys: list[tuple[str, str]]
 ) -> dict[tuple[str, str], str]:
-    """从核心库 items 与 burst_members 批量查询权威 (source, msg_id) → item_id。"""
+    """从核心库 items 与 burst_members 批量查询权威 (source, msg_id) → item_id。
+
+    采用候选键驱动的 `WITH candidate_keys ... JOIN`（与 `_backfill_bodies` 同结构），
+    确保 SQLite 走 `(source, msg_id)` / `(source, source_msg_id)` 复合索引而非全表扫描；
+    仅在旧库缺 `burst_members` 表时兼容回退，其余 OperationalError（如锁繁忙/IO 故障）
+    直接上抛，防止把暂时不可读误当「无卡片归属」清空已有引用。
+    """
     unique_keys = list(dict.fromkeys((s, m) for s, m in keys if s and m))
     if not unique_keys:
         return {}
@@ -228,18 +240,24 @@ async def _core_item_map_for_keys(
         try:
             bm_rows = await fetch_all(
                 core,
-                "SELECT source, msg_id, item_id FROM burst_members "
-                f"WHERE item_id <> '' AND (source, msg_id) IN (VALUES {placeholders})",
+                f"WITH candidate_keys(source,msg_id) AS (VALUES {placeholders}) "
+                "SELECT bm.source, bm.msg_id, bm.item_id "
+                "FROM candidate_keys k JOIN burst_members bm "
+                "ON bm.source = k.source AND bm.msg_id = k.msg_id "
+                "WHERE bm.item_id <> ''",
                 flat,
             )
             for row in bm_rows:
                 mapping[(str(row["source"]), str(row["msg_id"]))] = str(row["item_id"])
-        except aiosqlite.OperationalError:
-            pass
+        except aiosqlite.OperationalError as exc:
+            if not _is_missing_burst_members_table(exc):
+                raise
         item_rows = await fetch_all(
             core,
-            "SELECT source, source_msg_id, id FROM items "
-            f"WHERE (source, source_msg_id) IN (VALUES {placeholders})",
+            f"WITH candidate_keys(source,msg_id) AS (VALUES {placeholders}) "
+            "SELECT i.source, i.source_msg_id, i.id "
+            "FROM candidate_keys k JOIN items i "
+            "ON i.source = k.source AND i.source_msg_id = k.msg_id",
             flat,
         )
         for row in item_rows:
@@ -258,8 +276,9 @@ async def _all_core_item_map(
             "SELECT source, msg_id, item_id FROM burst_members WHERE item_id <> ''",
         ):
             mapping[(str(row["source"]), str(row["msg_id"]))] = str(row["item_id"])
-    except aiosqlite.OperationalError:
-        pass
+    except aiosqlite.OperationalError as exc:
+        if not _is_missing_burst_members_table(exc):
+            raise
     for row in await fetch_all(
         core,
         "SELECT source, source_msg_id, id FROM items WHERE source_msg_id <> ''",

@@ -320,7 +320,10 @@ async def test_backfill_pages_keys_before_budget_and_reads_only_candidate_bodies
     async def checked_fetch(connection, sql, parameters=()):
         if "FROM sessions" in sql:
             return await fetch(connection, sql, parameters)
-        if "FROM burst_members" in sql or "FROM items" in sql:
+        if (
+            "r.content AS raw_content" not in sql
+            and ("JOIN burst_members" in sql or "JOIN items i" in sql)
+        ):
             return await fetch(connection, sql, parameters)
         if connection is memory_db:
             assert not engine.storage.lock.locked()

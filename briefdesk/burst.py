@@ -107,12 +107,11 @@ def _make_unit(
     reply_to_msg_id = ""
     reply_quote = ""
     for m in member_msgs:
-        if not reply_to_msg_id and m.reply_to_msg_id:
+        # 引用 ID 与引用摘录成对取自同一成员，避免跨成员混拼 A 的 ID 与 B 的摘录
+        if m.reply_to_msg_id or m.reply_quote:
             reply_to_msg_id = m.reply_to_msg_id
-            if m.reply_quote:
-                reply_quote = m.reply_quote
-        elif not reply_quote and m.reply_quote:
             reply_quote = m.reply_quote
+            break
 
     classify_msg = InternalMessage(
         msg_id=head.msg_id,
