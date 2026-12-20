@@ -174,16 +174,30 @@ def derived_case_id_is_safe(value: object) -> bool:
     return _LONG_DIGIT_RUN_RE.search(value) is None
 
 
+_MANUAL_WORD_SEG_RE = re.compile(
+    r"^(?:[a-z]{1,16}[0-9]{0,4}|[A-Z][a-z]{0,15}[0-9]{0,4}|[A-Z]{2,8}[0-9]{0,4}|[0-9]{1,8})$"
+)
+_HEX_ONLY_RE = re.compile(r"^[0-9a-fA-F]+$")
+_CONSONANT_CLUSTER_RE = re.compile(r"[bcdfghjklmnpqrstvwxz]{5,}")
+
+
 def _manual_id_has_high_entropy(value: str) -> bool:
     """手写 ID 高熵判定：放行自然英文短语 ID，拦截随机密钥及分段绕过形态。
 
     自然英文短语型手写 ID（如 `classify-multi-sender-burst-case-01`）由短词以
-    `-`/`_`/`.` 连接而成，去分隔符后香农熵通常 < 4.1；而随机 URL-safe 密钥
-    （即便用 `-`/`_` 切成多段）或大小写+数字混排高熵段会命中本规则。
+    `-`/`_`/`.` 连接而成，每段符合词形且去分隔符后香农熵通常 < 4.1；而随机
+    十六进制/base32/URL-safe 密钥（即便用 `-`/`_` 切成多段）会命中本规则。
     """
     if not any(sep in value for sep in "-_."):
-        return _is_high_entropy(value)
+        if _is_high_entropy(value):
+            return True
+        return (
+            len(value) >= 16
+            and _HEX_ONLY_RE.fullmatch(value) is not None
+            and _shannon_entropy(value) >= 3.0
+        )
     segs = [seg for seg in re.split(r"[-_.]+", value) if seg]
+    compact = "".join(segs)
     for seg in segs:
         if len(seg) >= 24 and _shannon_entropy(seg) >= _HIGH_ENTROPY_MIN_BITS:
             return True
@@ -198,8 +212,34 @@ def _manual_id_has_high_entropy(value: str) -> bool:
             and _shannon_entropy(seg) >= _HIGH_ENTROPY_MIN_BITS
         ):
             return True
-    compact = "".join(segs)
-    return len(compact) >= 28 and _shannon_entropy(compact) >= 4.5
+        if (
+            len(seg) >= 12
+            and _HEX_ONLY_RE.fullmatch(seg) is not None
+            and _shannon_entropy(seg) >= 3.0
+        ):
+            return True
+    # 去分隔符后整体为纯十六进制长串（覆盖任意段长切分的 UUID / hex 密钥）
+    if (
+        len(compact) >= 16
+        and _HEX_ONLY_RE.fullmatch(compact) is not None
+        and _shannon_entropy(compact) >= 3.0
+    ):
+        return True
+    # 当整串可能触发高熵阈值（或去分隔符后 >=24 高熵）时，仅放行全部段都符合
+    # 自然词形且不含超长纯辅音随机簇的短语 ID，杜绝分段 hex/base32/随机串绕过白名单。
+    triggers_high_entropy = _is_high_entropy(value) or (
+        len(compact) >= 24 and _shannon_entropy(compact) >= _HIGH_ENTROPY_MIN_BITS
+    )
+    if triggers_high_entropy:
+        if _shannon_entropy(compact) >= 4.15:
+            return True
+        if not all(_MANUAL_WORD_SEG_RE.fullmatch(seg) is not None for seg in segs):
+            return True
+        for seg in segs:
+            alpha = "".join(ch for ch in seg.lower() if "a" <= ch <= "z")
+            if len(alpha) >= 5 and _CONSONANT_CLUSTER_RE.search(alpha) is not None:
+                return True
+    return False
 
 
 def manual_case_id_is_safe(value: object) -> bool:
