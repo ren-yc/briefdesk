@@ -115,11 +115,13 @@ _EXTRA_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("aws-access-key", re.compile(r"(?<![A-Za-z0-9])(AKIA[0-9A-Z]{16})(?![A-Za-z0-9])")),
     ("github-token", re.compile(r"(?<![A-Za-z0-9])(ghp_[A-Za-z0-9]{20,})")),
     ("slack-token", re.compile(r"(?<![A-Za-z0-9])(xox[baprs]-[A-Za-z0-9-]{10,})")),
-    ("openai-style-key", re.compile(r"(?<![A-Za-z0-9])(sk-[A-Za-z0-9_-]{16,})")),
+    # 与 briefdesk.masking._MASK_RE 保持一致，不附加前置非字母数字断言，
+    # 防止紧贴字母/中文前缀的密钥（如 `xsk-...`）绕过预掩并在后续昵称替换时被切碎。
+    ("openai-style-key", re.compile(r"(sk-[A-Za-z0-9_-]{16,})")),
     (
         "jwt-token",
         re.compile(
-            r"(?<![A-Za-z0-9])(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+)"
+            r"(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+)"
         ),
     ),
 )
@@ -128,9 +130,9 @@ _EXTRA_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 # `ghp_abc[PHONE]def`，此时上面的整 token 正则与高熵规则都匹配不到；只要最终
 # 记录里还出现这些前缀，就说明有残片漏出（前缀本身也是线索），按命中中止。
 _TOKEN_PREFIX_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:AKIA|ghp_|xox[baprs]-|sk-(?=[^\s]{12,})|eyJ[A-Za-z0-9_-]*\[)"
+    r"(?<![A-Za-z0-9])(?:AKIA|ghp_|xox[baprs]-)|sk-(?=[^\s]{12,})|eyJ[A-Za-z0-9_-]*\["
 )
-_SK_SECRET_RE = re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}")
+_SK_SECRET_RE = re.compile(r"sk-[A-Za-z0-9_-]{16,}")
 _PLACEHOLDER_SPLIT_RE = re.compile(
     "("
     + "|".join(re.escape(p) for p in sorted(MASK_PLACEHOLDERS, key=len, reverse=True))
@@ -173,18 +175,31 @@ def derived_case_id_is_safe(value: object) -> bool:
 
 
 def _manual_id_has_high_entropy(value: str) -> bool:
-    """手写 ID 高熵判定：仅拦截无分隔符超长随机串或单个 ≥24 字符高熵段。
+    """手写 ID 高熵判定：放行自然英文短语 ID，拦截随机密钥及分段绕过形态。
 
     自然英文短语型手写 ID（如 `classify-multi-sender-burst-case-01`）由短词以
-    `-`/`_`/`.` 连接而成，整串香农熵常在 3.8-4.2，直接对整串跑 `_is_high_entropy`
-    会误杀合法手写用例；按分隔符拆段后，只有嵌入长随机密钥/哈希的 ID 才会命中。
+    `-`/`_`/`.` 连接而成，去分隔符后香农熵通常 < 4.1；而随机 URL-safe 密钥
+    （即便用 `-`/`_` 切成多段）或大小写+数字混排高熵段会命中本规则。
     """
     if not any(sep in value for sep in "-_."):
         return _is_high_entropy(value)
-    for seg in re.split(r"[-_.]+", value):
+    segs = [seg for seg in re.split(r"[-_.]+", value) if seg]
+    for seg in segs:
         if len(seg) >= 24 and _shannon_entropy(seg) >= _HIGH_ENTROPY_MIN_BITS:
             return True
-    return False
+        has_lower = any("a" <= ch <= "z" for ch in seg)
+        has_upper = any("A" <= ch <= "Z" for ch in seg)
+        has_digit = any("0" <= ch <= "9" for ch in seg)
+        if (
+            has_lower
+            and has_upper
+            and has_digit
+            and len(seg) >= 12
+            and _shannon_entropy(seg) >= _HIGH_ENTROPY_MIN_BITS
+        ):
+            return True
+    compact = "".join(segs)
+    return len(compact) >= 28 and _shannon_entropy(compact) >= 4.5
 
 
 def manual_case_id_is_safe(value: object) -> bool:

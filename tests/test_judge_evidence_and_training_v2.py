@@ -1480,10 +1480,17 @@ class TestTrainingExportV2AndAntiLeakage:
         assert "恶意昵称" not in out
         assert "别名甲" in out
         assert "误替换乙" not in out
+        # 紧贴字母前缀的 sk- 密钥在昵称替换前即被整体脱敏，且残片兜底可拦截
+        attached_sk = "x" + "sk-" + "aB3dE6gH9jK2mN5pQ8rS"
+        attached_ctx = CaseSanitizeContext(text_replacements=(("aB3d", "路人甲"),))
+        attached_out = scrub_text_with_context(attached_sk, attached_ctx)
+        assert attached_out == "x[TOKEN]"
+        assert "路人甲" not in attached_out
         # _pii_kinds 拦截被切碎的 sk- 密钥残片
         from scripts.export_training_common import _pii_kinds
 
         assert "token-residue" in _pii_kinds("key is sk-路人甲1234567890abcdef")
+        assert "token-residue" in _pii_kinds("xsk-路人甲E6gH9jK2mN5pQ8rS")
 
         # 2) manual_case_id_is_safe 放行合法英文长手写 ID，拒绝密钥前缀与高熵随机串
         assert manual_case_id_is_safe("manual_classify_01") is True
@@ -1496,6 +1503,7 @@ class TestTrainingExportV2AndAntiLeakage:
         assert manual_case_id_is_safe("sk-" + "live" + "1234567890abcd") is False
         assert manual_case_id_is_safe("aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zC9fG2") is False
         assert manual_case_id_is_safe("prefix_aB3dE6gH9jK2mN5pQ8rS1tU4") is False
+        assert manual_case_id_is_safe("aB3dE6gH9jK2mN5pQ8rS-1tU4vW7xY0zC9fG2") is False
 
         # 3) load_cases 跳过 replay.candidates.json 不误报 bad_files
         cdir = tmp_path / "cases"
@@ -1619,6 +1627,39 @@ class TestTrainingExportV2AndAntiLeakage:
         )
         assert kept_corrupt == []
         assert stats_corrupt["corrupted_audit_rows"] == 1
+        # 合法 JSON 但结构损坏的 v2 审计行（如 digest=None）同样整份拒绝、不回退旧摘要
+        malformed_v2_audit = tmp_path / "malformed_v2_annotations.log"
+        malformed_v2_audit.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "digest_version": 2,
+                            "features": ["attach"],
+                            "case_features": {"att-rb-1": "attach"},
+                            "content_digests": {"att-rb-1": d_old},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "digest_version": 2,
+                            "features": ["attach"],
+                            "case_features": {"att-rb-1": "attach"},
+                            "content_digests": {"att-rb-1": None},
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        kept_m2, stats_m2 = eval_denom.acceptance_denominator_detailed(
+            [{**old_case, "feature": "attach"}],
+            audit_paths=[malformed_v2_audit],
+            verify_audit=True,
+        )
+        assert kept_m2 == []
+        assert stats_m2["corrupted_audit_rows"] == 1
         cases_dir = tmp_path / "mcases"
         cases_dir.mkdir()
         (cases_dir / "attach.json").write_text(

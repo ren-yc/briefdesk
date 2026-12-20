@@ -608,6 +608,49 @@ class TestReplayIsolationAndPipeline:
         assert captured_env["BRIEFDESK_SETTINGS_FILE"].startswith(
             captured_env["BRIEFDESK_REPLAY_ROOT"]
         )
+        assert "BRIEFDESK_BENCH_AI_PROFILE" in captured_env
+
+    async def test_replay_in_process_applies_bench_ai_profile_before_provider(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from briefdesk import ai_roles
+        from briefdesk.config import Settings
+        from briefdesk.plugins.benchmark import replay as replay_mod
+        from briefdesk.plugins.benchmark import runner as bench_runner
+        from briefdesk.plugins.benchmark import supervisor as bench_sup
+
+        ds = tmp_path / "empty_replay.json"
+        ds.write_text(json.dumps({"feature": "replay", "cases": []}), encoding="utf-8")
+        default_cfg = Settings.model_validate({})
+        monkeypatch.setattr(bench_sup, "config", default_cfg)
+        child_env = bench_sup._child_env()
+        # 模拟子进程从 _child_env() 的非密钥角色 env 重新构造 Settings：
+        # 应用档案前，显式环境变量会使未启用角色误漂移为 active=True。
+        child_cfg = Settings.model_validate(
+            {
+                "AI_JUDGE_MAX_CONCURRENCY": child_env["AI_JUDGE_MAX_CONCURRENCY"],
+                "AI_GEN_MAX_CONCURRENCY": child_env["AI_GEN_MAX_CONCURRENCY"],
+            }
+        )
+        assert ai_roles.resolve_role(child_cfg, "judge").active is True
+        assert ai_roles.resolve_role(child_cfg, "gen").active is True
+
+        monkeypatch.setattr(bench_runner, "config", child_cfg)
+        monkeypatch.setenv(
+            "BRIEFDESK_BENCH_AI_PROFILE", child_env["BRIEFDESK_BENCH_AI_PROFILE"]
+        )
+        applied_calls: list[str] = []
+        orig_apply = bench_runner._apply_ai_profile
+
+        def _tracked_apply() -> None:
+            applied_calls.append("applied")
+            orig_apply()
+
+        monkeypatch.setattr(replay_mod, "_apply_ai_profile", _tracked_apply)
+        await replay_mod.run_replay_dataset_in_process(ds, ai_provider="stub")
+        assert applied_calls == ["applied"]
+        assert ai_roles.resolve_role(child_cfg, "judge").active is False
+        assert ai_roles.resolve_role(child_cfg, "gen").active is False
 
     async def test_replay_clear_tables_propagates_sql_error(
         self, monkeypatch: pytest.MonkeyPatch

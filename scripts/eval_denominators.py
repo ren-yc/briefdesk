@@ -200,7 +200,20 @@ def load_audit_digests(
             case_features = entry.get("case_features")
             features_list = entry.get("features")
             content_digests = entry.get("content_digests")
-            if not isinstance(content_digests, dict):
+            if (
+                not isinstance(content_digests, dict)
+                or not content_digests
+                or (case_features is not None and not isinstance(case_features, dict))
+                or (
+                    features_list is not None
+                    and (
+                        not isinstance(features_list, list)
+                        or not all(isinstance(f, str) for f in features_list)
+                    )
+                )
+            ):
+                corrupted_rows += 1
+                file_corrupted = True
                 continue
             fallback_feat = (
                 features_list[0]
@@ -210,15 +223,25 @@ def load_audit_digests(
                 else ""
             )
             for cid, digest in content_digests.items():
-                if not isinstance(cid, str) or not isinstance(digest, str) or not digest:
-                    continue
+                if (
+                    not isinstance(cid, str)
+                    or not cid.strip()
+                    or not isinstance(digest, str)
+                    or not digest.strip()
+                ):
+                    corrupted_rows += 1
+                    file_corrupted = True
+                    break
                 feat = (
                     case_features.get(cid)
                     if isinstance(case_features, dict)
                     else fallback_feat
                 )
-                if isinstance(feat, str) and feat:
-                    latest_in_file[(feat, cid)] = digest
+                if not isinstance(feat, str) or not feat.strip():
+                    corrupted_rows += 1
+                    file_corrupted = True
+                    break
+                latest_in_file[(feat, cid)] = digest
         if not file_corrupted:
             for key, digest in latest_in_file.items():
                 digests.setdefault(key, set()).add(digest)

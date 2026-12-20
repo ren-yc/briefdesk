@@ -44,7 +44,7 @@ from briefdesk.plugin.base import PluginContext
 from briefdesk.plugins._common.short_filter import should_drop_text_noise
 from briefdesk.plugins.benchmark.metrics import ReplayCaseEval, aggregate_replay
 from briefdesk.plugins.benchmark.providers import prepare_scratch
-from briefdesk.plugins.benchmark.runner import _StubProvider
+from briefdesk.plugins.benchmark.runner import _apply_ai_profile, _StubProvider
 from briefdesk.plugins.benchmark.schema import (
     DatasetError,
     ReplayDatasetFile,
@@ -330,6 +330,9 @@ async def run_replay_dataset_in_process(
     ai_provider: str = "real",
 ) -> dict[str, Any]:
     """在已隔离的 worker 进程内执行整个 replay 数据集（单 DB 生命周期，例间清表）。"""
+    # 与 runner._run 同口径：先应用父进程经 BRIEFDESK_BENCH_AI_PROFILE 下传的角色档案，
+    # 防止仅靠非密钥 env 显式化默认并发值导致未启用的 judge/gen 角色漂移为 active=True。
+    _apply_ai_profile()
     dataset = load_replay_dataset_file(dataset_path)
     cases = parse_replay_cases(dataset)
     if ai_provider == "stub":
