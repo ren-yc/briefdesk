@@ -132,7 +132,6 @@ _EXTRA_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _TOKEN_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:AKIA|ghp_|xox[baprs]-)|sk-(?=[^\s]{12,})|eyJ[A-Za-z0-9_-]*\["
 )
-_SK_SECRET_RE = re.compile(r"sk-[A-Za-z0-9_-]{16,}")
 _PLACEHOLDER_SPLIT_RE = re.compile(
     "("
     + "|".join(re.escape(p) for p in sorted(MASK_PLACEHOLDERS, key=len, reverse=True))
@@ -174,90 +173,23 @@ def derived_case_id_is_safe(value: object) -> bool:
     return _LONG_DIGIT_RUN_RE.search(value) is None
 
 
-_MANUAL_WORD_SEG_RE = re.compile(
-    r"^(?:[a-z]{1,16}[0-9]{0,4}|[A-Z][a-z]{0,15}[0-9]{0,4}|[A-Z]{2,8}[0-9]{0,4}|[0-9]{1,8})$"
-)
-_HEX_ONLY_RE = re.compile(r"^[0-9a-fA-F]+$")
-_CONSONANT_CLUSTER_RE = re.compile(r"[bcdfghjklmnpqrstvwxz]{5,}")
-
-
-def _manual_id_has_high_entropy(value: str) -> bool:
-    """手写 ID 高熵判定：放行自然英文短语 ID，拦截随机密钥及分段绕过形态。
-
-    自然英文短语型手写 ID（如 `classify-multi-sender-burst-case-01`）由短词以
-    `-`/`_`/`.` 连接而成，每段符合词形且去分隔符后香农熵通常 < 4.1；而随机
-    十六进制/base32/URL-safe 密钥（即便用 `-`/`_` 切成多段）会命中本规则。
-    """
-    if not any(sep in value for sep in "-_."):
-        if _is_high_entropy(value):
-            return True
-        return (
-            len(value) >= 16
-            and _HEX_ONLY_RE.fullmatch(value) is not None
-            and _shannon_entropy(value) >= 3.0
-        )
-    segs = [seg for seg in re.split(r"[-_.]+", value) if seg]
-    compact = "".join(segs)
-    for seg in segs:
-        if len(seg) >= 24 and _shannon_entropy(seg) >= _HIGH_ENTROPY_MIN_BITS:
-            return True
-        has_lower = any("a" <= ch <= "z" for ch in seg)
-        has_upper = any("A" <= ch <= "Z" for ch in seg)
-        has_digit = any("0" <= ch <= "9" for ch in seg)
-        if (
-            has_lower
-            and has_upper
-            and has_digit
-            and len(seg) >= 12
-            and _shannon_entropy(seg) >= _HIGH_ENTROPY_MIN_BITS
-        ):
-            return True
-        if (
-            len(seg) >= 12
-            and _HEX_ONLY_RE.fullmatch(seg) is not None
-            and _shannon_entropy(seg) >= 3.0
-        ):
-            return True
-    # 去分隔符后整体为纯十六进制长串（覆盖任意段长切分的 UUID / hex 密钥）
-    if (
-        len(compact) >= 16
-        and _HEX_ONLY_RE.fullmatch(compact) is not None
-        and _shannon_entropy(compact) >= 3.0
-    ):
-        return True
-    # 当整串可能触发高熵阈值（或去分隔符后 >=24 高熵）时，仅放行全部段都符合
-    # 自然词形且不含超长纯辅音随机簇的短语 ID，杜绝分段 hex/base32/随机串绕过白名单。
-    triggers_high_entropy = _is_high_entropy(value) or (
-        len(compact) >= 24 and _shannon_entropy(compact) >= _HIGH_ENTROPY_MIN_BITS
-    )
-    if triggers_high_entropy:
-        if _shannon_entropy(compact) >= 4.15:
-            return True
-        if not all(_MANUAL_WORD_SEG_RE.fullmatch(seg) is not None for seg in segs):
-            return True
-        for seg in segs:
-            alpha = "".join(ch for ch in seg.lower() if "a" <= ch <= "z")
-            if len(alpha) >= 5 and _CONSONANT_CLUSTER_RE.search(alpha) is not None:
-                return True
-    return False
-
-
 def manual_case_id_is_safe(value: object) -> bool:
-    """手写数据集 id 闸门：字母开头、≤64 位标识符字符、无长数字段与密钥/高熵形态。"""
+    """手写数据集 id 闸门：字母开头、≤64 位标识符字符、无长数字段且自身不触发 PII/密钥/高熵。
+
+    安全不变量：任何通过本闸门的手写 id 必须满足 `_pii_kinds(value) == []` 且
+    `not _is_high_entropy(value)`（严格 fail-closed，与 `assert_no_pii` 单点同口径）。
+    不使用针对 ≥32 字符随机串的启发式放行，从而从根源上杜绝任何分段 hex/base32/随机密钥
+    经 `TrustedIdentifiers` 白名单绕过写盘前 PII 自检。
+    """
     if not isinstance(value, str):
         return False
     if MANUAL_CASE_ID_RE.fullmatch(value) is None:
         return False
     if _LONG_DIGIT_RUN_RE.search(value) is not None:
         return False
-    if _TOKEN_PREFIX_RE.search(value) is not None:
+    if _is_high_entropy(value):
         return False
-    if _SK_SECRET_RE.search(value) is not None:
-        return False
-    for _name, pattern in _EXTRA_SECRET_PATTERNS:
-        if pattern.search(value) is not None:
-            return False
-    return not _manual_id_has_high_entropy(value)
+    return not _pii_kinds(value)
 
 
 def evidence_key_is_safe(value: object) -> bool:

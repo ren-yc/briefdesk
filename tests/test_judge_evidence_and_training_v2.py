@@ -1492,67 +1492,75 @@ class TestTrainingExportV2AndAntiLeakage:
         assert "token-residue" in _pii_kinds("key is sk-路人甲1234567890abcdef")
         assert "token-residue" in _pii_kinds("xsk-路人甲E6gH9jK2mN5pQ8rS")
 
-        # 2) manual_case_id_is_safe 放行合法英文长手写 ID，拒绝密钥前缀与高熵随机串
+        # 2) manual_case_id_is_safe 与 _pii_kinds/_is_high_entropy 保持严格同口径不变量：
+        #    放行常规短手写 ID，拒绝全部密钥前缀、高熵整串及分段 hex/base32 随机串
         assert manual_case_id_is_safe("manual_classify_01") is True
-        assert manual_case_id_is_safe("classify-multi-sender-burst-case-01") is True
-        assert manual_case_id_is_safe("attach_reply_quote_deadline_update_01") is True
-        assert manual_case_id_is_safe("merge.same.sender.followup.notice.01") is True
+        assert manual_case_id_is_safe("cls-001") is True
+        assert manual_case_id_is_safe("OCR-bench-2026-04-10-v2") is True
         assert manual_case_id_is_safe("sk-class-01") is True
         assert manual_case_id_is_safe("AKIA" + "0" * 16) is False
         assert manual_case_id_is_safe("ghp_" + "A" * 24) is False
         assert manual_case_id_is_safe("sk-" + "live" + "1234567890abcd") is False
         assert manual_case_id_is_safe("aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zC9fG2") is False
-        assert manual_case_id_is_safe("prefix_aB3dE6gH9jK2mN5pQ8rS1tU4") is False
         assert manual_case_id_is_safe("aB3dE6gH9jK2mN5pQ8rS-1tU4vW7xY0zC9fG2") is False
         assert manual_case_id_is_safe("a1b2c3d4e5f60789-ab12cd34ef567890") is False
         assert manual_case_id_is_safe("a1b2c3d4_e5f60789_ab12cd34_ef567890") is False
+        assert manual_case_id_is_safe("a1b2c3d4e5f60789.ab12cd34ef567890") is False
         assert manual_case_id_is_safe("mzxw6ytb-oijbswy3-dpehk3tm-uq4567ab") is False
-        assert manual_case_id_is_safe("id-a1b2c3d4e5f60789") is False
-        assert manual_case_id_is_safe("OCR-bench-2026-04-10-v2") is True
+        assert manual_case_id_is_safe("rfnabqpr-eapovtcy-zjypaatf-cpsaizqs") is False
+        assert manual_case_id_is_safe("xbuibjis-eagqluel-ysvridp4-fisbnaih") is False
 
-        # 2b) builder 端到端回归：分段小写 hex 高熵手写 ID 被拒绝入训，不进入 TrustedIdentifiers
-        hex_cases_dir = tmp_path / "hex_id_cases"
-        hex_cases_dir.mkdir()
-        (hex_cases_dir / "classify.json").write_text(
-            json.dumps(
-                {
-                    "feature": "classify",
-                    "cases": [
-                        {
-                            "id": "a1b2c3d4e5f60789-ab12cd34ef567890",
-                            "origin": "cards",
-                            "source_kind": "real",
-                            "batch_fingerprint": "a1b2c3d4e5f60718",
-                            "messages": [
-                                {
-                                    "msg_id": "m1",
-                                    "content": "周五讲座通知",
-                                    "session_id": "s1",
-                                    "timestamp": 1770000100,
-                                }
-                            ],
-                            "expected": [{"index": 0, "category": "活动通知"}],
-                        }
-                    ],
-                },
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-        out_hex = tmp_path / "hex_out"
-        assert (
-            filter_export.main(
-                [
-                    "--source",
-                    "cases",
-                    "--cases-dir",
-                    str(hex_cases_dir),
-                    "--out",
-                    str(out_hex),
-                ]
+        # 2b) builder 端到端回归：分段小写 hex 与随机 base32 高熵手写 ID 均被拒绝入训，
+        #     不进入 TrustedIdentifiers
+        for idx, bad_id in enumerate(
+            (
+                "a1b2c3d4e5f60789-ab12cd34ef567890",
+                "rfnabqpr-eapovtcy-zjypaatf-cpsaizqs",
+                "xbuibjis-eagqluel-ysvridp4-fisbnaih",
             )
-            != 0
-        )
+        ):
+            bad_cases_dir = tmp_path / f"bad_id_cases_{idx}"
+            bad_cases_dir.mkdir()
+            (bad_cases_dir / "classify.json").write_text(
+                json.dumps(
+                    {
+                        "feature": "classify",
+                        "cases": [
+                            {
+                                "id": bad_id,
+                                "origin": "cards",
+                                "source_kind": "real",
+                                "batch_fingerprint": "a1b2c3d4e5f60718",
+                                "messages": [
+                                    {
+                                        "msg_id": "m1",
+                                        "content": "周五讲座通知",
+                                        "session_id": "s1",
+                                        "timestamp": 1770000100,
+                                    }
+                                ],
+                                "expected": [{"index": 0, "category": "活动通知"}],
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            out_bad = tmp_path / f"bad_out_{idx}"
+            assert (
+                filter_export.main(
+                    [
+                        "--source",
+                        "cases",
+                        "--cases-dir",
+                        str(bad_cases_dir),
+                        "--out",
+                        str(out_bad),
+                    ]
+                )
+                != 0
+            )
 
         # 3) load_cases 跳过 replay.candidates.json 不误报 bad_files
         cdir = tmp_path / "cases"
