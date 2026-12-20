@@ -1,0 +1,512 @@
+"""五功能 attach 三层评测、历史 4-feature 报告兼容与独立隔离 replay 回归测试。"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+from briefdesk import db as core_db
+from briefdesk.config import config
+from briefdesk.plugins.benchmark import cli as bench_cli
+from briefdesk.plugins.benchmark import engine as bench_engine
+from briefdesk.plugins.benchmark import html_report, report
+from briefdesk.plugins.benchmark import store as bench_store
+from briefdesk.plugins.benchmark.metrics import AttachCaseEval, aggregate_attach
+from briefdesk.plugins.benchmark.schema import (
+    FEATURES,
+    KNOWN_CLASSIFY_MODES,
+    AttachCase,
+    ClassifyCase,
+    DatasetError,
+    ReplaySessionCase,
+    canonical_case_digest,
+    load_dataset_file,
+    parse_cases,
+)
+
+
+class TestFiveFeatureSchemaAndGate:
+    def test_features_and_modes_and_source_kind_default(self) -> None:
+        assert FEATURES == ("classify", "dedup", "merge", "attach", "title")
+        assert {"standalone", "burst", "ctx_rescue", "ctx_distractor"}.issubset(
+            KNOWN_CLASSIFY_MODES
+        )
+        # 历史数据缺 source_kind 时绝不缺省视为 real
+        c = ClassifyCase.model_validate(
+            {
+                "id": "c1",
+                "messages": [{"msg_id": "m1", "content": "活动通知"}],
+                "expected": [],
+            }
+        )
+        assert c.source_kind == "unknown"
+        with pytest.raises(ValidationError):
+            ClassifyCase.model_validate(
+                {
+                    "id": "c2",
+                    "source_kind": "fabricated",
+                    "messages": [{"msg_id": "m1", "content": "活动通知"}],
+                }
+            )
+
+    def test_classify_context_changes_stable_case_id(self) -> None:
+        msgs = [{"msg_id": "m1", "content": "周五前去二食堂扫表"}]
+        id_no_ctx = bench_store.stable_case_id(
+            "classify", bench_store.classify_case_identity(msgs)
+        )
+        id_legacy = bench_store.stable_case_id("classify", ["m1"])
+        assert id_no_ctx == id_legacy
+
+        id_ctx_a = bench_store.stable_case_id(
+            "classify",
+            bench_store.classify_case_identity(
+                msgs, [{"msg_id": "ctx-1", "content": "请问素拓表怎么交"}]
+            ),
+        )
+        id_ctx_b = bench_store.stable_case_id(
+            "classify",
+            bench_store.classify_case_identity(
+                msgs, [{"msg_id": "ctx-2", "content": "另一个前文"}]
+            ),
+        )
+        assert id_ctx_a != id_no_ctx
+        assert id_ctx_a != id_ctx_b
+
+    def test_attach_case_invariants_reject_invalid(self) -> None:
+        base = {
+            "id": "a1",
+            "head": {
+                "msg_id": "h1",
+                "content": "团购",
+                "source": "weflow",
+                "session_id": "s1",
+                "timestamp": 200,
+            },
+            "candidate": {
+                "msg_id": "c1",
+                "content": "补充价格",
+                "source": "weflow",
+                "session_id": "s1",
+                "timestamp": 260,
+            },
+            "expected": {"attach": True},
+        }
+        assert AttachCase.model_validate(base).id == "a1"
+
+        # 不同源拒绝
+        bad_src = json.loads(json.dumps(base))
+        bad_src["candidate"]["source"] = "qqflow"
+        with pytest.raises(ValidationError):
+            AttachCase.model_validate(bad_src)
+
+        # 不同会话拒绝
+        bad_sid = json.loads(json.dumps(base))
+        bad_sid["candidate"]["session_id"] = "s2"
+        with pytest.raises(ValidationError):
+            AttachCase.model_validate(bad_sid)
+
+        # 时序倒挂拒绝
+        bad_ts = json.loads(json.dumps(base))
+        bad_ts["candidate"]["timestamp"] = 100
+        with pytest.raises(ValidationError):
+            AttachCase.model_validate(bad_ts)
+
+        # 矛盾 is_reply_to_head 拒绝
+        bad_reply = json.loads(json.dumps(base))
+        bad_reply["is_reply_to_head"] = True
+        bad_reply["candidate"]["reply_to_msg_id"] = "other-msg"
+        with pytest.raises(ValidationError):
+            AttachCase.model_validate(bad_reply)
+
+        # candidate_pool 同键冲突拒绝
+        bad_pool = json.loads(json.dumps(base))
+        bad_pool["candidate_pool"] = [
+            {"msg_id": "h1", "content": "完全不同的另一张卡", "source": "weflow"}
+        ]
+        with pytest.raises(ValidationError):
+            AttachCase.model_validate(bad_pool)
+
+    def test_attach_example_dataset_validates(self) -> None:
+        ds_path = bench_store.PACKAGE_CASES_DIR / "attach.example.json"
+        ds = load_dataset_file(ds_path)
+        cases = parse_cases(ds)
+        assert len(cases) == 4
+        assert all(c.source_kind == "synthetic" for c in cases)
+        assert all(c.origin == "synthetic" for c in cases)
+
+    async def test_export_fromweb_does_not_launder_source_kind(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(bench_store, "user_cases_dir", lambda: tmp_path)
+        # 未传 source_kind 时：保留原值（缺省 unknown），绝不洗白成 real
+        syn_case = {
+            "id": "att-syn",
+            "source_kind": "synthetic",
+            "head": {"msg_id": "h1", "content": "头"},
+            "candidate": {"msg_id": "c1", "content": "补"},
+            "expected": {"attach": True},
+        }
+        unk_case = {
+            "id": "att-unk",
+            "head": {"msg_id": "h2", "content": "头2"},
+            "candidate": {"msg_id": "c2", "content": "补2"},
+            "expected": {"attach": False},
+        }
+        out = await bench_store.export_fromweb("attach", [syn_case, unk_case])
+        saved = json.loads(out.read_text(encoding="utf-8"))["cases"]
+        by_id = {c["id"]: c for c in saved}
+        assert by_id["att-syn"]["source_kind"] == "synthetic"
+        assert by_id["att-unk"]["source_kind"] == "unknown"
+
+
+class TestAttachThreeLayerMetricsAndCompat:
+    async def test_attach_layer1_no_pool_patching_and_layer3_old_time_preserved(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1) 正例头卡缺失于 candidate_pool → 严禁自动补池，必须记检索 miss
+        async def always_true(*_args: Any, **_kwargs: Any) -> bool:
+            return True
+
+        monkeypatch.setattr(bench_engine, "judge_attach", always_true)
+        miss_case = AttachCase.model_validate(
+            {
+                "id": "att-miss",
+                "head": {
+                    "msg_id": "h-real",
+                    "content": "4月10日摄影社招新",
+                    "source": "bench",
+                    "session_id": "s1",
+                    "timestamp": "2026-04-01 10:00",
+                    "start": "2026-04-10",
+                },
+                "candidate": {
+                    "msg_id": "c1",
+                    "content": "补充4月15日截止",
+                    "source": "bench",
+                    "session_id": "s1",
+                    "timestamp": "2026-04-01 10:20",
+                },
+                "candidate_pool": [
+                    {
+                        "msg_id": "h-other",
+                        "content": "别的通知",
+                        "source": "bench",
+                        "session_id": "s1",
+                        "timestamp": "2026-04-01 09:00",
+                    }
+                ],
+                "expected": {
+                    "attach": True,
+                    "expected_candidate_recalled": True,
+                    "expected_append_quote": "4月15日截止",
+                    "expected_times": [
+                        {"type": "start", "time": "2026-04-10"},  # 头卡旧时间保留
+                        {"type": "start", "time": "2026-04-15"},  # rules_zh.parse 补齐
+                    ],
+                },
+            }
+        )
+        ev_miss = await bench_engine._run_attach(miss_case)
+        assert ev_miss.error is None
+        assert ev_miss.retrieval_positive_tested is True
+        assert ev_miss.retrieval_positive_hit is False  # 绝不自动修补缺失头卡
+        assert ev_miss.retrieval_decision_tested is True
+        assert ev_miss.retrieval_decision_hit is False
+        assert ev_miss.writeback_tested is True
+        assert ev_miss.writeback_ok is True
+
+        # 2) 负向正确不召回仅影响 decision_accuracy，不抬高 positive_recall
+        neg_pool_case = AttachCase.model_validate(
+            {
+                "id": "att-neg",
+                "head": {
+                    "msg_id": "h-neg",
+                    "content": "二手书",
+                    "source": "bench",
+                    "session_id": "s1",
+                    "timestamp": "2026-04-01 10:00",
+                },
+                "candidate": {
+                    "msg_id": "c-neg",
+                    "content": "今天天气真好",
+                    "source": "bench",
+                    "session_id": "s1",
+                    "timestamp": "2026-04-01 12:00",
+                },
+                "candidate_pool": [
+                    {
+                        "msg_id": "h-other-2",
+                        "content": "完全无关",
+                        "source": "bench",
+                        "session_id": "s1",
+                        "timestamp": "2026-04-01 09:00",
+                    }
+                ],
+                "expected": {"attach": False, "expected_candidate_recalled": False},
+            }
+        )
+        ev_neg = await bench_engine._run_attach(neg_pool_case)
+        assert ev_neg.retrieval_positive_tested is False
+        assert ev_neg.retrieval_decision_tested is True
+        assert ev_neg.retrieval_decision_hit is True
+
+        agg = aggregate_attach([ev_miss, ev_neg])
+        assert agg["retrieval_positive_recall"] == 0.0
+        assert agg["retrieval_decision_accuracy"] == 0.5
+        assert agg["writeback_accuracy"] == 1.0
+
+    async def test_attach_unknown_judge_recorded_as_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def returns_none(*_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        monkeypatch.setattr(bench_engine, "judge_attach", returns_none)
+        case = AttachCase.model_validate(
+            {
+                "id": "att-err",
+                "head": {"msg_id": "h1", "content": "头卡"},
+                "candidate": {"msg_id": "c1", "content": "后续"},
+                "expected": {"attach": True},
+            }
+        )
+        ev = await bench_engine._run_attach(case)
+        assert ev.error is not None
+        agg = aggregate_attach([ev])
+        assert agg["error_cases"] == 1
+        assert agg["tp"] == 0 and agg["fn"] == 0
+
+    def test_legacy_4_feature_report_renders_without_regression(self) -> None:
+        legacy_payload = {
+            "run_id": "legacy-4f",
+            "generated_at": "2026-04-01T10:00:00Z",
+            "model": "demo",
+            "concurrency": 1,
+            "elapsed_sec": 1.2,
+            "features": {
+                "dedup": {
+                    "dataset": "cases/dedup.example.json",
+                    "elapsed_sec": 0.6,
+                    "summary": {
+                        "cases": 2,
+                        "error_cases": 0,
+                        "accuracy": 1.0,
+                        "precision": 1.0,
+                        "recall": 1.0,
+                        "f1": 1.0,
+                        "tp": 1,
+                        "fp": 0,
+                        "tn": 1,
+                        "fn": 0,
+                    },
+                    "cases": [
+                        {"case_id": "d1", "predicted": True, "expected": True}
+                    ],
+                }
+            },
+        }
+        html_out = html_report.build_html_report(legacy_payload)
+        assert "去重" in html_out
+        assert "附着" not in html_out
+        # 新增 attach 报告同样可正常渲染
+        attach_eval = AttachCaseEval(
+            case_id="a1",
+            predicted=True,
+            expected=True,
+            retrieval_positive_tested=True,
+            retrieval_positive_hit=True,
+            retrieval_decision_tested=True,
+            retrieval_decision_hit=True,
+            writeback_tested=True,
+            writeback_ok=True,
+        )
+        lines = report.render_feature_block(
+            "attach", [attach_eval], aggregate_attach([attach_eval]), elapsed_sec=0.2
+        )
+        text = "\n".join(lines)
+        assert "附着" in text
+        assert "候选正例召回率" in text
+        assert "写回正确率" in text
+
+
+class TestReplayIsolationAndPipeline:
+    def test_replay_schema_rejects_out_of_order_and_overlap(self) -> None:
+        with pytest.raises(ValidationError):
+            ReplaySessionCase.model_validate(
+                {
+                    "id": "rp-bad-order",
+                    "messages": [
+                        {"msg_id": "m1", "content": "晚", "timestamp": 200},
+                        {"msg_id": "m2", "content": "早", "timestamp": 100},
+                    ],
+                }
+            )
+        with pytest.raises(ValidationError):
+            ReplaySessionCase.model_validate(
+                {
+                    "id": "rp-bad-card",
+                    "messages": [{"msg_id": "m1", "content": "正文", "timestamp": 100}],
+                    "expected_cards": [
+                        {
+                            "category": "活动通知",
+                            "required_msg_ids": ["m1"],
+                            "forbidden_msg_ids": ["m1"],
+                        }
+                    ],
+                }
+            )
+
+    def test_replay_isolated_subprocess_with_live_prod_db_and_multi_source(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 模拟父进程已存在并写入生产库：replay 经独立子进程跑至少两条会话与混合 source，
+        # 绝不修改父进程生产库，且支持分类前同人连发聚合与噪声硬预滤
+        prod_db = tmp_path / "prod.sqlite"
+        conn = sqlite3.connect(prod_db)
+        conn.execute("CREATE TABLE sentinel (k TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO sentinel VALUES ('untouched')")
+        conn.commit()
+        conn.close()
+        before_bytes = prod_db.read_bytes()
+        monkeypatch.setattr(config, "db_path", str(prod_db))
+
+        replay_file = tmp_path / "replay.json"
+        replay_file.write_text(
+            json.dumps(
+                {
+                    "feature": "replay",
+                    "cases": [
+                        {
+                            "id": "rp-burst-and-noise",
+                            "origin": "manual",
+                            "source_kind": "synthetic",
+                            "messages": [
+                                {
+                                    "msg_id": "b1",
+                                    "content": "出校园二手台灯，护眼款九成新",
+                                    "sender_name": "张三",
+                                    "sender_id": "u1",
+                                    "session_id": "s-trade",
+                                    "group_name": "二手群",
+                                    "timestamp": 1770000100,
+                                    "source": "weflow",
+                                },
+                                {
+                                    "msg_id": "b2",
+                                    "content": "35元自提",
+                                    "sender_name": "张三",
+                                    "sender_id": "u1",
+                                    "session_id": "s-trade",
+                                    "group_name": "二手群",
+                                    "timestamp": 1770000110,
+                                    "source": "weflow",
+                                },
+                                {
+                                    "msg_id": "noise-hi",
+                                    "content": "收到",
+                                    "sender_name": "路人",
+                                    "sender_id": "u9",
+                                    "session_id": "s-trade",
+                                    "group_name": "二手群",
+                                    "timestamp": 1770000120,
+                                    "source": "weflow",
+                                },
+                            ],
+                            "expected_cards": [
+                                {
+                                    "category": "活动通知",  # stub 默认归第一启用类
+                                    "required_msg_ids": ["b1", "b2"],
+                                    "forbidden_msg_ids": ["noise-hi"],
+                                    "keywords": ["台灯", "35元"],
+                                }
+                            ],
+                            "expected_excluded_msg_ids": ["noise-hi"],
+                        },
+                        {
+                            "id": "rp-multi-source",
+                            "origin": "manual",
+                            "source_kind": "synthetic",
+                            "messages": [
+                                {
+                                    "msg_id": "wf-1",
+                                    "content": "摄影社周六下午三点招新面试，体育馆门口集合",
+                                    "sender_name": "甲",
+                                    "sender_id": "u10",
+                                    "session_id": "s-a",
+                                    "group_name": "群A",
+                                    "timestamp": 1770001000,
+                                    "source": "weflow",
+                                },
+                                {
+                                    "msg_id": "qq-1",
+                                    "content": "计算机学院周五晚七点讲座，主楼报告厅欢迎参加",
+                                    "sender_name": "乙",
+                                    "sender_id": "u20",
+                                    "session_id": "s-b",
+                                    "group_name": "群B",
+                                    "timestamp": 1770001010,
+                                    "source": "qqflow",
+                                },
+                            ],
+                            "expected_cards": [
+                                {
+                                    "category": "活动通知",
+                                    "required_msg_ids": ["wf-1"],
+                                },
+                                {
+                                    "category": "活动通知",
+                                    "required_msg_ids": ["qq-1"],
+                                },
+                            ],
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        out_dir = tmp_path / "reports"
+        rc = bench_cli.main(
+            [
+                "--replay",
+                str(replay_file),
+                "--ai-provider",
+                "stub",
+                "--out",
+                str(out_dir),
+            ]
+        )
+        assert rc == 0
+        reports = list(out_dir.glob("replay-*.json"))
+        assert len(reports) == 1
+        payload = json.loads(reports[0].read_text(encoding="utf-8"))
+        summary = payload["summary"]
+        assert summary["cases"] == 2
+        assert summary["error_cases"] == 0
+        assert summary["matched_cards"] == 3
+        assert summary["burst_integrity_rate"] == 1.0
+        assert summary["noise_leak_count"] == 0
+        # 父进程生产库字节与状态完全未受触碰
+        assert prod_db.read_bytes() == before_bytes
+        assert core_db._db_closed is False
+
+    def test_canonical_case_digest_strips_injected_metadata(self) -> None:
+        raw_case = {
+            "id": "att-d1",
+            "origin": "manual",
+            "source_kind": "real",
+            "head": {"msg_id": "h1", "content": "头"},
+            "candidate": {"msg_id": "c1", "content": "补"},
+            "expected": {"attach": True},
+        }
+        injected = {**raw_case, "_file": "attach.json", "feature": "attach"}
+        assert canonical_case_digest("attach", raw_case) == canonical_case_digest(
+            "attach", injected
+        )
+        with pytest.raises(DatasetError):
+            canonical_case_digest("unknown_feature", raw_case)

@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from briefdesk import attach_judge as ATTACH_ENGINE
 from briefdesk.plugins import dedup as dedup_pkg
 from briefdesk.plugins import merge as merge_pkg
 from briefdesk.plugins.benchmark.schema import card_fields
@@ -42,6 +43,8 @@ def _write_cases(cases_dir: Path) -> None:
         "cases": [
             {
                 "id": _dedup_id("item-1", "query-1"),
+                "origin": "cards",
+                "source_kind": "real",
                 "batch_fingerprint": "a1b2c3d4e5f60718",
                 "items": [
                     {
@@ -55,6 +58,8 @@ def _write_cases(cases_dir: Path) -> None:
             },
             {
                 "id": _dedup_id("item-2", "query-2"),
+                "origin": "cards",
+                "source_kind": "real",
                 "batch_fingerprint": "a1b2c3d4e5f60718",
                 "items": [{"msg_id": "item-2", "content": "出二手自行车"}],
                 "query": {"msg_id": "query-2", "content": "收考研数学书"},
@@ -67,6 +72,8 @@ def _write_cases(cases_dir: Path) -> None:
         "cases": [
             {
                 "id": _merge_id("h1", "t1"),
+                "origin": "cards",
+                "source_kind": "real",
                 "batch_fingerprint": "a1b2c3d4e5f60718",
                 "head": {"msg_id": "h1", "content": "塔卡沙a6方格团购", "title": "团购"},
                 "tail": {"msg_id": "t1", "content": "5本45元，运费aa", "title": "补充"},
@@ -130,7 +137,21 @@ class TestPromptSingleSource:
         )
         assert merge_user == (
             "卡片A（先出现）：\n标题：标题A\n内容：描述A\n\n"
-            "卡片B（后出现）：\n标题：标题B\n内容：描述B"
+            "卡片B（后出现）：\n标题：标题B\n内容：描述B\n\n"
+            "关联线索：发送者=未知；时间差=未知"
+        )
+        attach_user = ATTACH_ENGINE._build_attach_user_message(
+            "头卡标题",
+            "头卡描述",
+            "后续补充",
+            same_sender=True,
+            delta_seconds=300,
+            is_reply_to_head=True,
+        )
+        assert attach_user == (
+            "活跃头卡：\n标题：头卡标题\n内容：头卡描述\n\n"
+            "后续消息：\n内容：后续补充\n\n"
+            "关联线索：发送者=同一发送者；时间差=5分钟；引用头卡=是"
         )
 
     async def test_dedup_messages_byte_equal_to_production(
@@ -224,6 +245,7 @@ class TestPromptSingleSource:
             "cases": [
                 {
                     "id": _merge_id("h", "t"),
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "head": {"msg_id": "h", "title": "长头卡", "content": long_desc},
                     "tail": {"msg_id": "t", "title": "尾卡", "content": "短尾"},
@@ -281,7 +303,7 @@ class TestPromptSingleSource:
         records, counts, _skipped, _fps = judge_export.build_records(
             _load_library(cases_dir)
         )
-        assert counts == {"dedup": 2, "merge": 1}
+        assert counts == {"dedup": 2, "merge": 1, "attach": 0}
         for record in records:
             case_id = record["provenance"]["case_id"]
             if record["task"] == "dedup":
@@ -323,12 +345,17 @@ class TestRecords:
             assert set(provenance) == {
                 "case_id",
                 "origin",
+                "source_kind",
                 "batch_fingerprint",
                 "feature",
+                "session_keys",
+                "session_clusters",
+                "session_cluster",
+                "evidence_keys",
             }
             assert provenance["feature"] == row["task"]
             # title 用例不导出（标题生成不做窄域微调，只留评测）
-            assert row["task"] in ("dedup", "merge")
+            assert row["task"] in ("dedup", "merge", "attach")
         assert "title.json" not in {
             Path(manifest_file["path"]).name
             for manifest_file in json.loads(
@@ -365,6 +392,7 @@ class TestRecords:
             "cases": [
                 {
                     "id": _dedup_id("i", "q"),
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "items": [{"msg_id": "i", "content": ""}],
                     "query": {"msg_id": "q", "content": ""},
@@ -372,6 +400,7 @@ class TestRecords:
                 },
                 {
                     "id": _dedup_id("i2", "q2"),
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "items": [{"msg_id": "i2", "content": "甲内容"}],
                     "query": {"msg_id": "q2", "content": "乙内容"},
@@ -434,6 +463,7 @@ class TestRecords:
             "cases": [
                 {
                     "id": _dedup_id("i", "q"),
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "items": [
                         {
@@ -466,6 +496,7 @@ class TestRecords:
             "cases": [
                 {
                     "id": valid_id,
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "items": [{"msg_id": "i", "content": "甲内容"}],
                     "query": {"msg_id": "q", "content": "乙内容"},
@@ -473,6 +504,7 @@ class TestRecords:
                 },
                 {
                     "id": "13800138000",  # 不受控标识：整例拒绝并计数
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "items": [{"msg_id": "a", "content": "丙内容"}],
                     "query": {"msg_id": "b", "content": "丁内容"},
@@ -527,6 +559,7 @@ class TestRecords:
             "cases": [
                 {
                     "id": valid_id,
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "items": [{"msg_id": "i1", "content": "甲内容"}],
                     "query": {"msg_id": "q1", "content": "乙内容"},
@@ -534,6 +567,7 @@ class TestRecords:
                 },
                 {
                     "id": spoof_id,
+                    "origin": "cards",
                     "items": [{"msg_id": "i2", "content": "丙内容"}],
                     "query": {"msg_id": "q2", "content": "丁内容"},
                     "expected": {"same": False},
@@ -579,6 +613,7 @@ class TestRecords:
             "cases": [
                 {
                     "id": normal_id,
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "items": [{"msg_id": "ok1", "content": "甲内容"}],
                     "query": {"msg_id": "ok2", "content": "乙内容"},
@@ -586,6 +621,7 @@ class TestRecords:
                 },
                 {
                     "id": long_id,
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "items": [{"msg_id": item_id, "content": "丙内容"}],
                     "query": {"msg_id": query_id, "content": "丁内容"},
@@ -620,6 +656,7 @@ class TestRecords:
             "cases": [
                 {
                     "id": _dedup_id("i", "q"),
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "items": [{"msg_id": "i", "content": "甲内容"}],
                     "query": {"msg_id": "q", "content": "乙内容"},
@@ -627,6 +664,7 @@ class TestRecords:
                 },
                 {
                     "id": _dedup_id("i2", "q2"),
+                    "origin": "cards",
                     "batch_fingerprint": spoof_fingerprint,
                     "items": [{"msg_id": "i2", "content": "丙内容"}],
                     "query": {"msg_id": "q2", "content": "丁内容"},
@@ -691,6 +729,7 @@ class TestRecords:
             "cases": [
                 {
                     "id": _dedup_id("i", "q"),
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "items": [{"msg_id": "i", "content": "甲内容"}],
                     "query": {
@@ -732,6 +771,7 @@ def _write_multi_item_cases(cases_dir: Path, *, expected_same: bool) -> None:
         "cases": [
             {
                 "id": _dedup_id("i1", "q"),
+                "origin": "cards",
                 "batch_fingerprint": "a1b2c3d4e5f60718",
                 "items": [
                     {"msg_id": "i1", "content": "甲内容"},
@@ -786,6 +826,7 @@ def test_unstamped_cases_use_loader_derived_fingerprint(tmp_path: Path) -> None:
         "cases": [
             {
                 "id": _dedup_id("i", "q"),
+                "origin": "cards",
                 "items": [{"msg_id": "i", "content": "甲内容"}],
                 "query": {"msg_id": "q", "content": "乙内容"},
                 "expected": {"same": False},
@@ -797,6 +838,7 @@ def test_unstamped_cases_use_loader_derived_fingerprint(tmp_path: Path) -> None:
         "cases": [
             {
                 "id": _merge_id("h", "t"),
+                "origin": "cards",
                 "head": {"msg_id": "h", "content": "头内容"},
                 "tail": {"msg_id": "t", "content": "尾内容"},
                 "expected": {"merge": True},
@@ -811,7 +853,7 @@ def test_unstamped_cases_use_loader_derived_fingerprint(tmp_path: Path) -> None:
     )
     library = _load_library(cases_dir)
     records, counts, skipped, fingerprints = judge_export.build_records(library)
-    assert counts == {"dedup": 1, "merge": 1}
+    assert counts == {"dedup": 1, "merge": 1, "attach": 0}
     assert skipped == {}
     by_id = {item.case.id: item for item in library.cases}
     for record in records:
@@ -840,8 +882,8 @@ def test_package_examples_export(tmp_path: Path) -> None:
         for line in path.read_text(encoding="utf-8").split("\n")
         if line
     ]
-    assert len(rows) == 6
-    assert {row["provenance"]["feature"] for row in rows} == {"dedup", "merge"}
+    assert len(rows) == 10
+    assert {row["provenance"]["feature"] for row in rows} == {"dedup", "merge", "attach"}
     manifest = json.loads(
         (out / "judge_training.jsonl.manifest.json").read_text(encoding="utf-8")
     )
@@ -863,6 +905,7 @@ def test_merge_secret_crossing_clip_boundary_scrubbed_before_clip(
         "cases": [
             {
                 "id": _merge_id("h", "t"),
+                "origin": "cards",
                 "batch_fingerprint": "a1b2c3d4e5f60718",
                 "head": {
                     "msg_id": "h",
@@ -880,7 +923,7 @@ def test_merge_secret_crossing_clip_boundary_scrubbed_before_clip(
     records, counts, _skipped, _fps = judge_export.build_records(
         _load_library(cases_dir)
     )
-    assert counts == {"dedup": 0, "merge": 1}
+    assert counts == {"dedup": 0, "merge": 1, "attach": 0}
     user = records[0]["messages"][1]["content"]  # type: ignore[index]
     assert "[TOKEN]" in user
     assert token[:10] not in user  # 截断残片不得漏出
@@ -898,6 +941,7 @@ def test_out_must_not_overwrite_source_case(tmp_path: Path) -> None:
         "cases": [
             {
                 "id": _dedup_id("i", "q"),
+                "origin": "cards",
                 "batch_fingerprint": "a1b2c3d4e5f60718",
                 "items": [{"msg_id": "i", "content": "甲内容"}],
                 "query": {"msg_id": "q", "content": "乙内容"},

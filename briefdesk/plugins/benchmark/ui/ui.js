@@ -255,7 +255,8 @@
       }
       const c = data.counts || {};
       showToast("已导出 " + (data.total || 0) + " 个用例（去重" + (c.dedup || 0)
-        + " / 合并" + (c.merge || 0) + " / 标题" + (c.title || 0) + "）",
+        + " / 合并" + (c.merge || 0) + " / 附着" + (c.attach || 0)
+        + " / 标题" + (c.title || 0) + "）",
         { type: "success", duration: 4000 });
     } catch (err) {
       console.error("Benchmark export recorded error:", err);

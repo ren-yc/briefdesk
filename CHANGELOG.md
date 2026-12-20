@@ -14,6 +14,10 @@
 - `qqflow` 实时监听开启 `IGNORE_SELF` 回查 REST 命中时，顺带回填并缓存消息的 `sender_id`。
 - 新增独立配置 `REALTIME_BURST_DEBOUNCE_SECONDS`（默认 `25` 秒，范围 `0`–`300`，重启生效，设置页提供中文文案与校验），默认开启按会话隔离的实时同人连发防抖；设为 `0` 可退回既有即时攒批行为。
 - 新增可选扩展表 `burst_members`（不修改核心表列与既有校验约束），持久化多成员聚合单元与合并吸收卡片的成员归属关系。
+- 新增共享无状态附着判官模块 `briefdesk/attach_judge.py`，统一维护判官发送者关系与时间差元特征，以及活跃头卡附着二元判定的提示词、400 字截断模板和解析器，供基准评测与训练导出单点复用。
+- 基准套件扩展至五功能（`classify` / `dedup` / `merge` / `attach` / `title`）并新增顺序会话流回放评测（`python -m briefdesk.plugins.benchmark.cli --replay <path>`，独立隔离子进程驱动真实生产管道核对终态卡片集合、连发聚合完整率与噪声泄漏），附带 `attach.example.json` 虚构示例并兼容渲染历史四功能报告。
+- 新增只读数据库离线会话窗候选构造脚本 `scripts/build_offline_candidates.py`（SQLite `mode=ro` 只读打开，复用生产同口径连发窗口参数，输出目录禁止落入仓库工作区），支持从正序原始与富化消息切片生成 `classify`、`attach`、`replay` 离线候选以打破幸存者偏差。
+- 判官训练导出 `scripts/export_judge_training.py` 扩展支持 `attach` 任务与 `--format canonical` 未渲染未截断脱敏规范种子格式（`judge-canonical-v1`）。
 
 ### 变更
 
@@ -23,6 +27,10 @@
 - 实时批缓冲重构为按 `(source, session_id)` 隔离的防抖状态机：同发送者连发在静默期满、换人、不可聚合消息到达或触达单组硬上限（8 条 / 750 字按完整成员边界 / 不低于 90 秒的最长总等待，大防抖配置下按防抖秒数自适应放宽）时成组刷出并经传递屏障保序；关停与二次启停完整排空全部会话缓冲与在途任务。
 - 分类前新增同人连发聚合与双视图分离：优先按 `sender_id` 判定同人（实时流缺失时回退非空真实昵称，空名、「未知」与文章拆条严禁聚合）；富化后、分类前合体文字、OCR 与图片列表供分类、拆分重试与去重原子消费，同时保留单条消息视图供 `enriched_messages` 与检索索引维持单条粒度；入卡、判重与排除按组级原子提交，失败单元全组成员保留待回填重试，锁内提交前复查已处理状态防范并发交叠抢占。
 - 同步收紧多项连带不变量：去重图片精确短路收窄至双侧原始均为纯图片占位符或纯 OCR 文本（覆盖重启重载、审核态回加、会话合并与基准探针）；会话合并同事务转移成员归属并即时重定向与定期对账检索索引的卡片关联；上下文查询优先读取 `enriched_messages` 补全单图及多段纯图占位符的 OCR 正文；删除卡片、清理过期忽略项与删除类别同步按 `burst_members` 级联清理全部成员原文与富化档案并保留已处理标记；筛选训练数据导出同步支持多成员聚合观察的完整正文恢复与异常样本严格拒导。
+- 去重判官发送前对两侧引文执行 400 字截断并同步对齐负向缓存查询键；合并判官输入补充固定格式的发送者关系与时间差关联线索（生产重读存活卡最新时间与发送者并落盘实测特征，消除生产、基准与训练导出之间的口径漂移）；去重缓存与观察链路透传卡片原始 `source_msg_id`、`member_msg_ids`、`session_id` 与 `msg_time`（涵盖预热、审核恢复回加、连发判重命中、合并与后置补嵌）。
+- 基准用例基类新增显式 `source_kind`（`real` / `synthetic` / `unknown`，旧数据绝不缺省视作 `real`）与溯源字段，分类用例支持只读 `context` 列表（非空时参与稳定 ID 派生）与 `standalone` / `burst` / `ctx_rescue` / `ctx_distractor` 四类核心切片；基准阶段插件移至 `post_insert` 槽末尾并补齐锁外 `after_run` 钩子采集附着观察，分类观察落盘支持仅记录 `context_msg_ids`（不落正文）。
+- 强化双口径真值闸门与防泄漏约束：人工核对脚本 `scripts/mark_benchmark_manual.py` 扩展至五功能与 `--replay-candidates`，硬拒 `source_kind != "real"` 候选、保护 `*.candidates.json` 源文件、新增 61–66 上下文/聚合/附着拒绝码及交互 `e` 键人工修正期望（替换附着目标头卡时自动重派生 ID 并记录父血缘），写入 `digest_version=2` 最终落盘规范摘要审计；`scripts/eval_denominators.py` 对验收分母执行 `origin="manual"`、`source_kind="real"` 与最终审计摘要三重校验，支持 `--training-manifest` / `--training-jsonl` 跨任务全证据与 `session` / `day` 双粒度防泄漏互斥并先校验后写 `--out`。
+- 筛选与判官训练导出全面升级至 `filter-record-v2` 与全证据防泄漏口径：默认硬拒 `origin="manual"` 黄金验收集入训，每条记录 `provenance` 无损落盘确定性 `session_keys` 与 `session_clusters` 哈希；同例实现有/无 `sender_id` 实体对齐及正文受控姓名与群名替换（已知同名歧义身份保持独立且正文统一替换为 `[PERSON]`/`[GROUP]`），严格遵循先脱敏与名称替换再截断及写盘前 PII 自检。
 
 ## [0.3.0] - 2026-12-19
 

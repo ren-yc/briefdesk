@@ -35,13 +35,14 @@ from pathlib import Path
 from typing import Any
 
 from briefdesk import paths, telemetry
-from briefdesk.plugins.benchmark.schema import FEATURES
+from briefdesk.plugins.benchmark.schema import FEATURES, compute_session_cluster
 from briefdesk.plugins.benchmark.store import (
     _split_keywords,
     batch_fingerprint,
     stable_case_id,
 )
 from briefdesk.types import (
+    AttachCheck,
     BatchContext,
     DedupCheck,
     MergeCard,
@@ -160,9 +161,15 @@ def _message_dict(
     source: str = "",
     image_urls: list[str] | None = None,
     article_url: str = "",
+    source_msg_id: str = "",
+    member_msg_ids: list[str] | tuple[str, ...] | None = None,
+    is_burst: bool = False,
+    burst_msg_ids: list[str] | tuple[str, ...] | None = None,
+    reply_to_msg_id: str = "",
+    reply_quote: str = "",
 ) -> dict[str, Any]:
     """构造 MessageIn 形状的输入字典（与 InternalMessage 字段对齐 + title/key_info 扩展）。"""
-    return {
+    out: dict[str, Any] = {
         "msg_id": msg_id,
         "content": content,
         "title": title,
@@ -176,6 +183,19 @@ def _message_dict(
         "image_urls": list(image_urls or []),
         "article_url": article_url,
     }
+    if source_msg_id:
+        out["source_msg_id"] = source_msg_id
+    if member_msg_ids:
+        out["member_msg_ids"] = list(dict.fromkeys(str(m) for m in member_msg_ids if m))
+    if is_burst:
+        out["is_burst"] = True
+    if burst_msg_ids:
+        out["burst_msg_ids"] = list(dict.fromkeys(str(m) for m in burst_msg_ids if m))
+    if reply_to_msg_id:
+        out["reply_to_msg_id"] = reply_to_msg_id
+    if reply_quote:
+        out["reply_quote"] = reply_quote
+    return out
 
 
 def build_dedup_case(check: DedupCheck) -> dict[str, Any] | None:
@@ -195,8 +215,16 @@ def build_dedup_case(check: DedupCheck) -> dict[str, Any] | None:
         return None
     cand = check.candidate
     msg = check.msg
+    query_members = list(
+        dict.fromkeys(
+            check.query_member_msg_ids
+            if check.query_member_msg_ids
+            else ([msg.msg_id] if msg.msg_id else [])
+        )
+    )
     return {
         "id": stable_case_id("dedup", [cand.item_id, msg.msg_id]),
+        "source_kind": "real",
         "note": "由处理记录导出："
         + ("判重命中 → 同一信息" if check.is_duplicate else "候选判定不同 → 不同信息"),
         "items": [
@@ -204,8 +232,12 @@ def build_dedup_case(check: DedupCheck) -> dict[str, Any] | None:
                 msg_id=cand.item_id,
                 content=cand.source_quote or cand.title or "",
                 title=cand.title,
+                session_id=cand.session_id,
+                timestamp=cand.msg_time,
                 source=cand.source,
                 image_urls=cand.image_urls,
+                source_msg_id=cand.source_msg_id,
+                member_msg_ids=cand.member_msg_ids,
             )
         ],
         "query": _message_dict(
@@ -220,6 +252,12 @@ def build_dedup_case(check: DedupCheck) -> dict[str, Any] | None:
             source=msg.source,
             image_urls=msg.image_urls,
             article_url=msg.article_url,
+            source_msg_id=msg.msg_id,
+            member_msg_ids=query_members,
+            is_burst=len(query_members) > 1,
+            burst_msg_ids=query_members if len(query_members) > 1 else None,
+            reply_to_msg_id=msg.reply_to_msg_id,
+            reply_quote=msg.reply_quote,
         ),
         "expected": {"same": check.is_duplicate},
     }
@@ -238,19 +276,73 @@ def _merge_card_message(card: MergeCard) -> dict[str, Any]:
         timestamp=card.msg_time,
         source=card.source,
         image_urls=card.image_urls,
+        source_msg_id=card.msg_id,
+        member_msg_ids=card.member_msg_ids,
+        is_burst=len(card.member_msg_ids) > 1,
+        burst_msg_ids=card.member_msg_ids if len(card.member_msg_ids) > 1 else None,
     )
 
 
 def build_merge_case(check: MergeCheck) -> dict[str, Any]:
     """MergeCheck → merge 用例主体（head/tail 顺序与判官调用一致，期望=判定结论）。"""
-    return {
+    out: dict[str, Any] = {
         "id": stable_case_id("merge", [check.head.msg_id, check.tail.msg_id]),
+        "source_kind": "real",
         "note": "由处理记录导出："
         + ("合并判定命中 → 同话题片段" if check.same else "合并判定未命中 → 不同话题"),
         "head": _merge_card_message(check.head),
         "tail": _merge_card_message(check.tail),
         "expected": {"merge": check.same},
     }
+    if check.same_sender is not None:
+        out["same_sender"] = check.same_sender
+    if check.delta_seconds is not None:
+        out["delta_seconds"] = check.delta_seconds
+    return out
+
+
+def build_attach_case(check: AttachCheck) -> dict[str, Any] | None:
+    """AttachCheck → attach 用例主体；未知判定（judgment_known=False）跳过并记遥测。"""
+    if not check.judgment_known:
+        telemetry.record("attach.obs.unknown")
+        return None
+    cand = check.candidate
+    out: dict[str, Any] = {
+        "id": stable_case_id("attach", [check.head.msg_id, cand.msg_id]),
+        "source_kind": "real",
+        "note": "由处理记录导出："
+        + ("附着判定命中 → 追加至头卡" if check.attached else "附着判定未命中 → 不附着"),
+        "head": _merge_card_message(check.head),
+        "candidate": _message_dict(
+            msg_id=cand.msg_id,
+            content=cand.content,
+            title=None,
+            sender_name=cand.sender_name,
+            sender_id=cand.sender_id,
+            session_id=cand.session_id,
+            group_name=cand.group_name,
+            timestamp=cand.timestamp,
+            source=cand.source,
+            image_urls=cand.image_urls,
+            article_url=cand.article_url,
+            source_msg_id=cand.msg_id,
+            member_msg_ids=[cand.msg_id] if cand.msg_id else None,
+            reply_to_msg_id=cand.reply_to_msg_id,
+            reply_quote=cand.reply_quote,
+        ),
+        "is_reply_to_head": bool(check.is_reply_to_head),
+        "expected": {"attach": bool(check.attached)},
+    }
+    if check.candidate_pool:
+        out["candidate_pool"] = [_merge_card_message(c) for c in check.candidate_pool]
+    cluster = compute_session_cluster(
+        check.head.source or cand.source,
+        check.head.session_id or cand.session_id,
+        cand.timestamp or check.head.msg_time,
+    )
+    if cluster:
+        out["session_cluster"] = cluster
+    return out
 
 
 def build_title_case(check: MergeCheck) -> dict[str, Any] | None:
@@ -268,6 +360,7 @@ def build_title_case(check: MergeCheck) -> dict[str, Any] | None:
         return None
     return {
         "id": stable_case_id("title", [check.tail.msg_id, evt.old_title or ""]),
+        "source_kind": "real",
         "note": "由处理记录导出（合并后重拟标题）：期望=关键信息包含",
         "message": _message_dict(
             msg_id=check.tail.msg_id,
@@ -280,6 +373,8 @@ def build_title_case(check: MergeCheck) -> dict[str, Any] | None:
             timestamp=check.tail.msg_time,
             source=check.tail.source,
             image_urls=check.tail.image_urls,
+            source_msg_id=check.tail.msg_id,
+            member_msg_ids=check.tail.member_msg_ids,
         ),
         "old_title": evt.old_title,
         "key_info": evt.key_info,
@@ -304,6 +399,14 @@ def record_batch(batch: BatchContext) -> None:
     build_classify_cases(batch)
 
 
+def record_after_run(batch: BatchContext) -> None:
+    """阶段插件 after_run 锁外入口：采集锁外阶段写入的 attach 判定观察（不重复记锁内项）。"""
+    for acheck in batch.attach_checks:
+        acase = build_attach_case(acheck)
+        if acase is not None:
+            _add("attach", acase)
+
+
 def _classify_case(
     batch: BatchContext,
 ) -> tuple[dict[str, Any] | None, int, int]:
@@ -326,10 +429,19 @@ def _classify_case(
     units = batch.effective_units()
     orig_to_compact: dict[int, int] = {}
     messages: list[dict[str, Any]] = []
+    session_pairs: set[tuple[str, str]] = set()
+    anchor_ts = 0
     for i, unit in enumerate(units):
         if i in skipped:
             continue
         m = unit.classify_msg
+        member_ids = list(
+            dict.fromkeys(mem.msg_id for mem in unit.member_msgs if mem.msg_id)
+        )
+        if m.session_id:
+            session_pairs.add((m.source, m.session_id))
+        if m.timestamp > 0 and (anchor_ts == 0 or m.timestamp < anchor_ts):
+            anchor_ts = m.timestamp
         orig_to_compact[i] = len(messages)
         messages.append(
             _message_dict(
@@ -337,9 +449,16 @@ def _classify_case(
                 content=m.content,
                 title=None,
                 sender_name=m.sender_name,
+                session_id=m.session_id,
                 group_name=m.group_name,
                 timestamp=m.timestamp,
                 source=m.source,
+                source_msg_id=m.msg_id,
+                member_msg_ids=member_ids,
+                is_burst=len(member_ids) > 1,
+                burst_msg_ids=member_ids if len(member_ids) > 1 else None,
+                reply_to_msg_id=m.reply_to_msg_id,
+                reply_quote=m.reply_quote,
             )
         )
     if not messages:
@@ -351,13 +470,14 @@ def _classify_case(
     ]
     included = sum(1 for o in obs if o.outcome == "include")
     uncertain = sum(1 for o in obs if o.outcome in ("uncertain", "error"))
-    case = {
+    case: dict[str, Any] = {
         # 排序后取 id：同一批消息集合的不同到达顺序导出同一 id（与卡片
         # 路径的 sorted 口径一致），重复导出就地更新而非堆积副本
         "id": stable_case_id(
             "classify",
             sorted(str(m.get("msg_id") or "") for m in messages),
         ),
+        "source_kind": "real",
         "note": (
             f"由处理记录导出：{len(messages)} 条批级判定"
             f"（include {included} / uncertain+error {uncertain}）"
@@ -365,6 +485,11 @@ def _classify_case(
         "messages": messages,
         "expected": expected,
     }
+    if len(session_pairs) == 1 and anchor_ts > 0:
+        only_src, only_sid = next(iter(session_pairs))
+        cluster = compute_session_cluster(only_src, only_sid, anchor_ts)
+        if cluster:
+            case["session_cluster"] = cluster
     return case, included, uncertain
 
 
@@ -522,6 +647,8 @@ def _record_classify_observations(batch: BatchContext) -> None:
         }
         if len(unit.member_msgs) > 1:
             entry["burst_msg_ids"] = [m.msg_id for m in unit.member_msgs]
+        if observation.context_msg_ids:
+            entry["context_msg_ids"] = list(observation.context_msg_ids)
         _observations.append(entry)
 
 
@@ -690,6 +817,7 @@ async def export_recorded() -> dict[str, Any]:
                 cases,
                 description=description,
                 origin="recorder",
+                source_kind="real",
             )
             exported[feature] = len(cases)
             paths[feature] = str(path)

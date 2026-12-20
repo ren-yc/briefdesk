@@ -15,6 +15,10 @@ import logging
 import re
 
 from briefdesk.ai_ports import ROLE_GEN, ROLE_JUDGE, chat, loads_json
+from briefdesk.attach_judge import (
+    format_delta_seconds,
+    format_sender_rel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +38,7 @@ JUDGE_PROMPT = """你是一个群聊信息整理助手。本提示词是唯一�
 这些消息说的是同一件事，应合并成一张卡片。两个不同话题（例如一条「出二手自行车」和一条「收考研数学书」，即使在同一群前后发出）不应合并。
 
 判断 user 消息中给出的两张卡片是否为**同一个话题的片段**、应当合并为一张卡片。
+可结合末尾提供的发送者关系与时间差辅助判断（同一发送者短时间内补充往往是同一话题，但最终仍以内容相关性为准）。
 
 只回复一个 JSON：{"merge": true} 或 {"merge": false}
 
@@ -46,17 +51,32 @@ _JUDGE_USER_TEMPLATE = """卡片A（先出现）：
 
 卡片B（后出现）：
 标题：{title_b}
-内容：{desc_b}"""
+内容：{desc_b}
+
+关联线索：发送者={sender_rel}；时间差={delta_text}"""
 
 
 def _build_judge_user_message(
-    title_a: str, desc_a: str, title_b: str, desc_b: str
+    title_a: str,
+    desc_a: str,
+    title_b: str,
+    desc_b: str,
+    *,
+    same_sender: bool | None = None,
+    delta_seconds: int | None = None,
 ) -> str:
     """填充判官 user 消息（单遍正则 _fill_template：数据值里的字面量占位符
     不会被二次替换——顺序 replace 链在数据含 "{desc_b}" 之类字面量时会误替换）。"""
     return _fill_template(
         _JUDGE_USER_TEMPLATE,
-        {"title_a": title_a, "desc_a": desc_a, "title_b": title_b, "desc_b": desc_b},
+        {
+            "title_a": title_a,
+            "desc_a": desc_a,
+            "title_b": title_b,
+            "desc_b": desc_b,
+            "sender_rel": format_sender_rel(same_sender),
+            "delta_text": format_delta_seconds(delta_seconds),
+        },
     )
 
 
@@ -97,6 +117,8 @@ async def judge_merge(
     title_b: str,
     desc_b: str,
     *,
+    same_sender: bool | None = None,
+    delta_seconds: int | None = None,
     source: str = "",
 ) -> bool | None:
     """AI 判定两张卡是否同话题片段（应合并）。
@@ -120,7 +142,12 @@ async def judge_merge(
                     {
                         "role": "user",
                         "content": _build_judge_user_message(
-                            title_a, desc_a, title_b, desc_b
+                            title_a,
+                            desc_a,
+                            title_b,
+                            desc_b,
+                            same_sender=same_sender,
+                            delta_seconds=delta_seconds,
                         ),
                     },
                 ],

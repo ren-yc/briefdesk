@@ -64,12 +64,19 @@ if __package__ in (None, "") and str(_REPO_ROOT) not in sys.path:
     # 仅源码直跑时引导；作为 scripts.* 包导入时不改搜索路径（不污染库内导入）
     sys.path.insert(0, str(_REPO_ROOT))
 
-from briefdesk.plugins.benchmark.schema import ClassifyCase
-from briefdesk.plugins.benchmark.store import stable_case_id
+from briefdesk.plugins.benchmark.schema import (
+    ClassifyCase,
+    compute_session_cluster,
+    compute_session_key,
+    extract_case_evidence,
+    safe_prefixed_hash,
+)
+from briefdesk.plugins.benchmark.store import classify_case_identity, stable_case_id
 from briefdesk.pseudonym import PseudonymError
 from scripts.export_training_common import (
     FILTER_RECORD_SCHEMA_VERSION,
     CaseLibrary,
+    CaseSanitizeContext,
     TrainingExportError,
     TrainingSanitizer,
     TrustedIdentifiers,
@@ -84,7 +91,7 @@ from scripts.export_training_common import (
     manual_case_id_is_safe,
     report_case_library,
     resolve_output_path,
-    scrub_text,
+    scrub_text_with_context,
     sha256_bytes,
     write_export_pair,
 )
@@ -108,22 +115,48 @@ def _provenance(
     origin: str,
     batch_fingerprint: str,
     feature: str = "classify",
-) -> dict[str, str]:
-    return {
+    source_kind: str = "unknown",
+    session_keys: list[str] | None = None,
+    session_clusters: list[str] | None = None,
+    evidence_keys: list[str] | None = None,
+    parent_case_ids: list[str] | None = None,
+    parent_fingerprints: list[str] | None = None,
+) -> dict[str, Any]:
+    s_keys = sorted(dict.fromkeys(k for k in (session_keys or []) if k))
+    s_clusters = sorted(dict.fromkeys(c for c in (session_clusters or []) if c))
+    e_keys = sorted(dict.fromkeys(k for k in (evidence_keys or []) if k))
+    out: dict[str, Any] = {
         "case_id": case_id,
         "origin": origin,
+        "source_kind": source_kind,
         "batch_fingerprint": batch_fingerprint,
         "feature": feature,
+        "session_keys": s_keys,
+        "session_clusters": s_clusters,
+        "session_cluster": s_clusters[0] if s_clusters else "",
+        "evidence_keys": e_keys,
     }
+    if parent_case_ids:
+        out["parent_case_ids"] = sorted(dict.fromkeys(parent_case_ids))
+    if parent_fingerprints:
+        out["parent_fingerprints"] = sorted(dict.fromkeys(parent_fingerprints))
+    return out
 
 
-def _label(*, include: bool, category: str, key: str, quote: str) -> dict[str, Any]:
+def _label(
+    *,
+    include: bool,
+    category: str,
+    key: str,
+    quote: str,
+    case_ctx: CaseSanitizeContext | None = None,
+) -> dict[str, Any]:
     """规范标签四字段；文本字段同过脱敏，防止 AI 摘录里夹带 PII。"""
     return {
         "include": include,
-        "category": scrub_text(category) if include else "",
-        "key": scrub_text(key),
-        "quote": scrub_text(quote),
+        "category": scrub_text_with_context(category, case_ctx) if include else "",
+        "key": scrub_text_with_context(key, case_ctx),
+        "quote": scrub_text_with_context(quote, case_ctx),
     }
 
 
@@ -131,7 +164,7 @@ def _record(
     *,
     input_fields: dict[str, Any],
     label: dict[str, Any],
-    provenance: dict[str, str],
+    provenance: dict[str, Any],
 ) -> dict[str, Any]:
     return {
         "schema": FILTER_RECORD_SCHEMA_VERSION,
@@ -178,8 +211,19 @@ async def build_case_records(
     for item in library.for_feature("classify"):
         case = item.case
         assert isinstance(case, ClassifyCase)
+        if case.origin == "manual":
+            # 黄金验收集（origin=manual）永不入训：硬拒并显式计数，无绕过开关
+            skipped["acceptance_case_forbidden"] = (
+                skipped.get("acceptance_case_forbidden", 0) + 1
+            )
+            continue
+        raw_case_dict = case.model_dump(exclude_none=True)
         expected_id = stable_case_id(
-            "classify", sorted(msg.msg_id for msg in case.messages)
+            "classify",
+            classify_case_identity(
+                raw_case_dict.get("messages") or [],
+                raw_case_dict.get("context") or [],
+            ),
         )
         # 先过形状闸门（含无长数字段），再比对重算值：重算相等不能绕过闸门
         if derived_case_id_is_safe(case.id):
@@ -215,6 +259,27 @@ async def build_case_records(
             skipped["expected_index_out_of_range"] = (
                 skipped.get("expected_index_out_of_range", 0) + out_of_range
             )
+        evidence = extract_case_evidence("classify", case)
+        all_case_msgs = [
+            *[m.model_dump(exclude_none=True) for m in case.context],
+            *[m.model_dump(exclude_none=True) for m in case.messages],
+        ]
+        case_ctx = await sanitizer.prepare_case_context(all_case_msgs)
+        sanitized_context: list[dict[str, Any]] = []
+        for ctx_msg in case.context:
+            sanitized_context.append(
+                await sanitizer.canonical_input(
+                    content=ctx_msg.content,
+                    sender_name=ctx_msg.sender_name,
+                    sender_id=ctx_msg.sender_id,
+                    session_id=ctx_msg.session_id,
+                    group_name=ctx_msg.group_name,
+                    source=ctx_msg.source,
+                    timestamp=ctx_msg.timestamp,
+                    case_ctx=case_ctx,
+                )
+            )
+        resolved_mode = case.resolved_mode()
         for index, msg in enumerate(case.messages):
             expected_entry = expected.get(index)
             include = expected_entry is not None
@@ -232,17 +297,30 @@ async def build_case_records(
                 group_name=msg.group_name,
                 source=msg.source,
                 timestamp=msg.timestamp,
+                case_ctx=case_ctx,
             )
+            burst_ids = msg.burst_msg_ids or msg.member_msg_ids
+            burst_count = max(1, len(burst_ids)) if (msg.is_burst or len(burst_ids) >= 2) else 1
+            input_fields["context"] = list(sanitized_context)
+            input_fields["burst_count"] = burst_count
+            input_fields["is_burst"] = bool(msg.is_burst or burst_count >= 2)
+            input_fields["mode"] = resolved_mode
             label = _label(
                 include=include,
                 category=expected_entry.category if expected_entry else "",
                 key="",
                 quote="",
+                case_ctx=case_ctx,
             )
             if not label["key"]:
                 skipped["missing_key"] = skipped.get("missing_key", 0) + 1
             if not label["quote"]:
                 skipped["missing_quote"] = skipped.get("missing_quote", 0) + 1
+            s_keys = sorted(evidence.session_keys)
+            s_clusters = sorted(evidence.session_clusters)
+            e_keys = sorted(evidence.message_keys)
+            p_cids = sorted(case.parent_case_ids)
+            p_fps = sorted(case.parent_fingerprints)
             records.append(
                 _record(
                     input_fields=input_fields,
@@ -251,12 +329,25 @@ async def build_case_records(
                         case_id=case.id,
                         origin=case.origin,
                         batch_fingerprint=fingerprint,
+                        source_kind=case.source_kind,
+                        session_keys=s_keys,
+                        session_clusters=s_clusters,
+                        evidence_keys=e_keys,
+                        parent_case_ids=p_cids,
+                        parent_fingerprints=p_fps,
                     ),
                 )
             )
             identities.append((case.id, msg.source, msg.msg_id))
             trusted = trusted.with_case_id(case.id)
             trusted = trusted.with_fingerprint(fingerprint)
+            trusted = trusted.with_provenance_evidence(
+                session_keys=s_keys,
+                session_clusters=s_clusters,
+                evidence_keys=e_keys,
+                parent_case_ids=p_cids,
+                parent_fingerprints=p_fps,
+            )
     return records, trusted, identities
 
 
@@ -551,6 +642,7 @@ async def build_observation_records(
             )
             continue
         raw: dict[str, Any] | None
+        burst_member_ids: list[str] = [msg_id]
         if "burst_msg_ids" in observation:
             # 按键存在性严格分流：显式带 burst_msg_ids（含空列表等坏形态）绝不降级单条路径
             raw_burst = observation["burst_msg_ids"]
@@ -607,6 +699,7 @@ async def build_observation_records(
                 **head_raw,
                 "content": "\n".join(str(m["content"]) for m in member_rows),
             }
+            burst_member_ids = list(raw_burst)
         else:
             if reader.is_multi_member_burst(source, msg_id):
                 # 历史/残缺多成员观察缺少 burst_msg_ids：拒绝按单条头消息错配导出
@@ -619,8 +712,69 @@ async def build_observation_records(
                 # join 缺失可能是原文已删/换库：只计数，不拿观察里的残缺字段凑一条
                 skipped["missing_content"] = skipped.get("missing_content", 0) + 1
                 continue
+
+        context_rows: list[dict[str, Any]] = []
+        context_ids: list[str] = []
+        if "context_msg_ids" in observation:
+            raw_ctx = observation["context_msg_ids"]
+            if (
+                not isinstance(raw_ctx, list)
+                or not raw_ctx
+                or any(
+                    not isinstance(cid, str) or not cid or cid != cid.strip()
+                    for cid in raw_ctx
+                )
+                or len(set(raw_ctx)) != len(raw_ctx)
+                or bool(set(raw_ctx) & set(burst_member_ids))
+            ):
+                skipped["invalid_context_members"] = (
+                    skipped.get("invalid_context_members", 0) + 1
+                )
+                continue
+            ctx_missing = False
+            ctx_invalid = False
+            raw_session = str(raw.get("session_id") or "")
+            for cid in raw_ctx:
+                craw = reader.lookup(source, cid)
+                if craw is None:
+                    ctx_missing = True
+                    break
+                if raw_session and str(craw.get("session_id") or "") != raw_session:
+                    ctx_invalid = True
+                    break
+                context_rows.append({**craw, "source": source})
+            if ctx_missing:
+                skipped["missing_context_content"] = (
+                    skipped.get("missing_context_content", 0) + 1
+                )
+                continue
+            if ctx_invalid:
+                skipped["invalid_context_members"] = (
+                    skipped.get("invalid_context_members", 0) + 1
+                )
+                continue
+            context_rows.sort(key=lambda r: int(r.get("timestamp") or 0))
+            context_ids = list(raw_ctx)
+
         # 仅在成员与基础元数据校验全部通过后才占去重键，防止前序坏记录挡掉同键合法观察
         seen_keys.add(dedupe_key)
+        case_ctx = await sanitizer.prepare_case_context(
+            [*context_rows, {**raw, "source": source}]
+        )
+        sanitized_context: list[dict[str, Any]] = []
+        for craw in context_rows:
+            sanitized_context.append(
+                await sanitizer.canonical_input(
+                    content=craw["content"],
+                    sender_name=craw["sender_name"],
+                    sender_id=craw["sender_id"],
+                    session_id=craw["session_id"],
+                    group_name=craw["group_name"],
+                    source=source,
+                    timestamp=craw["timestamp"],
+                    case_ctx=case_ctx,
+                )
+            )
         input_fields = await sanitizer.canonical_input(
             content=raw["content"],
             sender_name=raw["sender_name"],
@@ -629,18 +783,51 @@ async def build_observation_records(
             group_name=raw["group_name"],
             source=source,
             timestamp=raw["timestamp"],
+            case_ctx=case_ctx,
         )
         include = outcome == "include"
+        burst_count = len(burst_member_ids)
+        input_fields["context"] = sanitized_context
+        input_fields["burst_count"] = burst_count
+        input_fields["is_burst"] = burst_count >= 2
+        if burst_count >= 2:
+            obs_mode = "burst"
+        elif sanitized_context:
+            obs_mode = "ctx_rescue" if include else "ctx_distractor"
+        else:
+            obs_mode = "standalone"
+        input_fields["mode"] = obs_mode
         label = _label(
             include=include,
             category=str(observation.get("category") or ""),
             key=str(observation.get("key") or ""),
             quote=str(observation.get("quote") or ""),
+            case_ctx=case_ctx,
         )
         if not label["key"]:
             skipped["missing_key"] = skipped.get("missing_key", 0) + 1
         if not label["quote"]:
             skipped["missing_quote"] = skipped.get("missing_quote", 0) + 1
+        obs_s_keys: set[str] = set()
+        obs_s_clusters: set[str] = set()
+        for row_item in (*context_rows, raw):
+            rsid = str(row_item.get("session_id") or "")
+            rts = int(row_item.get("timestamp") or 0)
+            if rsid:
+                sk = compute_session_key(source, rsid)
+                if sk:
+                    obs_s_keys.add(sk)
+                if rts > 0:
+                    sc = compute_session_cluster(source, rsid, rts)
+                    if sc:
+                        obs_s_clusters.add(sc)
+        obs_e_keys = sorted(
+            {
+                safe_prefixed_hash("mid-", f"{source}|{mid}", hex_len=16)
+                for mid in (*burst_member_ids, *context_ids)
+                if mid
+            }
+        )
         records.append(
             _record(
                 input_fields=input_fields,
@@ -649,12 +836,21 @@ async def build_observation_records(
                     case_id=claimed_case_id,
                     origin="recorder",
                     batch_fingerprint=batch_fingerprint,
+                    source_kind="real",
+                    session_keys=sorted(obs_s_keys),
+                    session_clusters=sorted(obs_s_clusters),
+                    evidence_keys=obs_e_keys,
                 ),
             )
         )
         identities.append((claimed_case_id, source, msg_id))
         trusted = trusted.with_case_id(claimed_case_id)
         trusted = trusted.with_fingerprint(batch_fingerprint)
+        trusted = trusted.with_provenance_evidence(
+            session_keys=obs_s_keys,
+            session_clusters=obs_s_clusters,
+            evidence_keys=obs_e_keys,
+        )
     return records, trusted, identities
 
 
@@ -694,13 +890,7 @@ async def build_records(
         ) = await build_observation_records(
             observations, reader, sanitizer, skipped
         )
-        trusted = TrustedIdentifiers(
-            case_ids=trusted.case_ids | observation_trusted.case_ids,
-            batch_fingerprints=(
-                trusted.batch_fingerprints
-                | observation_trusted.batch_fingerprints
-            ),
-        )
+        trusted = trusted.merge(observation_trusted)
     joined = set(observation_identities)
     if joined:
         kept_records: list[dict[str, Any]] = []
@@ -893,6 +1083,10 @@ def main(argv: list[str] | None = None) -> int:
                 "missing_key": int(skipped.get("missing_key", 0)),
                 "missing_quote": int(skipped.get("missing_quote", 0)),
                 "observation_files": observation_files,
+                "case_ids": sorted(trusted.case_ids),
+                "evidence_keys": sorted(trusted.evidence_keys),
+                "session_keys": sorted(trusted.session_keys),
+                "session_clusters": sorted(trusted.session_clusters),
             },
         )
         _data_written, manifest_written = write_export_pair(

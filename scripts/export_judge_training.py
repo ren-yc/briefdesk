@@ -24,6 +24,7 @@ desc，因此这两类数据上的导出消息与生产发送逐字节相同。m
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -37,10 +38,18 @@ if __package__ in (None, "") and str(_REPO_ROOT) not in sys.path:
     # 仅源码直跑时引导；作为 scripts.* 包导入时不改搜索路径（不污染库内导入）
     sys.path.insert(0, str(_REPO_ROOT))
 
+from briefdesk.attach_judge import (
+    ATTACH_JUDGE_PROMPT,
+    _build_attach_user_message,
+    _clip_attach_text,
+    compute_pair_meta,
+)
 from briefdesk.plugins.benchmark.schema import (
+    AttachCase,
     DedupCase,
     MergeCase,
     card_fields,
+    extract_case_evidence,
 )
 from briefdesk.plugins.benchmark.store import stable_case_id
 from briefdesk.plugins.dedup.engine import (
@@ -49,6 +58,7 @@ from briefdesk.plugins.dedup.engine import (
 from briefdesk.plugins.dedup.engine import (
     _build_judge_user_message as _build_dedup_user_message,
 )
+from briefdesk.plugins.dedup.engine import _clip_quote
 from briefdesk.plugins.merge.engine import (
     JUDGE_PROMPT as MERGE_JUDGE_PROMPT,
 )
@@ -57,9 +67,11 @@ from briefdesk.plugins.merge.engine import (
 )
 from briefdesk.plugins.merge.engine import _clip_desc
 from scripts.export_training_common import (
+    JUDGE_CANONICAL_SCHEMA_VERSION,
     CaseLibrary,
     LoadedCase,
     TrainingExportError,
+    TrainingSanitizer,
     TrustedIdentifiers,
     assert_no_pii,
     build_manifest,
@@ -71,15 +83,17 @@ from scripts.export_training_common import (
     manual_case_id_is_safe,
     report_case_library,
     resolve_output_path,
-    scrub_text,
+    scrub_text_with_context,
     write_export_pair,
 )
 
 # manifest 的 prompt 来源标识：训练样本的 prompt 直接来自生产代码，而非本脚本
 # 内置模板；改生产 prompt 后应重导数据，manifest 里没有更细的版本号可依赖。
-PROMPT_TEMPLATE_ID = "prod.judge.dedup+merge"
+PROMPT_TEMPLATE_ID = "prod.judge.dedup+merge+attach"
+CANONICAL_PROMPT_TEMPLATE_ID = "canonical.unrendered"
 DEFAULT_OUTPUT_NAME = "judge_training.jsonl"
-TASKS: tuple[str, ...] = ("dedup", "merge")
+TASKS: tuple[str, ...] = ("dedup", "merge", "attach")
+SUPPORTED_FORMATS: tuple[str, ...] = ("sft", "canonical")
 
 
 def _messages(system: str, user: str) -> list[dict[str, str]]:
@@ -91,15 +105,36 @@ def _messages(system: str, user: str) -> list[dict[str, str]]:
 
 
 def _provenance(
-    item: LoadedCase, *, case_id: str, fingerprint: str
-) -> dict[str, str]:
-    """记录来源：来源用例 id / origin / 批次指纹 / 功能（全部原样保留）。"""
-    return {
+    item: LoadedCase,
+    *,
+    case_id: str,
+    fingerprint: str,
+    session_keys: list[str],
+    session_clusters: list[str],
+    evidence_keys: list[str],
+) -> dict[str, Any]:
+    """记录来源：来源用例 id / origin / 批次指纹 / 功能 / 会话与底层证据（全部原样保留）。"""
+    s_keys = sorted(dict.fromkeys(k for k in session_keys if k))
+    s_clusters = sorted(dict.fromkeys(c for c in session_clusters if c))
+    e_keys = sorted(dict.fromkeys(k for k in evidence_keys if k))
+    out: dict[str, Any] = {
         "case_id": case_id,
         "origin": item.case.origin,
+        "source_kind": item.case.source_kind,
         "batch_fingerprint": fingerprint,
         "feature": item.feature,
+        "session_keys": s_keys,
+        "session_clusters": s_clusters,
+        "session_cluster": s_clusters[0] if s_clusters else "",
+        "evidence_keys": e_keys,
     }
+    if item.case.parent_case_ids:
+        out["parent_case_ids"] = sorted(dict.fromkeys(item.case.parent_case_ids))
+    if item.case.parent_fingerprints:
+        out["parent_fingerprints"] = sorted(
+            dict.fromkeys(item.case.parent_fingerprints)
+        )
+    return out
 
 
 def _verify_case_id(
@@ -151,19 +186,16 @@ def _empty_card(title: str, content: str) -> bool:
     return not (title.strip() or content.strip())
 
 
-def build_dedup_record(
+async def _build_dedup_record_async(
     item: LoadedCase,
-) -> tuple[dict[str, Any] | None, str | None, tuple[str, str] | None]:
-    """DedupCase → (训练记录, 跳过原因, 已核验标识)；标识与记录分离返回。
-
-    判官视角：消息A = 已存在候选（items 第一条），消息B = 被判定的新消息。
-    case id 必须与按 identity `[候选 msg_id, query msg_id]` 重算的
-    `store.stable_case_id` 逐字节一致（或为受控手写 id）；批次指纹通过严格
-    形状闸门后**原样保留**——两者都要与来源用例文件逐字节相同，评测侧
-    `--training-ids/--training-fingerprints` 互斥才能成立。多候选正例跳过。
-    """
+    *,
+    sanitizer: TrainingSanitizer,
+    fmt: str = "sft",
+) -> tuple[dict[str, Any] | None, str | None, TrustedIdentifiers | None]:
     case = item.case
     assert isinstance(case, DedupCase)
+    if case.origin == "manual":
+        return None, "acceptance_case_forbidden", None
     expected_id = stable_case_id(
         "dedup", [case.items[0].msg_id, case.query.msg_id]
     )
@@ -180,39 +212,89 @@ def build_dedup_record(
     title_b, quote_b = card_fields(case.query)
     if _empty_card(title_a, quote_a) or _empty_card(title_b, quote_b):
         return None, "empty_content", None
+    case_ctx = await sanitizer.prepare_case_context(
+        [
+            case.items[0].model_dump(exclude_none=True),
+            case.query.model_dump(exclude_none=True),
+        ]
+    )
+    evidence = extract_case_evidence("dedup", case)
+    prov = _provenance(
+        item,
+        case_id=case_id,
+        fingerprint=fingerprint,
+        session_keys=sorted(evidence.session_keys),
+        session_clusters=sorted(evidence.session_clusters),
+        evidence_keys=sorted(evidence.message_keys),
+    )
+    trusted = (
+        TrustedIdentifiers()
+        .with_case_id(case_id)
+        .with_fingerprint(fingerprint)
+        .with_provenance_evidence(
+            session_keys=evidence.session_keys,
+            session_clusters=evidence.session_clusters,
+            evidence_keys=evidence.message_keys,
+            parent_case_ids=case.parent_case_ids,
+            parent_fingerprints=case.parent_fingerprints,
+        )
+    )
+    if fmt == "canonical":
+        in_a = await sanitizer.canonical_input(
+            content=quote_a,
+            sender_name=case.items[0].sender_name,
+            sender_id=case.items[0].sender_id,
+            session_id=case.items[0].session_id,
+            group_name=case.items[0].group_name,
+            source=case.items[0].source,
+            timestamp=case.items[0].timestamp,
+            case_ctx=case_ctx,
+        )
+        in_a["title"] = scrub_text_with_context(title_a, case_ctx)
+        in_b = await sanitizer.canonical_input(
+            content=quote_b,
+            sender_name=case.query.sender_name,
+            sender_id=case.query.sender_id,
+            session_id=case.query.session_id,
+            group_name=case.query.group_name,
+            source=case.query.source,
+            timestamp=case.query.timestamp,
+            case_ctx=case_ctx,
+        )
+        in_b["title"] = scrub_text_with_context(title_b, case_ctx)
+        record: dict[str, Any] = {
+            "schema": JUDGE_CANONICAL_SCHEMA_VERSION,
+            "task": "dedup",
+            "input": {"item_a": in_a, "item_b": in_b},
+            "target": {"same": case.expected.same},
+            "provenance": prov,
+        }
+        return record, None, trusted
     user = _build_dedup_user_message(
-        scrub_text(title_a), scrub_text(quote_a), scrub_text(title_b), scrub_text(quote_b)
+        scrub_text_with_context(title_a, case_ctx),
+        _clip_quote(scrub_text_with_context(quote_a, case_ctx)),
+        scrub_text_with_context(title_b, case_ctx),
+        _clip_quote(scrub_text_with_context(quote_b, case_ctx)),
     )
     record = {
         "task": "dedup",
         "messages": _messages(DEDUP_JUDGE_PROMPT, user),
         "target": json.dumps({"same": case.expected.same}),
-        "provenance": _provenance(
-            item, case_id=case_id, fingerprint=fingerprint
-        ),
+        "provenance": prov,
     }
-    return record, None, (case_id, fingerprint)
+    return record, None, trusted
 
 
-def build_merge_record(
+async def _build_merge_record_async(
     item: LoadedCase,
-) -> tuple[dict[str, Any] | None, str | None, tuple[str, str] | None]:
-    """MergeCase → (训练记录, 跳过原因, 已核验标识)。
-
-    case id 必须与按 `[head.msg_id, tail.msg_id]` 重算的 `stable_case_id`
-    逐字节一致（或受控手写 id）；描述先对完整文本脱敏、再走生产同一条
-    `_clip_desc` 截断：生产 `judge_merge` 对超长描述截到 400 字，导出若送
-    全文，训练样本的 user 消息就与生产实际发送不一致。
-
-    脱敏必须在截断**之前**对完整描述执行：无前缀高熵密钥横跨第 400 个字符
-    时，先截断会把密钥切成不足 32 字符的残片，残片既不再触发高熵规则、也
-    没有 `[TOKEN]` 占位符可供自检识别；随后按「生产 400 字截断」再限长。
-    未命中脱敏规则的长描述，结果与生产截断逐字节相同。
-    回归：`tests/test_export_judge_training.py` 的
-    `test_merge_secret_crossing_clip_boundary_scrubbed_before_clip`。
-    """
+    *,
+    sanitizer: TrainingSanitizer,
+    fmt: str = "sft",
+) -> tuple[dict[str, Any] | None, str | None, TrustedIdentifiers | None]:
     case = item.case
     assert isinstance(case, MergeCase)
+    if case.origin == "manual":
+        return None, "acceptance_case_forbidden", None
     expected_id = stable_case_id(
         "merge", [case.head.msg_id, case.tail.msg_id]
     )
@@ -227,45 +309,252 @@ def build_merge_record(
     title_b, desc_b = card_fields(case.tail)
     if _empty_card(title_a, desc_a) or _empty_card(title_b, desc_b):
         return None, "empty_content", None
+    if case.same_sender is not None or case.delta_seconds is not None:
+        same_sender = case.same_sender
+        delta_seconds = case.delta_seconds
+    else:
+        same_sender, delta_seconds = compute_pair_meta(
+            case.head.sender_id,
+            case.head.sender_name,
+            case.head.timestamp,
+            case.tail.sender_id,
+            case.tail.sender_name,
+            case.tail.timestamp,
+        )
+    case_ctx = await sanitizer.prepare_case_context(
+        [
+            case.head.model_dump(exclude_none=True),
+            case.tail.model_dump(exclude_none=True),
+        ]
+    )
+    evidence = extract_case_evidence("merge", case)
+    prov = _provenance(
+        item,
+        case_id=case_id,
+        fingerprint=fingerprint,
+        session_keys=sorted(evidence.session_keys),
+        session_clusters=sorted(evidence.session_clusters),
+        evidence_keys=sorted(evidence.message_keys),
+    )
+    trusted = (
+        TrustedIdentifiers()
+        .with_case_id(case_id)
+        .with_fingerprint(fingerprint)
+        .with_provenance_evidence(
+            session_keys=evidence.session_keys,
+            session_clusters=evidence.session_clusters,
+            evidence_keys=evidence.message_keys,
+            parent_case_ids=case.parent_case_ids,
+            parent_fingerprints=case.parent_fingerprints,
+        )
+    )
+    if fmt == "canonical":
+        head_in = await sanitizer.canonical_input(
+            content=desc_a,
+            sender_name=case.head.sender_name,
+            sender_id=case.head.sender_id,
+            session_id=case.head.session_id,
+            group_name=case.head.group_name,
+            source=case.head.source,
+            timestamp=case.head.timestamp,
+            case_ctx=case_ctx,
+        )
+        head_in["title"] = scrub_text_with_context(title_a, case_ctx)
+        head_in["key_info"] = scrub_text_with_context(case.head.key_info, case_ctx)
+        tail_in = await sanitizer.canonical_input(
+            content=desc_b,
+            sender_name=case.tail.sender_name,
+            sender_id=case.tail.sender_id,
+            session_id=case.tail.session_id,
+            group_name=case.tail.group_name,
+            source=case.tail.source,
+            timestamp=case.tail.timestamp,
+            case_ctx=case_ctx,
+        )
+        tail_in["title"] = scrub_text_with_context(title_b, case_ctx)
+        tail_in["key_info"] = scrub_text_with_context(case.tail.key_info, case_ctx)
+        record: dict[str, Any] = {
+            "schema": JUDGE_CANONICAL_SCHEMA_VERSION,
+            "task": "merge",
+            "input": {
+                "head": head_in,
+                "tail": tail_in,
+                "same_sender": same_sender,
+                "delta_seconds": delta_seconds,
+            },
+            "target": {"merge": case.expected.merge},
+            "provenance": prov,
+        }
+        return record, None, trusted
     user = _build_merge_user_message(
-        scrub_text(title_a),
-        _clip_desc(scrub_text(desc_a)),
-        scrub_text(title_b),
-        _clip_desc(scrub_text(desc_b)),
+        scrub_text_with_context(title_a, case_ctx),
+        _clip_desc(scrub_text_with_context(desc_a, case_ctx)),
+        scrub_text_with_context(title_b, case_ctx),
+        _clip_desc(scrub_text_with_context(desc_b, case_ctx)),
+        same_sender=same_sender,
+        delta_seconds=delta_seconds,
     )
     record = {
         "task": "merge",
         "messages": _messages(MERGE_JUDGE_PROMPT, user),
         "target": json.dumps({"merge": case.expected.merge}),
-        "provenance": _provenance(
-            item, case_id=case_id, fingerprint=fingerprint
-        ),
+        "provenance": prov,
     }
-    return record, None, (case_id, fingerprint)
+    return record, None, trusted
+
+
+async def _build_attach_record_async(
+    item: LoadedCase,
+    *,
+    sanitizer: TrainingSanitizer,
+    fmt: str = "sft",
+) -> tuple[dict[str, Any] | None, str | None, TrustedIdentifiers | None]:
+    case = item.case
+    assert isinstance(case, AttachCase)
+    if case.origin == "manual":
+        return None, "acceptance_case_forbidden", None
+    expected_id = stable_case_id(
+        "attach", [case.head.msg_id, case.candidate.msg_id]
+    )
+    case_id, reason = _verify_case_id(case.id, expected_id)
+    if reason is not None:
+        return None, reason, None
+    assert case_id is not None
+    fingerprint, reason = _item_fingerprint(item)
+    if reason is not None or fingerprint is None:
+        return None, reason or "unsafe_fingerprint", None
+    head_title, head_desc = card_fields(case.head)
+    cand_text = case.candidate.content
+    if _empty_card(head_title, head_desc) or not cand_text.strip():
+        return None, "empty_content", None
+    same_sender, delta_seconds = compute_pair_meta(
+        case.head.sender_id,
+        case.head.sender_name,
+        case.head.timestamp,
+        case.candidate.sender_id,
+        case.candidate.sender_name,
+        case.candidate.timestamp,
+    )
+    is_reply = case.is_reply_to_head or (
+        bool(case.candidate.reply_to_msg_id)
+        and case.candidate.reply_to_msg_id == case.head.msg_id
+    )
+    case_ctx = await sanitizer.prepare_case_context(
+        [
+            case.head.model_dump(exclude_none=True),
+            case.candidate.model_dump(exclude_none=True),
+        ]
+    )
+    evidence = extract_case_evidence("attach", case)
+    prov = _provenance(
+        item,
+        case_id=case_id,
+        fingerprint=fingerprint,
+        session_keys=sorted(evidence.session_keys),
+        session_clusters=sorted(evidence.session_clusters),
+        evidence_keys=sorted(evidence.message_keys),
+    )
+    trusted = (
+        TrustedIdentifiers()
+        .with_case_id(case_id)
+        .with_fingerprint(fingerprint)
+        .with_provenance_evidence(
+            session_keys=evidence.session_keys,
+            session_clusters=evidence.session_clusters,
+            evidence_keys=evidence.message_keys,
+            parent_case_ids=case.parent_case_ids,
+            parent_fingerprints=case.parent_fingerprints,
+        )
+    )
+    if fmt == "canonical":
+        head_in = await sanitizer.canonical_input(
+            content=head_desc,
+            sender_name=case.head.sender_name,
+            sender_id=case.head.sender_id,
+            session_id=case.head.session_id,
+            group_name=case.head.group_name,
+            source=case.head.source,
+            timestamp=case.head.timestamp,
+            case_ctx=case_ctx,
+        )
+        head_in["title"] = scrub_text_with_context(head_title, case_ctx)
+        head_in["key_info"] = scrub_text_with_context(case.head.key_info, case_ctx)
+        cand_in = await sanitizer.canonical_input(
+            content=cand_text,
+            sender_name=case.candidate.sender_name,
+            sender_id=case.candidate.sender_id,
+            session_id=case.candidate.session_id,
+            group_name=case.candidate.group_name,
+            source=case.candidate.source,
+            timestamp=case.candidate.timestamp,
+            case_ctx=case_ctx,
+        )
+        cand_in["reply_quote"] = scrub_text_with_context(
+            case.candidate.reply_quote, case_ctx
+        )
+        record: dict[str, Any] = {
+            "schema": JUDGE_CANONICAL_SCHEMA_VERSION,
+            "task": "attach",
+            "input": {
+                "head": head_in,
+                "candidate": cand_in,
+                "same_sender": same_sender,
+                "delta_seconds": delta_seconds,
+                "is_reply_to_head": is_reply,
+            },
+            "target": {"attach": case.expected.attach},
+            "provenance": prov,
+        }
+        return record, None, trusted
+    user = _build_attach_user_message(
+        scrub_text_with_context(head_title, case_ctx),
+        _clip_attach_text(scrub_text_with_context(head_desc, case_ctx)),
+        _clip_attach_text(scrub_text_with_context(cand_text, case_ctx)),
+        same_sender=same_sender,
+        delta_seconds=delta_seconds,
+        is_reply_to_head=is_reply,
+    )
+    record = {
+        "task": "attach",
+        "messages": _messages(ATTACH_JUDGE_PROMPT, user),
+        "target": json.dumps({"attach": case.expected.attach}),
+        "provenance": prov,
+    }
+    return record, None, trusted
 
 
 _BUILDERS = {
-    "dedup": build_dedup_record,
-    "merge": build_merge_record,
+    "dedup": _build_dedup_record_async,
+    "merge": _build_merge_record_async,
+    "attach": _build_attach_record_async,
 }
 
 
-def build_records(
+async def build_records_async(
     library: CaseLibrary,
+    *,
+    fmt: str = "sft",
+    sanitizer: TrainingSanitizer | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int], dict[str, int], TrustedIdentifiers]:
-    """按功能顺序构造全部记录；返回 (记录, 各任务条数, 跳过计数, 可信白名单)。
-
-    可信白名单由 builder 随记录**分开返回**的已核验标识构成，绝不从
-    `record.provenance` 反推。记录顺序只由用例加载顺序决定，同一输入重复
-    导出得到逐字节相同的 JSONL（幂等）。
-    """
+    """按功能顺序异步构造全部记录；返回 (记录, 各任务条数, 跳过计数, 可信白名单)。"""
+    if fmt not in SUPPORTED_FORMATS:
+        raise TrainingExportError(
+            f"未知导出格式 {fmt!r}；可选：{'、'.join(SUPPORTED_FORMATS)}"
+        )
+    active_sanitizer = (
+        sanitizer
+        if sanitizer is not None
+        else TrainingSanitizer(pseudonymize_names=False)
+    )
     records: list[dict[str, Any]] = []
-    counts = {"dedup": 0, "merge": 0}
+    counts = {task: 0 for task in TASKS}
     skipped: dict[str, int] = {}
     trusted = TrustedIdentifiers()
     for feature in TASKS:
         for item in library.for_feature(feature):
-            record, reason, verified = _BUILDERS[feature](item)
+            record, reason, item_trusted = await _BUILDERS[feature](
+                item, sanitizer=active_sanitizer, fmt=fmt
+            )
             if record is None:
                 key = reason or "unknown"
                 skipped[key] = skipped.get(key, 0) + 1
@@ -278,10 +567,27 @@ def build_records(
                     )
             records.append(record)
             counts[feature] += 1
-            assert verified is not None
-            trusted = trusted.with_case_id(verified[0])
-            trusted = trusted.with_fingerprint(verified[1])
+            assert item_trusted is not None
+            trusted = trusted.merge(item_trusted)
     return records, counts, skipped, trusted
+
+
+def build_records(
+    library: CaseLibrary,
+    *,
+    fmt: str = "sft",
+    sanitizer: TrainingSanitizer | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int], dict[str, int], TrustedIdentifiers]:
+    """同步便捷入口（兼容已有运行中事件循环的调用方与同步 CLI/测试）。"""
+    coro = build_records_async(library, fmt=fmt, sanitizer=sanitizer)
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
 
 
 def _print_plan(
@@ -290,9 +596,14 @@ def _print_plan(
     skipped: dict[str, int],
     output: Path,
     library: CaseLibrary,
+    *,
+    fmt: str = "sft",
 ) -> None:
-    print(f"计划导出 {len(records)} 条判官训练记录 → {output}")
-    print(f"  按任务：dedup {counts['dedup']} 条、merge {counts['merge']} 条")
+    print(f"计划导出 {len(records)} 条判官训练记录（格式={fmt}）→ {output}")
+    print(
+        f"  按任务：dedup {counts['dedup']} 条、"
+        f"merge {counts['merge']} 条、attach {counts['attach']} 条"
+    )
     if skipped:
         print("  跳过：" + "、".join(f"{k} {v}" for k, v in sorted(skipped.items())))
     if library.bad_files or library.case_errors:
@@ -317,6 +628,12 @@ def main(argv: list[str] | None = None) -> int:
         help="用例目录（可多次）；缺省 = 用户用例目录 + 包内示例目录",
     )
     parser.add_argument(
+        "--format",
+        choices=SUPPORTED_FORMATS,
+        default="sft",
+        help="输出格式：sft（默认，渲染生产 prompt 并按生产口径截断）或 canonical（未渲染未截断脱敏种子）",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="只打印计划与计数，不写任何文件",
@@ -338,12 +655,15 @@ def main(argv: list[str] | None = None) -> int:
     report_case_library(library, scope="判官训练用例扫描")
     if library.total == 0:
         print(
-            "未扫描到任何 dedup/merge 用例——请核对 --cases-dir 或确认用例文件"
+            "未扫描到任何 dedup/merge/attach 用例——请核对 --cases-dir 或确认用例文件"
             "是否存在（空集导出按错误退出，不写空文件）"
         )
         return 2
-    records, counts, skipped, trusted = build_records(library)
-    _print_plan(records, counts, skipped, output, library)
+    sanitizer = TrainingSanitizer(pseudonymize_names=not args.dry_run)
+    records, counts, skipped, trusted = build_records(
+        library, fmt=args.format, sanitizer=sanitizer
+    )
+    _print_plan(records, counts, skipped, output, library, fmt=args.format)
     if not records:
         print("没有任何可导出的记录（全部用例被跳过），不写文件")
         return 2
@@ -351,17 +671,29 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         assert_no_pii(records, trusted=trusted)
+        template_id = (
+            CANONICAL_PROMPT_TEMPLATE_ID
+            if args.format == "canonical"
+            else PROMPT_TEMPLATE_ID
+        )
         manifest = build_manifest(
             task="judge",
             output=output,
             records=len(records),
             counts=counts,
             fingerprints=sorted(trusted.batch_fingerprints),
-            prompt_template_id=PROMPT_TEMPLATE_ID,
+            prompt_template_id=template_id,
             skipped=skipped,
             files=library.files,
             bad_files=library.bad_files,
             case_errors=library.case_errors,
+            extra={
+                "format": args.format,
+                "case_ids": sorted(trusted.case_ids),
+                "evidence_keys": sorted(trusted.evidence_keys),
+                "session_keys": sorted(trusted.session_keys),
+                "session_clusters": sorted(trusted.session_clusters),
+            },
         )
         _data_written, manifest_written = write_export_pair(
             output, records, manifest, inputs=library.read_files

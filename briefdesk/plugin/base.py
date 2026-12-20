@@ -11,7 +11,7 @@ docs/architecture.md「插件框架」。
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -125,6 +125,10 @@ class DedupService(Protocol):
         source: str = "",
         source_quote: str = "",
         allow_image_shortcut: bool | None = None,
+        source_msg_id: str | None = None,
+        member_msg_ids: Sequence[str] | None = None,
+        session_id: str | None = None,
+        msg_time: int | None = None,
     ) -> None: ...
     def remove_items(self, item_ids: list[str]) -> None: ...
     def invalidate_negcache(self, item_ids: list[str]) -> None: ...

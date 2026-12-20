@@ -1,6 +1,6 @@
 # LLM 功能基准测试插件（benchmark）
 
-对四个 LLM 功能（**分类 classify / 去重 dedup / 合并判定 merge / 标题重拟 title**）做**输出质量**评估：与生产管道**同引擎、同 AI 供应商**（真实 API），逐用例判定 + 聚合指标 + 可选 HTML 图表报告。
+对五个 LLM 功能（**分类 classify / 去重 dedup / 合并判定 merge / 活跃卡片附着 attach / 标题重拟 title**）及**顺序会话流回放（`--replay`）**做**输出质量**评估：与生产管道**同引擎、同 AI 供应商**（真实 API），逐用例判定 + 聚合指标 + 可选 HTML 图表报告（兼容渲染历史四功能报告）。
 
 > ⚠️ 运行会**真实调用 AI**（读 `.env` 的 `AI_API_KEY` / `AI_API_BASE` / `AI_MODEL`），按用例数产生 API 费用。以**独立子进程**运行：父子只经文件交换，**运行期间界面照常可用**（写操作、备份与导出都不受影响，列表区显示真实卡片），产物落在用户缓存目录 `benchmark/runs/`（Windows `%LOCALAPPDATA%\briefdesk\Cache\benchmark\runs`）下并按 `BENCHMARK_KEEP_RUNS` 轮转。运行期间 **消息处理会暂停**：实时消息延后到下一轮回填窗口处理（不丢失），结束后如未开启周期同步，请在界面上点一次同步补齐。测试数据请使用虚构/脱敏内容（AGENTS.md 隐私规范）。
 
@@ -47,6 +47,8 @@ CLI 与 Web 共用同一引擎与数据集，适合脚本化跑单功能。
 ```bash
 python -m briefdesk.plugins.benchmark.cli --dry-run          # 校验文件数据集（不调用 AI）
 python -m briefdesk.plugins.benchmark.cli --feature classify  # 跑单功能（文件数据集）
+python -m briefdesk.plugins.benchmark.cli --feature attach    # 跑附着三层评测（检索/判定/写回）
+python -m briefdesk.plugins.benchmark.cli --replay <file>     # 独立隔离子进程跑顺序会话流回放
 python -m briefdesk.plugins.benchmark.cli --charts            # 额外生成 HTML 图表报告
 python -m briefdesk.plugins.benchmark.cli --model deepseek-v4-flash --concurrency 4
 ```

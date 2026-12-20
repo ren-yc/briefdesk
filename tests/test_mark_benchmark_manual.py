@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 
+from briefdesk.plugins.benchmark.schema import canonical_case_digest
 from scripts.eval_denominators import acceptance_denominator, collect_cases
 from scripts.mark_benchmark_manual import (
     build_review_sheet,
@@ -64,6 +65,7 @@ def _classify_case(case_id: str = "case-cls-1") -> dict[str, object]:
         "id": case_id,
         "note": "团购通知应归活动通知",
         "origin": "cards",
+        "source_kind": "real",
         "batch_fingerprint": "fp-cards",
         "messages": [
             {
@@ -89,6 +91,7 @@ def _dedup_case(case_id: str = "case-dd-1") -> dict[str, object]:
         "id": case_id,
         "note": "两条不同消息不应去重",
         "origin": "cards",
+        "source_kind": "real",
         "batch_fingerprint": "fp-cards",
         "items": [{"msg_id": "i1", "content": "历史卡片正文"}],
         "query": {"msg_id": "q1", "content": "新的另一条消息"},
@@ -101,6 +104,7 @@ def _merge_case(case_id: str = "case-mg-1") -> dict[str, object]:
         "id": case_id,
         "note": "不同主体不应合并",
         "origin": "cards",
+        "source_kind": "real",
         "batch_fingerprint": "fp-cards",
         "head": {"msg_id": "h1", "content": "卖苹果"},
         "tail": {"msg_id": "t1", "content": "卖香蕉"},
@@ -113,6 +117,7 @@ def _title_case(case_id: str = "case-tt-1") -> dict[str, object]:
         "id": case_id,
         "note": "标题需含关键信息",
         "origin": "cards",
+        "source_kind": "real",
         "batch_fingerprint": "fp-cards",
         "message": {"msg_id": "t1", "content": "周五团购水果，需要的接龙"},
         "expected": {"keywords": ["团购"]},
@@ -302,8 +307,12 @@ def test_approve_writes_manual_cases_and_audit(
     assert audit["sources"] == ["classify.fromweb.json"]
     assert audit["ts"]
     assert audit["written_files"] == [str(manual_dir / "classify.json")]
-    # audit 同时记录批准时各候选的内容摘要，事后可核对当时批准的是哪一版
+    # audit 记录最终落盘规范摘要（digest_version=2）及批准前候选摘要
+    assert audit["digest_version"] == 2
     assert audit["content_digests"] == {
+        "case-cls-1": canonical_case_digest("classify", payload["cases"][0])
+    }
+    assert audit["source_digests"] == {
         "case-cls-1": case_content_digest(_classify_case())
     }
 
@@ -1863,7 +1872,11 @@ def test_interactive_approves_and_rejects_with_digest_and_full_detail(
     assert len(audit_lines) == 1
     audit = json.loads(audit_lines[0])
     assert audit["ids"] == ["case-yes"]
+    assert audit["digest_version"] == 2
     assert audit["content_digests"] == {
+        "case-yes": canonical_case_digest("classify", payload["cases"][0])
+    }
+    assert audit["source_digests"] == {
         "case-yes": case_content_digest(approved_case)
     }
     rejection_lines = (

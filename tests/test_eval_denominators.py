@@ -77,7 +77,7 @@ def test_unmarked_non_fromweb_files_excluded_from_denominator(
     _write_dataset(
         tmp_path / "cases" / "dedup.json",
         "dedup",
-        [{"id": "e1"}, {"id": "m1", "origin": "manual"}],
+        [{"id": "e1"}, {"id": "m1", "origin": "manual", "source_kind": "real"}],
     )
     cases, _seen, _bad = collect_cases([tmp_path / "cases"])
     by_id = {c["id"]: c for c in cases}
@@ -115,9 +115,11 @@ def test_acceptance_denominator_only_manual() -> None:
     # collect_cases 已按来源文件名补过缺省：这里只测筛选取值本身
     # （无 origin 键的用例不该出现——fromweb 补 cards、其余补 manual）
     cases: list[dict[str, object]] = [
-        {"id": "m", "origin": "manual"},
-        {"id": "c", "origin": "cards"},
-        {"id": "s", "origin": "synthetic"},
+        {"id": "m", "origin": "manual", "source_kind": "real"},
+        {"id": "m-unk", "origin": "manual", "source_kind": "unknown"},
+        {"id": "m-syn", "origin": "manual", "source_kind": "synthetic"},
+        {"id": "c", "origin": "cards", "source_kind": "real"},
+        {"id": "s", "origin": "synthetic", "source_kind": "synthetic"},
     ]
     kept = acceptance_denominator(cases)
     assert {c["id"] for c in kept} == {"m"}
@@ -205,8 +207,18 @@ def test_main_acceptance_only_filters(
         tmp_path / "cases" / "dedup.json",
         "dedup",
         [
-            {"id": "m1", "origin": "manual", "batch_fingerprint": "fp-clean"},
-            {"id": "c1", "origin": "cards", "batch_fingerprint": "fp-leak"},
+            {
+                "id": "m1",
+                "origin": "manual",
+                "source_kind": "real",
+                "batch_fingerprint": "fp-clean",
+            },
+            {
+                "id": "c1",
+                "origin": "cards",
+                "source_kind": "real",
+                "batch_fingerprint": "fp-leak",
+            },
         ],
     )
     # 验收分母只含 manual：cards 的泄漏用例被滤掉后校验通过（manual 用例
@@ -216,11 +228,12 @@ def test_main_acceptance_only_filters(
             "--cases-dir", str(tmp_path / "cases"),
             "--training-fingerprints", "fp-leak",
             "--acceptance-only",
+            "--no-audit-check",
         ]
     )
     out = capsys.readouterr().out
     assert code == 0
-    assert "指纹互斥校验通过" in out
+    assert "防泄漏互斥校验通过" in out
 
 
 # ── 对照实验分母（origin=recorder，剔除入训同源）──
@@ -228,11 +241,12 @@ def test_main_acceptance_only_filters(
 
 def test_comparison_denominator_selects_recorder_and_excludes() -> None:
     cases: list[dict[str, object]] = [
-        {"id": "r-train", "origin": "recorder", "batch_fingerprint": "fp-train"},
-        {"id": "r-id", "origin": "recorder", "batch_fingerprint": "fp-eval"},
-        {"id": "r-keep", "origin": "recorder", "batch_fingerprint": "fp-eval2"},
-        {"id": "man", "origin": "manual", "batch_fingerprint": "fp-clean"},
-        {"id": "cards", "origin": "cards", "batch_fingerprint": ""},
+        {"id": "r-train", "origin": "recorder", "source_kind": "real", "batch_fingerprint": "fp-train"},
+        {"id": "r-id", "origin": "recorder", "source_kind": "real", "batch_fingerprint": "fp-eval"},
+        {"id": "r-keep", "origin": "recorder", "source_kind": "real", "batch_fingerprint": "fp-eval2"},
+        {"id": "r-unk", "origin": "recorder", "source_kind": "unknown", "batch_fingerprint": "fp-eval3"},
+        {"id": "man", "origin": "manual", "source_kind": "real", "batch_fingerprint": "fp-clean"},
+        {"id": "cards", "origin": "cards", "source_kind": "real", "batch_fingerprint": ""},
     ]
     kept = comparison_denominator(
         cases,
@@ -240,10 +254,15 @@ def test_comparison_denominator_selects_recorder_and_excludes() -> None:
         exclude_ids={"r-id"},
     )
     assert [case["id"] for case in kept] == ["r-keep"]
-    # 不提供剔除清单时保留全部 recorder 用例（调用方打印警告）
+    # 不提供剔除清单时保留全部 real recorder 用例（调用方打印警告）
     assert len(comparison_denominator(cases)) == 3
     # 空指纹不参与比对（无法证明同源，也不能凭空值判泄漏）
-    assert [case["id"] for case in comparison_denominator([{"id": "x", "origin": "recorder"}])] == ["x"]
+    assert [
+        case["id"]
+        for case in comparison_denominator(
+            [{"id": "x", "origin": "recorder", "source_kind": "real"}]
+        )
+    ] == ["x"]
 
 
 def test_collect_cases_keeps_same_id_across_origins(tmp_path: Path) -> None:
@@ -254,8 +273,8 @@ def test_collect_cases_keeps_same_id_across_origins(tmp_path: Path) -> None:
         tmp_path / "cases" / "classify.fromweb.json",
         "classify",
         [
-            {"id": "same-id", "origin": "cards", "batch_fingerprint": "fp-cards"},
-            {"id": "same-id", "origin": "recorder", "batch_fingerprint": "fp-rec"},
+            {"id": "same-id", "origin": "cards", "source_kind": "real", "batch_fingerprint": "fp-cards"},
+            {"id": "same-id", "origin": "recorder", "source_kind": "real", "batch_fingerprint": "fp-rec"},
         ],
     )
     default_cases, _seen, _bad = collect_cases([tmp_path / "cases"])
@@ -338,10 +357,10 @@ def test_main_comparison_only_exports_jsonl(
         tmp_path / "cases" / "classify.fromweb.json",
         "classify",
         [
-            {"id": "r1", "origin": "recorder", "batch_fingerprint": "fp-train"},
-            {"id": "r2", "origin": "recorder", "batch_fingerprint": "fp-eval"},
-            {"id": "r3", "origin": "recorder", "batch_fingerprint": "fp-eval2"},
-            {"id": "man", "origin": "manual", "batch_fingerprint": "fp-clean"},
+            {"id": "r1", "origin": "recorder", "source_kind": "real", "batch_fingerprint": "fp-train"},
+            {"id": "r2", "origin": "recorder", "source_kind": "real", "batch_fingerprint": "fp-eval"},
+            {"id": "r3", "origin": "recorder", "source_kind": "real", "batch_fingerprint": "fp-eval2"},
+            {"id": "man", "origin": "manual", "source_kind": "real", "batch_fingerprint": "fp-clean"},
         ],
     )
     ids_file = tmp_path / "training-ids.jsonl"
@@ -368,6 +387,7 @@ def test_main_comparison_only_exports_jsonl(
             "feature": "classify",
             "id": "r2",
             "origin": "recorder",
+            "source_kind": "real",
             "batch_fingerprint": "fp-eval",
         }
     ]
@@ -403,14 +423,15 @@ def test_acceptance_semantics_untouched_by_comparison_flag(
         tmp_path / "cases" / "dedup.json",
         "dedup",
         [
-            {"id": "m1", "origin": "manual", "batch_fingerprint": "fp-clean"},
-            {"id": "r1", "origin": "recorder", "batch_fingerprint": "fp-leak"},
+            {"id": "m1", "origin": "manual", "source_kind": "real", "batch_fingerprint": "fp-clean"},
+            {"id": "r1", "origin": "recorder", "source_kind": "real", "batch_fingerprint": "fp-leak"},
         ],
     )
     code = main(
         [
             "--cases-dir", str(tmp_path / "cases"),
             "--acceptance-only",
+            "--no-audit-check",
             "--training-fingerprints", "fp-leak",
         ]
     )
@@ -420,6 +441,7 @@ def test_acceptance_semantics_untouched_by_comparison_flag(
         [
             "--cases-dir", str(tmp_path / "cases"),
             "--acceptance-only",
+            "--no-audit-check",
         ]
     )
     assert code == 0  # 有 1 条 manual：非空

@@ -506,6 +506,9 @@ class TestMergeAfterRunReembed:
         ), patch(
             "briefdesk.db.get_item_title_snapshot",
             AsyncMock(return_value=("合并后标题", "", "合并后原文", "", 0)),
+        ), patch(
+            "briefdesk.db.get_item_texts_by_ids",
+            AsyncMock(return_value=[]),
         ):
             await MergePlugin().after_run(batch, SimpleNamespace(dedup=engine))
         assert engine._cache[0].title == "合并后标题"

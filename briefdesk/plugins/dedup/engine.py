@@ -16,6 +16,7 @@ import asyncio
 import hashlib
 import json
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from briefdesk import announcements, telemetry
@@ -74,6 +75,11 @@ class CachedItem:
     image_urls: frozenset[str] = frozenset()  # 图片路径集合；空 = 无图（不参与图片短路）
     source_quote: str = ""  # 原文（与 build_item_input 的 source_quote 同源）；空 = 未知（不参与原文短路）
     allow_image_shortcut: bool | None = None  # 显式纯图短路资格（None 时由 source_quote 推导）
+    # 底层原始消息与会话证据（独立于 item_id，用于跨任务训练/评测防泄漏）
+    source_msg_id: str = ""
+    member_msg_ids: tuple[str, ...] = ()
+    session_id: str = ""
+    msg_time: int = 0
 
 
 def _parse_images(raw: str | list[str] | None) -> frozenset[str]:
@@ -161,6 +167,17 @@ def _build_judge_user_message(
         f"消息A：\n标题：{title_a}\n内容：{quote_a}"
         f"\n\n消息B：\n标题：{title_b}\n内容：{quote_b}"
     )
+
+
+# 去重判官正文截断上限（与合并/附着判官对齐）：判重依赖前部主题与关键事实，
+# 截断超长正文/OCR 可显著压低锁内判定延迟与 token 成本；仅作用于判官与负缓存键，
+# 不影响 DB source_quote、精确匹配短路与向量嵌入（向量仍维持 2000 字符）。
+_MAX_JUDGE_QUOTE_CHARS = 400
+
+
+def _clip_quote(text: str) -> str:
+    """把去重判官正文截到上限；短文本原样返回。"""
+    return text if len(text) <= _MAX_JUDGE_QUOTE_CHARS else text[:_MAX_JUDGE_QUOTE_CHARS]
 
 
 def _embedding_text(title: str, quote: str) -> str:
@@ -262,6 +279,10 @@ class DedupEngine(DedupService):
                 image_urls=_parse_images(it.get("image_urls") or ""),
                 source_quote=it.get("source_quote") or "",
                 allow_image_shortcut=it.get("allow_image_shortcut"),
+                source_msg_id=it.get("source_msg_id") or "",
+                member_msg_ids=tuple(it.get("member_msg_ids") or ()),
+                session_id=it.get("session_id") or "",
+                msg_time=int(it.get("msg_time") or 0),
             )
             for it in items
         ]
@@ -304,6 +325,10 @@ class DedupEngine(DedupService):
         source: str = "",
         source_quote: str = "",
         allow_image_shortcut: bool | None = None,
+        source_msg_id: str | None = None,
+        member_msg_ids: Sequence[str] | None = None,
+        session_id: str | None = None,
+        msg_time: int | None = None,
     ) -> None:
         """同步内存追加（嵌入由调用方预计算，本方法不调嵌入 API）。
 
@@ -329,13 +354,25 @@ class DedupEngine(DedupService):
                 target = it
                 break
         if target is not None:
-            # 幂等更新分支：字段全覆盖（缓存条目不做部分更新，避免新旧字段混搭）
+            # 幂等更新分支：字段全覆盖（缓存条目不做部分更新，避免新旧字段混搭）；
+            # 新增底层证据字段采用「省略（None）保留既有值／显式传入替换」语义，
+            # 防止仅更新文本/向量的既有调用方意外清空原始消息与会话证据。
             target.title = title
             target.content_hash = content_hash
             target.image_urls = images
             target.source = source
             target.source_quote = source_quote
             target.allow_image_shortcut = shortcut_ok
+            if source_msg_id is not None:
+                target.source_msg_id = source_msg_id
+            if member_msg_ids is not None:
+                target.member_msg_ids = tuple(
+                    dict.fromkeys(str(m) for m in member_msg_ids if m)
+                )
+            if session_id is not None:
+                target.session_id = session_id
+            if msg_time is not None:
+                target.msg_time = int(msg_time)
         else:
             target = CachedItem(
                 id=item_id,
@@ -345,6 +382,12 @@ class DedupEngine(DedupService):
                 image_urls=images,
                 source_quote=source_quote,
                 allow_image_shortcut=shortcut_ok,
+                source_msg_id=source_msg_id or "",
+                member_msg_ids=tuple(
+                    dict.fromkeys(str(m) for m in (member_msg_ids or ()) if m)
+                ),
+                session_id=session_id or "",
+                msg_time=int(msg_time or 0),
             )
             self._cache.append(target)
         # 负缓存失效钩子（全路径，含新建）：条目文本可能已变（合并重写/
@@ -592,7 +635,10 @@ class DedupEngine(DedupService):
         raw = await asyncio.gather(
             *[
                 self._verdict_with_negcache(
-                    cand, query_key(title, source_quote), title, source_quote
+                    cand,
+                    query_key(title, _clip_quote(source_quote)),
+                    title,
+                    source_quote,
                 )
                 for cand, _ in candidates
             ],
@@ -630,6 +676,8 @@ class DedupEngine(DedupService):
         # 源维度只是读数标注：取属性这一步不能连坐判定——候选用鸭子类型
         # （测试桩/异常形状）时缺 source 也只该退化成空维度，而不是抛错。
         source = getattr(a, "source", "")
+        clipped_a = _clip_quote(a.source_quote)
+        clipped_b = _clip_quote(b_quote)
         for attempt in (1, 2):
             try:
                 resp = await chat(
@@ -638,7 +686,7 @@ class DedupEngine(DedupService):
                         {
                             "role": "user",
                             "content": _build_judge_user_message(
-                                a.title, a.source_quote, b_title, b_quote
+                                a.title, clipped_a, b_title, clipped_b
                             ),
                         },
                     ],
@@ -693,6 +741,10 @@ class DedupEngine(DedupService):
             source_quote=item.source_quote,
             source=item.source,
             image_urls=sorted(item.image_urls),
+            source_msg_id=item.source_msg_id,
+            member_msg_ids=item.member_msg_ids,
+            session_id=item.session_id,
+            msg_time=item.msg_time,
         )
 
     @staticmethod
@@ -1121,7 +1173,7 @@ class DedupEngine(DedupService):
             try:
                 verdict = await self._verdict_with_negcache(
                     strong_cand,
-                    query_key(title, source_quote),
+                    query_key(title, _clip_quote(source_quote)),
                     title,
                     source_quote,
                 )

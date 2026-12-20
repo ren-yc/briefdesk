@@ -4,6 +4,7 @@
   "cases": [
     {
       "id": "mg-001",
+      "source_kind": "synthetic",
       "note": "同一笔团购的连续补充片段 → 应合并",
       "head": {
         "msg_id": "h1",
@@ -27,10 +28,14 @@
         "source": "bench",
         "title": "5本小红书现拍45元"
       },
-      "expected": {"merge": true}
+      "expected": {
+        "merge": true
+      },
+      "origin": "synthetic"
     },
     {
       "id": "mg-002",
+      "source_kind": "synthetic",
       "note": "同一群内两个无关话题 → 不应合并",
       "head": {
         "msg_id": "h1",
@@ -54,10 +59,14 @@
         "source": "bench",
         "title": "收考研数学复习全书"
       },
-      "expected": {"merge": false}
+      "expected": {
+        "merge": false
+      },
+      "origin": "synthetic"
     },
     {
       "id": "mg-003",
+      "source_kind": "synthetic",
       "note": "活动报名主帖 + 补充截止信息 → 应合并",
       "head": {
         "msg_id": "h1",
@@ -81,7 +90,10 @@
         "source": "bench",
         "title": "十佳歌手大赛报名截止补充"
       },
-      "expected": {"merge": true}
+      "expected": {
+        "merge": true
+      },
+      "origin": "synthetic"
     }
   ]
 }

@@ -31,6 +31,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import time
 import uuid
@@ -111,6 +112,7 @@ class _StubProvider(AIProvider):
     """
 
     _MARKERS: tuple[tuple[str, str], ...] = (
+        ('{"attach"', "attach"),
         ('{"merge"', "merge"),
         ("信息去重助手", "dedup"),
         ("重拟一个标题", "title"),
@@ -144,6 +146,8 @@ class _StubProvider(AIProvider):
             elif m.get("role") == "user":
                 user = str(m.get("content") or "")
         feature = next((f for marker, f in self._MARKERS if marker in system), "")
+        if feature == "attach":
+            return _StubResponse('{"attach": false}')
         if feature == "merge":
             return _StubResponse('{"merge": false}')
         if feature == "dedup":
@@ -153,7 +157,7 @@ class _StubProvider(AIProvider):
         if feature == "classify":
             return _StubResponse(json.dumps(await self._classify_payload(user)))
         raise RuntimeError(
-            "AI 替身不认识这次请求（--ai-provider stub 只覆盖基准四个功能的提示词）；"
+            "AI 替身不认识这次请求（--ai-provider stub 只覆盖基准五个功能的提示词）；"
             "需要跑真实供应商请去掉该参数"
         )
 
@@ -176,10 +180,17 @@ class _StubProvider(AIProvider):
         cats = await get_enabled_categories()
         if not cats:
             raise RuntimeError("AI 替身分类失败：scratch 库里没有启用的类别")
-        items = _count_classify_items(user)
+        parsed_items = _parse_classify_items(user)
         data = [
-            {"index": i, "include": True, "category": cats[0]["name"]}
-            for i in range(items)
+            {
+                "index": idx,
+                "include": True,
+                "category": cats[0]["name"],
+                "quote": quote,
+                "key": [quote[:6]] if quote else ["测试"],
+                "time": False,
+            }
+            for idx, quote in parsed_items
         ]
         return {"task": "classify", "data": data}
 
@@ -191,6 +202,28 @@ class _StubProvider(AIProvider):
 
     def embed_model_name(self) -> str:
         return "stub"
+
+
+_CLASSIFY_LINE_RE = re.compile(r"^(\d+):\s+.*?\]\s*:\s*(.+)$")
+
+
+def _parse_classify_items(user: str) -> list[tuple[int, str]]:
+    """解析分类批 user 消息里的 (index, 原文摘录) 列表。
+
+    同时支持当前行号格式（`0: 发送者 [YYYY-MM-DD HH:MM]: 正文`）与历史 JSON 数组格式，
+    并提取原句前部作为 quote 以通过生产分类引擎的接地校验。
+    """
+    items: list[tuple[int, str]] = []
+    for line in user.splitlines():
+        m = _CLASSIFY_LINE_RE.match(line.strip())
+        if m:
+            idx = int(m.group(1))
+            body = m.group(2).strip()
+            items.append((idx, body[:24]))
+    if items:
+        return items
+    count = _count_classify_items(user)
+    return [(i, "") for i in range(count)]
 
 
 def _count_classify_items(user: str) -> int:

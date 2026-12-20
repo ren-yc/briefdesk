@@ -120,11 +120,17 @@ def _load_file_features(
 
 def _dry_stats(feature: str, cases: list) -> dict:
     from briefdesk.plugins.benchmark.schema import (
+        AttachCase,
         ClassifyCase,
         DedupCase,
         MergeCase,
         TitleCase,
     )
+
+    source_kinds: dict[str, int] = {}
+    for c in cases:
+        sk = str(getattr(c, "source_kind", "unknown") or "unknown")
+        source_kinds[sk] = source_kinds.get(sk, 0) + 1
 
     if feature == "classify":
         cls_cases = [c for c in cases if isinstance(c, ClassifyCase)]
@@ -137,9 +143,11 @@ def _dry_stats(feature: str, cases: list) -> dict:
             modes[key] = modes.get(key, 0) + 1
         return {
             "cases": len(cases),
+            "source_kinds": source_kinds,
             "messages": messages,
             "expected": expected,
             "noise": messages - expected,
+            "with_context": sum(1 for c in cls_cases if c.context),
             "categories": cats,
             # 预检把两件"跑完 45 分钟才发现"的事提到调 AI 之前：mode 分布决定
             # 报告能否按切片读数（全是 oov 的一批不能当生产能力看）；纯占位符
@@ -154,6 +162,7 @@ def _dry_stats(feature: str, cases: list) -> dict:
         dd_cases = [c for c in cases if isinstance(c, DedupCase)]
         return {
             "cases": len(cases),
+            "source_kinds": source_kinds,
             "items": sum(len(c.items) for c in dd_cases),
             "same_true": sum(1 for c in dd_cases if c.expected.same),
         }
@@ -161,11 +170,26 @@ def _dry_stats(feature: str, cases: list) -> dict:
         mg_cases = [c for c in cases if isinstance(c, MergeCase)]
         return {
             "cases": len(cases),
+            "source_kinds": source_kinds,
             "merge_true": sum(1 for c in mg_cases if c.expected.merge),
+        }
+    if feature == "attach":
+        at_cases = [c for c in cases if isinstance(c, AttachCase)]
+        return {
+            "cases": len(cases),
+            "source_kinds": source_kinds,
+            "attach_true": sum(1 for c in at_cases if c.expected.attach),
+            "with_candidate_pool": sum(1 for c in at_cases if c.candidate_pool),
+            "with_writeback_expect": sum(
+                1
+                for c in at_cases
+                if c.expected.expected_append_quote or c.expected.expected_times
+            ),
         }
     tt_cases = [c for c in cases if isinstance(c, TitleCase)]
     return {
         "cases": len(cases),
+        "source_kinds": source_kinds,
         # 键名跟着指标口径走：精确匹配率已撤除，这里统计的是「声明了哪类期望」
         "with_title_expected": sum(1 for c in tt_cases if c.expected.title),
         "with_keywords_expected": sum(1 for c in tt_cases if c.expected.keywords),
@@ -226,11 +250,24 @@ def run_dry_run(
             print(
                 f"  用例 {stats['cases']} 条，期望 merge=true {stats['merge_true']} 条"
             )
+        elif f == "attach":
+            print(
+                f"  用例 {stats['cases']} 条，期望 attach=true {stats['attach_true']} 条，"
+                f"含候选池 {stats['with_candidate_pool']} 条，"
+                f"含写回期望 {stats['with_writeback_expect']} 条"
+            )
         else:
             print(
                 f"  用例 {stats['cases']} 条，"
                 f"标题期望 {stats['with_title_expected']} 条，"
                 f"关键词期望 {stats['with_keywords_expected']} 条"
+            )
+        if stats.get("source_kinds"):
+            print(
+                "  source_kind 分布: "
+                + ", ".join(
+                    f"{k}×{n}" for k, n in sorted(stats["source_kinds"].items())
+                )
             )
     return payload
 
@@ -362,7 +399,7 @@ async def run_benchmark(args: argparse.Namespace) -> dict:
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="python -m briefdesk.plugins.benchmark.cli",
-        description="LLM 功能基准测试（classify / dedup / merge / title），"
+        description="LLM 功能基准测试（classify / dedup / merge / attach / title 及 --replay 会话流回放），"
         "真实调用 AI 评估输出质量。",
     )
     parser.add_argument(
@@ -413,6 +450,17 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="额外生成自包含 HTML 图表报告（内联 SVG，无第三方依赖，浏览器直接打开）",
     )
+    parser.add_argument(
+        "--replay",
+        default=None,
+        help="运行顺序会话流回放评测（传 replay 数据集文件或含 replay 数据集的目录；独立子进程隔离执行）",
+    )
+    parser.add_argument(
+        "--ai-provider",
+        choices=("real", "stub"),
+        default="real",
+        help="回放评测使用的 AI 供应商模式（仅 --replay 生效，默认 real）",
+    )
     return parser.parse_args(argv)
 
 
@@ -429,6 +477,34 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s"
     )
     args = _parse_args(argv)
+    if args.replay:
+        from briefdesk.plugins.benchmark.replay import run_replay_dataset_isolated
+
+        try:
+            out_dir = Path(args.out) if args.out else paths.benchmark_reports_dir()
+            payload = run_replay_dataset_isolated(
+                args.replay,
+                ai_provider=args.ai_provider,
+                out_dir=None if args.dry_run else out_dir,
+            )
+        except (DatasetError, FileNotFoundError, json.JSONDecodeError, RuntimeError) as e:
+            print(f"错误: {e}", file=sys.stderr)
+            return 1
+        s = payload["summary"]
+        print("== replay（顺序会话流回放）==")
+        print(
+            f"  用例 {s['cases']} 条（失败 {s['error_cases']}），"
+            f"期望卡 {s['expected_cards']} / 实际卡 {s['actual_cards']} / 匹配 {s['matched_cards']}"
+        )
+        print(
+            f"  card_precision {s['card_precision'] * 100:.1f}% / "
+            f"card_recall {s['card_recall'] * 100:.1f}% / "
+            f"card_f1 {s['card_f1'] * 100:.1f}% / "
+            f"noise_leak {s['noise_leak_count']}"
+        )
+        if payload.get("report_path"):
+            print(f"\n回放报告已导出: {payload['report_path']}")
+        return 0
     features = list(args.feature)
     if "all" in features:
         features = list(FEATURES)

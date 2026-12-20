@@ -1,32 +1,22 @@
-"""评测分母双口径工具 — 验收分母与对照实验分母的分开导出与指纹互斥校验。
+"""评测分母双口径工具 — 验收分母三重校验、对照分母隔离与跨任务全证据防泄漏。
 
-双口径约定（**两套口径不可混用**）：
-- **验收分母**：只认人工核对用例（origin=manual）——benchmark 验收门的
-  唯一分母；fromweb 自标用例（期望=管道自身判定）与合成用例永不入内。
-- **对照实验分母**：recorder 观察导出的 held-out 子集（批次指纹与入训
-  记录互斥、可选 id 级对撞）——联合 vs 独立 adapter 对照实验专用，不与
-  验收分母混用；它衡量的是「同源观察数据上的相对差异」，不是验收指标。
+双口径约定（两套口径不可混用）：
+- 验收分母（`--acceptance-only`）：必须同时满足三重门槛：
+  1. `origin == "manual"`；
+  2. `source_kind == "real"`（`unknown` / `synthetic` 一律踢出，绝不静默视作 real）；
+  3. 审计留痕核验：读取 `annotations.log`（仅认可 `digest_version >= 2` 最终落盘摘要），
+     使用 `schema.canonical_case_digest` 与当前落盘纯字典逐字节比对，拦截手工篡改或未核定数据。
+- 对照实验分母（`--comparison-only`）：仅取 `origin == "recorder"` 且 `source_kind == "real"`
+  的子集，按全证据维度剔除入训同源，仅供联合 vs 独立 adapter 对照实验，绝不混入验收分母。
 
-本脚本提供三个只读/单点写出的能力：
-  1. 汇总：扫描用例目录，按 (feature, origin, batch_fingerprint) 分组计数；
-  2. 互斥校验：给定训练记录的指纹清单（文件或逗号分隔），验证评测集里
-     没有任何用例与入训记录共享指纹（泄漏 = 评测分母被同源数据污染，
-     指标会虚高，属硬性失败）；
-  3. 对照实验分母导出（`--comparison-only` + `--out`）：选 origin=recorder
-     的用例，剔除与入训批次共享指纹的批（`--training-fingerprints`）及
-     id 级交集（`--training-ids`），输出 JSONL 清单供对照实验专用。该模式
-     采集保留同 id 的跨来源记录（store 合并键是 (origin, id)）；验收分母的
-     去重口径与退出码保持不变。
-
-用例来源字段（origin/batch_fingerprint）由 export_fromweb 单点写入
-（origin=cards；指纹按批内容派生——同一构造路径的同批用例重导同指纹，
-与入训记录共享指纹的用例即判泄漏）。跨构造路径（recorder 构造 vs cards
-构造同一底层数据）按功能分界：classify/merge 的 id 都以消息 id 集为材料、
-同源共享指纹；dedup/title 两侧 id 口径不同、不共享——这两类的跨路径
-同源互斥请用入训时的 id 清单做 id 级对撞。人工核对数据集手工维护
-origin=manual；训练数据构建侧记录入训批次的指纹清单。
-注意指纹是整批口径：批次增删用例后指纹改变，新旧批次交集成员不再共享
-旧批指纹——成员级互斥同样以入训 id 清单对撞（`--training-ids`）。
+跨任务防泄漏互斥：
+- 复用包内单点 `briefdesk.plugins.benchmark.schema.extract_case_evidence`，覆盖
+  `fingerprint` / `case_id` / `message_key`（全成员 + `source_msg_id` + `burst_msg_ids` +
+  `member_msg_ids` + `context` + `candidate_pool`）以及会话级 `session_key`（默认
+  `--cluster-granularity session`）或日桶级 `session_clusters`（`--cluster-granularity day`，
+  不以 `session_key` 兜底覆盖日桶）；
+- 支持 `--training-fingerprints`、`--training-ids`、`--training-manifest` 与 `--training-jsonl`；
+- 严格「先校验、后写盘」：任何互斥违规立即返回退出码 1，绝不写残缺 `--out` 文件。
 """
 
 from __future__ import annotations
@@ -34,35 +24,66 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
-# 源码直跑引导：`python scripts/eval_denominators.py` 时 sys.path[0] 是
-# scripts/，仓库根既提供 `scripts` 包、也决定导入哪一份 `briefdesk`（editable
-# 安装可能指向别的工作树）。路径已在搜索路径时不重复插入，包内导入不受影响。
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if __package__ in (None, "") and str(_REPO_ROOT) not in sys.path:
-    # 仅源码直跑时引导；作为 scripts.* 包导入时不改搜索路径（不污染库内导入）
     sys.path.insert(0, str(_REPO_ROOT))
+
+from briefdesk.plugins.benchmark.schema import (
+    CaseEvidence,
+    DatasetError,
+    canonical_case_digest,
+    extract_case_evidence,
+)
+from scripts.export_training_common import configure_stdio
+
+
+@dataclass
+class TrainingEvidence:
+    """入训数据集合并后的全维度防泄漏证据。"""
+
+    fingerprints: set[str] = field(default_factory=set)
+    case_ids: set[str] = field(default_factory=set)
+    message_keys: set[str] = field(default_factory=set)
+    session_keys: set[str] = field(default_factory=set)
+    session_clusters: set[str] = field(default_factory=set)
+    legacy_jsonl_missing_session_keys: int = 0
+    legacy_jsonl_missing_session_clusters: int = 0
+
+    def is_empty(self) -> bool:
+        return not (
+            self.fingerprints
+            or self.case_ids
+            or self.message_keys
+            or self.session_keys
+            or self.session_clusters
+        )
+
+    def merge(self, other: TrainingEvidence) -> None:
+        self.fingerprints.update(other.fingerprints)
+        self.case_ids.update(other.case_ids)
+        self.message_keys.update(other.message_keys)
+        self.session_keys.update(other.session_keys)
+        self.session_clusters.update(other.session_clusters)
+        self.legacy_jsonl_missing_session_keys += (
+            other.legacy_jsonl_missing_session_keys
+        )
+        self.legacy_jsonl_missing_session_clusters += (
+            other.legacy_jsonl_missing_session_clusters
+        )
 
 
 def collect_cases(
     cases_dirs: list[Path],
     *,
     keep_origins: bool = False,
-) -> tuple[list[dict[str, object]], int, int]:
-    """扫描目录下全部 *.json 数据集，展平为用例列表。
-
-    返回 (用例列表, 扫描文件数, 坏文件数)。非法/损坏文件跳过（计数并
-    继续）——汇总工具不应因一个坏文件失明全部；但坏文件数会在 main 输出，
-    全部目录为空/缺失时 main 按错误退出（防「扫不到=通过」的假绿）。
-
-    去重键默认是 (feature, id)（首个文件胜出，命名序）——同一用例的多份
-    副本只计一次，与既有验收口径一致。`keep_origins=True` 把 origin 纳入
-    去重键：对照实验分母需要保留同 id 的 cards/recorder 两条记录（store 的
-    合并键就是 (origin, id)），否则后出现的 recorder 来源会被当成重复丢掉。
-    两种键只在对照模式切换，验收分母的采集口径保持原样。
-    """
-    cases: list[dict[str, object]] = []
+) -> tuple[list[dict[str, Any]], int, int]:
+    """扫描目录下全部 *.json 数据集，展平为用例列表并保留原始纯字典 `_raw_case`。"""
+    cases: list[dict[str, Any]] = []
     seen_files = 0
     bad_files = 0
     seen: set[Path] = set()
@@ -71,6 +92,8 @@ def collect_cases(
             continue
         seen.add(base)
         for path in sorted(base.glob("*.json")):
+            if path.name.endswith(".manifest.json"):
+                continue
             seen_files += 1
             try:
                 raw = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -80,29 +103,30 @@ def collect_cases(
             if not isinstance(raw, dict) or not isinstance(raw.get("cases"), list):
                 bad_files += 1
                 continue
-            # 文件名形态：<feature>.json（手写数据集）或 <feature>.fromweb.json
-            # （导出文件）；stem 剥掉 .json 保留 fromweb 标记供缺省归类
             stem = path.name[: -len(".json")]
-            feature = str(raw.get("feature") or stem.removesuffix(".fromweb"))
-            # 存量缺省：origin 字段出现之前的文件没有该键。fromweb 文件是
-            # export_fromweb 产物（来源 cards）——期望=管道自身判定，方向
-            # 明确可缺省；**非 fromweb 文件一律归 unmarked（不入验收分母）**：
-            # 无标注的手写/示例文件无法证明经过人工核对，fail-open 进分母
-            # 会让指标虚高（宁可分母偏小也不掺假）。缺省只补给**无键**的
-            # 用例，显式 origin 永不覆盖。
-            default_origin = "cards" if stem.endswith(".fromweb") else "unmarked"
+            is_export_like = stem.endswith((".fromweb", ".candidates"))
+            inferred_feature = (
+                stem.removesuffix(".fromweb")
+                .removesuffix(".candidates")
+                .removesuffix(".example")
+            )
+            feature = str(raw.get("feature") or inferred_feature)
+            default_origin = "cards" if is_export_like else "unmarked"
             for entry in raw["cases"]:
                 if not isinstance(entry, dict):
                     continue
+                # 原始落盘纯字典单独存放，绝不混入扫描元字段，供 canonical_case_digest 审计比对
+                raw_copy = dict(entry)
                 item = dict(entry)
                 item.setdefault("feature", feature)
                 item.setdefault("origin", default_origin)
+                item.setdefault("source_kind", "unknown")
                 item["_file"] = path.name
+                item["_dir"] = str(path.parent)
+                item["_raw_case"] = raw_copy
                 cases.append(item)
-    # 去重：首个文件胜出（sorted 已按文件名定序）。默认按 (feature, id)（与
-    # 既有汇总/验收口径一致）；对照实验分母保留跨来源的同 id 记录——store
-    # 的合并键是 (origin, id)，只按 id 去重会丢掉后出现的 recorder 来源。
-    deduped: dict[tuple[object, ...], dict[str, object]] = {}
+
+    deduped: dict[tuple[object, ...], dict[str, Any]] = {}
     for case in cases:
         feature = str(case.get("feature", "?"))
         case_id = case.get("id")
@@ -115,7 +139,7 @@ def collect_cases(
 
 
 def summarize(
-    cases: list[dict[str, object]],
+    cases: list[dict[str, Any]],
 ) -> list[tuple[str, str, str, int]]:
     """按 (feature, origin, fingerprint) 分组计数，排序返回。"""
     counts: dict[tuple[str, str, str], int] = {}
@@ -128,55 +152,202 @@ def summarize(
     return sorted((k[0], k[1], k[2], n) for k, n in counts.items())
 
 
-def acceptance_denominator(
-    cases: list[dict[str, object]],
-) -> list[dict[str, object]]:
-    """验收分母 = 仅人工核对用例（origin=manual）。
+def load_audit_digests(
+    audit_paths: list[Path],
+) -> tuple[dict[tuple[str, str], set[str]], int]:
+    """读取 annotations.log，返回 `({(feature, id): {final_digest}}, legacy_rows)`。
 
-    注意：origin 缺失时**不**在此处缺省——collect_cases 已按来源文件名
-    补过缺省（fromweb 文件 → cards）。fromweb 自标（cards）与合成
-    （synthetic）用例的期望来自管道自身判定，混入验收分母会让指标对
-    「管道一致性」虚高——按批次级切分纪律硬性排除。
+    仅认可 `digest_version >= 2` 的最终落盘规范摘要行；旧版候选摘要行计数记入
+    `legacy_rows` 而不放行（要求重新人工核对）。
     """
-    return [c for c in cases if c.get("origin") == "manual"]
+    digests: dict[tuple[str, str], set[str]] = {}
+    legacy_rows = 0
+    seen_paths: set[Path] = set()
+    for path in audit_paths:
+        resolved = path.resolve()
+        if resolved in seen_paths or not resolved.is_file():
+            continue
+        seen_paths.add(resolved)
+        try:
+            text = resolved.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for line in text.split("\n"):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                entry = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            version = entry.get("digest_version")
+            if not isinstance(version, int) or isinstance(version, bool) or version < 2:
+                legacy_rows += 1
+                continue
+            case_features = entry.get("case_features")
+            features_list = entry.get("features")
+            content_digests = entry.get("content_digests")
+            if not isinstance(content_digests, dict):
+                continue
+            fallback_feat = (
+                features_list[0]
+                if isinstance(features_list, list)
+                and len(features_list) == 1
+                and isinstance(features_list[0], str)
+                else ""
+            )
+            for cid, digest in content_digests.items():
+                if not isinstance(cid, str) or not isinstance(digest, str) or not digest:
+                    continue
+                feat = (
+                    case_features.get(cid)
+                    if isinstance(case_features, dict)
+                    else fallback_feat
+                )
+                if isinstance(feat, str) and feat:
+                    digests.setdefault((feat, cid), set()).add(digest)
+    return digests, legacy_rows
+
+
+def acceptance_denominator_detailed(
+    cases: list[dict[str, Any]],
+    *,
+    audit_paths: list[Path] | None = None,
+    verify_audit: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """验收分母三重强校验：origin==manual + source_kind==real + 最终规范摘要审计留痕。"""
+    stats = {
+        "rejected_origin": 0,
+        "rejected_source_kind": 0,
+        "unaudited_manual": 0,
+        "audit_digest_mismatch": 0,
+        "legacy_audit_rows": 0,
+    }
+    audited: dict[tuple[str, str], set[str]] = {}
+    if verify_audit:
+        paths_to_read: list[Path] = list(audit_paths or [])
+        if not paths_to_read:
+            dirs = {
+                Path(str(c["_dir"]))
+                for c in cases
+                if c.get("_dir")
+            }
+            paths_to_read = [d / "annotations.log" for d in sorted(dirs)]
+        audited, legacy_rows = load_audit_digests(paths_to_read)
+        stats["legacy_audit_rows"] = legacy_rows
+
+    kept: list[dict[str, Any]] = []
+    for case in cases:
+        if case.get("origin") != "manual":
+            stats["rejected_origin"] += 1
+            continue
+        if case.get("source_kind") != "real":
+            stats["rejected_source_kind"] += 1
+            continue
+        if verify_audit:
+            feature = str(case.get("feature") or "")
+            cid = str(case.get("id") or "")
+            expected_digests = audited.get((feature, cid))
+            if not expected_digests:
+                stats["unaudited_manual"] += 1
+                continue
+            raw_case = case.get("_raw_case")
+            payload = raw_case if isinstance(raw_case, Mapping) else case
+            try:
+                actual_digest = canonical_case_digest(feature, payload)
+            except DatasetError:
+                stats["audit_digest_mismatch"] += 1
+                continue
+            if actual_digest not in expected_digests:
+                stats["audit_digest_mismatch"] += 1
+                continue
+        kept.append(case)
+    return kept, stats
+
+
+def acceptance_denominator(
+    cases: list[dict[str, Any]],
+    *,
+    audit_paths: list[Path] | None = None,
+    verify_audit: bool = False,
+) -> list[dict[str, Any]]:
+    """验收分母：仅保留 origin=manual 且 source_kind=real（开启 verify_audit 时再核验审计摘要）。"""
+    kept, _stats = acceptance_denominator_detailed(
+        cases, audit_paths=audit_paths, verify_audit=verify_audit
+    )
+    return kept
+
+
+def _case_evidence_for(case: Mapping[str, Any]) -> CaseEvidence:
+    feature = str(case.get("feature") or "")
+    raw_case = case.get("_raw_case")
+    payload = raw_case if isinstance(raw_case, Mapping) else case
+    return extract_case_evidence(feature, payload)
+
+
+def _evidence_conflict_reasons(
+    case: Mapping[str, Any],
+    training: TrainingEvidence,
+    *,
+    cluster_granularity: str = "session",
+) -> list[str]:
+    ev = _case_evidence_for(case)
+    reasons: list[str] = []
+    fp_hit = sorted(ev.fingerprints & training.fingerprints)
+    if fp_hit:
+        reasons.append(f"fingerprint={','.join(fp_hit)}")
+    id_hit = sorted(ev.case_ids & training.case_ids)
+    if id_hit:
+        reasons.append(f"case_id={','.join(id_hit)}")
+    msg_hit = sorted(ev.message_keys & training.message_keys)
+    if msg_hit:
+        reasons.append(f"message_key={','.join(msg_hit[:3])}")
+    if cluster_granularity == "day":
+        # day 粒度严格使用多日桶 session_clusters，绝不用 session_keys 兜底覆盖
+        sc_hit = sorted(ev.session_clusters & training.session_clusters)
+        if sc_hit:
+            reasons.append(f"session_cluster={','.join(sc_hit[:3])}")
+    else:
+        sk_hit = sorted(ev.session_keys & training.session_keys)
+        if sk_hit:
+            reasons.append(f"session_key={','.join(sk_hit[:3])}")
+    return reasons
 
 
 def comparison_denominator(
-    cases: list[dict[str, object]],
+    cases: list[dict[str, Any]],
     *,
     exclude_fingerprints: set[str] | None = None,
     exclude_ids: set[str] | None = None,
-) -> list[dict[str, object]]:
-    """对照实验分母 = 观察导出的 recorder 用例，剔除与入训记录同源的部分。
+    training_evidence: TrainingEvidence | None = None,
+    cluster_granularity: str = "session",
+) -> list[dict[str, Any]]:
+    """对照实验分母 = origin=recorder 且 source_kind=real，按全证据维度剔除入训同源。"""
+    combined = TrainingEvidence(
+        fingerprints=set(exclude_fingerprints or set()),
+        case_ids=set(exclude_ids or set()),
+    )
+    if training_evidence is not None:
+        combined.merge(training_evidence)
 
-    与验收分母（`acceptance_denominator`）互斥的两套口径：这里选
-    origin=recorder（期望=管道处理时点的判定），再剔除批次指纹与入训记录
-    重叠的批（`batch_fingerprint ∈ exclude_fingerprints`）和 id 级交集
-    （`id ∈ exclude_ids`）。空指纹不参与比对（历史用例可能没有戳记，不能
-    证明同源、也不能凭空值判泄漏）。
-    """
-    excluded_fingerprints = exclude_fingerprints or set()
-    excluded_ids = exclude_ids or set()
-    kept: list[dict[str, object]] = []
+    kept: list[dict[str, Any]] = []
     for case in cases:
         if case.get("origin") != "recorder":
             continue
-        fingerprint = str(case.get("batch_fingerprint") or "")
-        if fingerprint and fingerprint in excluded_fingerprints:
+        if case.get("source_kind") != "real":
             continue
-        if str(case.get("id")) in excluded_ids:
+        if not combined.is_empty() and _evidence_conflict_reasons(
+            case, combined, cluster_granularity=cluster_granularity
+        ):
             continue
         kept.append(case)
     return kept
 
 
 def load_training_fingerprints(raw: str) -> set[str]:
-    """解析入训批次指纹：逗号分隔清单，或 `@文件`（每行一个）。
-
-    文件按 LF 拆行（不用 `str.splitlines()`）：这里虽是纯文本清单，仍与训练
-    JSONL 的读入口径保持一致，避免正文里的 U+2028 被当成行分隔符。
-    文件不可读时 OSError 原样抛出，由 `main` 转成可操作的错误输出与退出码。
-    """
+    """解析入训批次指纹：逗号分隔清单，或 `@文件`（每行一个）。"""
     if not raw.startswith("@"):
         return {item.strip() for item in raw.split(",") if item.strip()}
     path = Path(raw[1:])
@@ -185,22 +356,7 @@ def load_training_fingerprints(raw: str) -> set[str]:
 
 
 def load_training_ids(raw: str) -> set[str]:
-    """解析入训 id 清单：逗号分隔，或 `@文件`（纯 id 行或训练记录 JSONL）。
-
-    训练记录 JSONL 取自导出脚本的产出：优先取记录里的 `id`，没有时取
-    `provenance.case_id`——两者都能与评测用例的 `id` 做成员级对撞。
-    认不出 id 的行跳过（清单里混入注释/空行不影响比对）。
-    纯文本行若恰好是合法 JSON 标量（`true`/`false`/`null`/数字），保留原始
-    行作为 ID：这些字符串本身符合受支持的手写 ID 形状（筛选训练导出也接受
-    它们，含 origin=recorder 的用例），丢弃会让同一个入训 ID 改用 `@文件`
-    提供时重新进入对照分母，且清单里还有其它有效 ID 时不会打印缺排除清单
-    的警告。
-    JSONL 只按 LF 拆行：正文里有 U+2028 的训练记录用 `str.splitlines()` 会被
-    切成不含 `provenance.case_id` 的碎片，该 ID 静默漏出排除集合。
-    回归：`tests/test_eval_denominators.py` 的
-    `test_load_training_ids_keeps_json_scalar_lines` 与
-    `test_load_training_ids_u2028_keeps_record_boundary`。
-    """
+    """解析入训 id 清单：逗号分隔，或 `@文件`（纯 id 行或训练记录 JSONL）。"""
     if not raw.startswith("@"):
         return {item.strip() for item in raw.split(",") if item.strip()}
     path = Path(raw[1:])
@@ -227,30 +383,114 @@ def load_training_ids(raw: str) -> set[str]:
                 if isinstance(case_id, str) and case_id:
                     ids.add(case_id)
         else:
-            # JSON 标量（布尔/null/数字）：不是记录外壳，按纯文本 ID 行处理
             ids.add(line)
     return ids
 
 
-def check_disjoint(
-    cases: list[dict[str, object]], training_fingerprints: set[str]
-) -> list[str]:
-    """指纹互斥校验：返回违规描述列表（空 = 无泄漏）。
+def load_training_manifest(path: Path) -> TrainingEvidence:
+    """从训练导出 `*.manifest.json` 读取全维度防泄漏证据。"""
+    raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(raw, dict):
+        raise TypeError(f"manifest 不是 JSON 对象: {path}")
+    ev = TrainingEvidence()
+    for field_name, target in (
+        ("fingerprints", ev.fingerprints),
+        ("case_ids", ev.case_ids),
+        ("evidence_keys", ev.message_keys),
+        ("session_keys", ev.session_keys),
+        ("session_clusters", ev.session_clusters),
+    ):
+        values = raw.get(field_name)
+        if isinstance(values, list):
+            for v in values:
+                if isinstance(v, str) and v.strip():
+                    target.add(v.strip())
+    return ev
 
-    与入训记录共享 batch_fingerprint 的用例（无论 origin）一律判泄漏。
-    """
+
+def load_training_jsonl(path: Path) -> TrainingEvidence:
+    """从训练导出 JSONL 读取每条记录 `provenance` 的全维度防泄漏证据。"""
+    ev = TrainingEvidence()
+    for line in path.read_text(encoding="utf-8").split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            record = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict):
+            continue
+        prov = record.get("provenance")
+        if not isinstance(prov, dict):
+            continue
+        cid = prov.get("case_id")
+        if isinstance(cid, str) and cid.strip():
+            ev.case_ids.add(cid.strip())
+        fp = prov.get("batch_fingerprint")
+        if isinstance(fp, str) and fp.strip():
+            ev.fingerprints.add(fp.strip())
+        for pid in prov.get("parent_case_ids") or ():
+            if isinstance(pid, str) and pid.strip():
+                ev.case_ids.add(pid.strip())
+        for pfp in prov.get("parent_fingerprints") or ():
+            if isinstance(pfp, str) and pfp.strip():
+                ev.fingerprints.add(pfp.strip())
+        for ek in prov.get("evidence_keys") or ():
+            if isinstance(ek, str) and ek.strip():
+                ev.message_keys.add(ek.strip())
+
+        if "session_keys" in prov and isinstance(prov["session_keys"], list):
+            for sk in prov["session_keys"]:
+                if isinstance(sk, str) and sk.strip():
+                    ev.session_keys.add(sk.strip())
+        else:
+            ev.legacy_jsonl_missing_session_keys += 1
+
+        has_clusters = False
+        if "session_clusters" in prov and isinstance(prov["session_clusters"], list):
+            has_clusters = True
+            for sc in prov["session_clusters"]:
+                if isinstance(sc, str) and sc.strip():
+                    ev.session_clusters.add(sc.strip())
+        single_cluster = prov.get("session_cluster")
+        if isinstance(single_cluster, str) and single_cluster.strip():
+            has_clusters = True
+            ev.session_clusters.add(single_cluster.strip())
+        if not has_clusters:
+            ev.legacy_jsonl_missing_session_clusters += 1
+    return ev
+
+
+def check_disjoint(
+    cases: list[dict[str, Any]],
+    training_fingerprints: set[str],
+    *,
+    training_evidence: TrainingEvidence | None = None,
+    cluster_granularity: str = "session",
+) -> list[str]:
+    """跨任务全证据互斥校验：返回违规描述列表（空 = 无泄漏）。"""
+    combined = TrainingEvidence(fingerprints=set(training_fingerprints))
+    if training_evidence is not None:
+        combined.merge(training_evidence)
+    if combined.is_empty():
+        return []
     violations: list[str] = []
     for case in cases:
-        fp = str(case.get("batch_fingerprint", ""))
-        if fp and fp in training_fingerprints:
+        reasons = _evidence_conflict_reasons(
+            case, combined, cluster_granularity=cluster_granularity
+        )
+        if reasons:
             violations.append(
-                f"泄漏: 用例 {case.get('id', '?')}（origin={case.get('origin', 'manual')}，"
-                f"文件 {case.get('_file', '?')}）与入训记录共享指纹 {fp}"
+                f"泄漏: 用例 {case.get('id', '?')}（feature={case.get('feature', '?')}，"
+                f"origin={case.get('origin', 'manual')}，"
+                f"文件 {case.get('_file', '?')}）命中入训同源 [{'; '.join(reasons)}]"
             )
     return violations
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_stdio()
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--cases-dir",
@@ -261,31 +501,56 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--training-fingerprints",
         default="",
-        help="入训记录的批次指纹（逗号分隔清单或 @文件路径）；提供即做互斥校验，"
-        "对照实验分母模式下同时用于剔除同源批",
-    )
-    parser.add_argument(
-        "--acceptance-only",
-        action="store_true",
-        help="只看验收分母（origin=manual）",
-    )
-    parser.add_argument(
-        "--comparison-only",
-        action="store_true",
-        help="只看对照实验分母（origin=recorder，剔除入训同源）；"
-        "与 --acceptance-only 互斥，两套口径不可混用",
+        help="入训记录的批次指纹（逗号分隔清单或 @文件路径）",
     )
     parser.add_argument(
         "--training-ids",
         default="",
-        help="入训记录 id 清单（逗号分隔或 @文件；纯 id 行或训练记录 JSONL），"
-        "对照实验分母模式下做成员级剔除；需与 --comparison-only 同用",
+        help="入训记录 id 清单（逗号分隔或 @文件；纯 id 行或训练记录 JSONL）",
+    )
+    parser.add_argument(
+        "--training-manifest",
+        action="append",
+        default=None,
+        help="训练导出 manifest 文件路径（可多次，自动汇入全证据防泄漏键）",
+    )
+    parser.add_argument(
+        "--training-jsonl",
+        action="append",
+        default=None,
+        help="训练导出 JSONL 文件路径（可多次，自动汇入每条 provenance 全证据防泄漏键）",
+    )
+    parser.add_argument(
+        "--cluster-granularity",
+        choices=("session", "day"),
+        default="session",
+        help="会话簇互斥粒度：session（默认保守会话级）或 day（按固定日桶，不以会话键兜底）",
+    )
+    parser.add_argument(
+        "--acceptance-only",
+        action="store_true",
+        help="只看验收分母（强校验 origin=manual + source_kind=real + 审计留痕）",
+    )
+    parser.add_argument(
+        "--audit-log",
+        action="append",
+        default=None,
+        help="显式指定 annotations.log 路径（可多次；缺省读取用例目录下的 annotations.log）",
+    )
+    parser.add_argument(
+        "--no-audit-check",
+        action="store_true",
+        help="关闭 --acceptance-only 的 annotations.log 摘要校验（仅限只读诊断）",
+    )
+    parser.add_argument(
+        "--comparison-only",
+        action="store_true",
+        help="只看对照实验分母（origin=recorder 且 source_kind=real，剔除入训同源）",
     )
     parser.add_argument(
         "--out",
         default=None,
-        help="对照实验分母 JSONL 清单输出路径（文件或目录）；"
-        "需与 --comparison-only 同用；缺省不写文件",
+        help="对照实验分母 JSONL 清单输出路径（文件或目录；先校验后写盘，禁止写进仓库目录）",
     )
     args = parser.parse_args(argv)
 
@@ -298,8 +563,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.out and not args.comparison_only:
         print("--out 只用于导出对照实验分母清单，必须与 --comparison-only 同时使用")
         return 2
-    if args.training_ids and not args.comparison_only:
-        print("--training-ids 只用于对照实验分母的成员级剔除，必须与 --comparison-only 同时使用")
+    if (
+        args.training_ids
+        and not args.comparison_only
+        and not args.acceptance_only
+        and not args.training_manifest
+        and not args.training_jsonl
+    ):
+        print("--training-ids 需配合 --comparison-only 或 --acceptance-only 使用")
         return 2
 
     if args.cases_dir:
@@ -315,7 +586,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     existing_dirs = [d for d in dirs if d.is_dir()]
     if not cases:
-        # 防假绿：扫不到任何用例时互斥校验毫无意义——按错误退出并说明原因
         print(
             f"未扫描到任何用例（目录 {len(dirs)} 个、存在 {len(existing_dirs)} 个、"
             f"扫描文件 {seen_files} 个、坏文件 {bad_files} 个）——"
@@ -329,109 +599,168 @@ def main(argv: list[str] | None = None) -> int:
             "人工核对数据集请显式标注 origin=manual"
         )
 
-    training_fingerprints: set[str] = set()
+    training = TrainingEvidence()
     if args.training_fingerprints:
         try:
-            training_fingerprints = load_training_fingerprints(
-                args.training_fingerprints
+            training.fingerprints.update(
+                load_training_fingerprints(args.training_fingerprints)
             )
         except OSError as e:
             print(f"指纹清单不可读：{args.training_fingerprints[1:]}（{e}）")
             return 2
-    training_ids: set[str] = set()
     if args.training_ids:
         try:
-            training_ids = load_training_ids(args.training_ids)
+            training.case_ids.update(load_training_ids(args.training_ids))
         except OSError as e:
             print(f"id 清单不可读：{args.training_ids[1:]}（{e}）")
             return 2
+    for m_path in args.training_manifest or ():
+        try:
+            training.merge(load_training_manifest(Path(m_path)))
+        except (OSError, TypeError, ValueError, json.JSONDecodeError) as e:
+            print(f"训练 manifest 不可读：{m_path}（{e}）")
+            return 2
+    for j_path in args.training_jsonl or ():
+        try:
+            training.merge(load_training_jsonl(Path(j_path)))
+        except (OSError, UnicodeDecodeError) as e:
+            print(f"训练 JSONL 不可读：{j_path}（{e}）")
+            return 2
+
+    if training.legacy_jsonl_missing_session_keys:
+        print(
+            f"警告：入训 JSONL 中有 {training.legacy_jsonl_missing_session_keys} 条旧记录缺失 "
+            "provenance.session_keys，无法提供完整会话级防泄漏认证（建议重导训练数据）"
+        )
+    if (
+        args.cluster_granularity == "day"
+        and training.legacy_jsonl_missing_session_clusters
+    ):
+        print(
+            f"警告：入训 JSONL 中有 {training.legacy_jsonl_missing_session_clusters} 条旧记录缺失 "
+            "provenance.session_clusters，day 粒度认证降级（建议重导训练数据）"
+        )
 
     if args.acceptance_only:
-        cases = acceptance_denominator(cases)
+        audit_paths = [Path(p) for p in args.audit_log] if args.audit_log else None
+        if args.no_audit_check:
+            print("警告：已显式关闭 --acceptance-only 审计留痕校验（仅限只读诊断）")
+        cases, acc_stats = acceptance_denominator_detailed(
+            cases,
+            audit_paths=audit_paths,
+            verify_audit=not args.no_audit_check,
+        )
+        if acc_stats["rejected_source_kind"]:
+            print(
+                f"警告：剔除 {acc_stats['rejected_source_kind']} 条非真实来源用例"
+                "（source_kind != real，禁止进入验收分母）"
+            )
+        if acc_stats["unaudited_manual"]:
+            print(
+                f"警告：剔除 {acc_stats['unaudited_manual']} 条缺少 annotations.log "
+                "最终审计留痕的 manual 用例（请经 mark_benchmark_manual.py 核对）"
+            )
+        if acc_stats["audit_digest_mismatch"]:
+            print(
+                f"警告：剔除 {acc_stats['audit_digest_mismatch']} 条摘要不匹配的 manual 用例"
+                "（可能被手工篡改或仅含旧版候选摘要，需重新核对）"
+            )
         if not cases:
             print(
-                "验收分母为空（origin=manual 的用例为 0 条）——人工核对用例需显式"
-                "标注 origin=manual；unmarked/cards/recorder 一律不入分母"
+                "验收分母为空（同时满足 origin=manual、source_kind=real 且审计留痕的用例为 0 条）"
             )
             return 2
     elif args.comparison_only:
         cases = comparison_denominator(
             cases,
-            exclude_fingerprints=training_fingerprints,
-            exclude_ids=training_ids,
+            training_evidence=training,
+            cluster_granularity=args.cluster_granularity,
         )
         if not cases:
             print(
-                "对照实验分母为空（origin=recorder 的用例经入训批次指纹/id 剔除后"
-                "为 0 条）——请核对 --training-fingerprints/--training-ids，或先"
-                "用 recorder 生成观察导出用例；空集不写文件"
+                "对照实验分母为空（origin=recorder 且 source_kind=real 经入训全证据剔除后为 0 条）——"
+                "空集不写文件"
             )
             return 2
-        if not training_fingerprints and not training_ids:
+        if training.is_empty():
             print(
-                "警告：未提供 --training-fingerprints / --training-ids，"
-                "对照实验分母未剔除入训同源数据（指标可能因数据泄漏虚高）"
-            )
-        if args.out:
-            from scripts.export_training_common import (
-                TrainingExportError,
-                resolve_output_path,
-                write_jsonl,
+                "警告：未提供任何入训证据（--training-fingerprints/--training-ids/"
+                "--training-manifest/--training-jsonl），对照实验分母未剔除入训同源数据"
             )
 
-            try:
-                out_path = resolve_output_path(
-                    args.out, "comparison_denominator.jsonl"
-                )
-                write_jsonl(
-                    out_path,
-                    [
-                        {
-                            "feature": str(case.get("feature", "?")),
-                            "id": str(case.get("id", "")),
-                            "origin": str(case.get("origin", "")),
-                            "batch_fingerprint": str(
-                                case.get("batch_fingerprint", "")
-                            ),
-                        }
-                        for case in cases
-                    ],
-                )
-            except TrainingExportError as error:
-                print(f"对照实验分母清单写出失败：{error}")
-                return 2
-            print(
-                f"对照实验分母清单已写入：{out_path}"
-                f"（{len(cases)} 条，仅供联合 vs 独立 adapter 对照实验）"
-            )
+    incomplete_count = sum(
+        1 for c in cases if _case_evidence_for(c).incomplete_evidence
+    )
+    if incomplete_count:
+        print(
+            f"警告：{incomplete_count} 条用例属于残缺旧记录（缺底层原始消息或会话证据），"
+            "无法保证完整消息/会话级防泄漏认证"
+        )
 
     groups = summarize(cases)
     if args.acceptance_only:
-        scope = "验收分母（origin=manual）"
+        scope = "验收分母（origin=manual, source_kind=real）"
     elif args.comparison_only:
-        scope = "对照实验分母（origin=recorder，已剔除入训同源）"
+        scope = "对照实验分母（origin=recorder, source_kind=real，已剔除入训同源）"
     else:
         scope = "全部用例"
     print(f"{scope}合计：{len(cases)}（扫描文件 {seen_files}，坏文件 {bad_files}）")
     for feature, origin, fingerprint, count in groups:
-        print(f"  feature={feature}  origin={origin}  fp={fingerprint or '-'}  n={count}")
+        print(
+            f"  feature={feature}  origin={origin}  fp={fingerprint or '-'}  n={count}"
+        )
     if bad_files:
         print(f"警告：{bad_files} 个文件损坏/结构非法被跳过（不影响本次统计）")
 
-    if training_fingerprints:
-        violations = check_disjoint(cases, training_fingerprints)
+    # 严格「先校验、后写盘」：违规即返回 1，绝不写残缺 --out 文件
+    if not training.is_empty():
+        violations = check_disjoint(
+            cases,
+            set(),
+            training_evidence=training,
+            cluster_granularity=args.cluster_granularity,
+        )
         if violations:
-            print("指纹互斥校验失败：")
+            print("全证据防泄漏互斥校验失败：")
             for v in violations:
                 print(f"  - {v}")
             return 1
-        if args.acceptance_only:
-            scope_note = "（仅对筛后验收分母校验）"
-        elif args.comparison_only:
-            scope_note = "（对筛后对照实验分母校验）"
-        else:
-            scope_note = "（对全部用例校验）"
-        print(f"指纹互斥校验通过{scope_note}（比对 {len(training_fingerprints)} 个入训指纹）")
+        print(
+            f"全证据防泄漏互斥校验通过（粒度={args.cluster_granularity}，"
+            f"fp={len(training.fingerprints)} / id={len(training.case_ids)} / "
+            f"msg={len(training.message_keys)} / sk={len(training.session_keys)} / "
+            f"sc={len(training.session_clusters)}）"
+        )
+
+    if args.comparison_only and args.out:
+        from scripts.export_training_common import (
+            TrainingExportError,
+            resolve_output_path,
+            write_jsonl,
+        )
+
+        try:
+            out_path = resolve_output_path(args.out, "comparison_denominator.jsonl")
+            write_jsonl(
+                out_path,
+                [
+                    {
+                        "feature": str(case.get("feature", "?")),
+                        "id": str(case.get("id", "")),
+                        "origin": str(case.get("origin", "")),
+                        "source_kind": str(case.get("source_kind", "unknown")),
+                        "batch_fingerprint": str(case.get("batch_fingerprint", "")),
+                    }
+                    for case in cases
+                ],
+            )
+        except TrainingExportError as error:
+            print(f"对照实验分母清单写出失败：{error}")
+            return 2
+        print(
+            f"对照实验分母清单已写入：{out_path}"
+            f"（{len(cases)} 条，仅供联合 vs 独立 adapter 对照实验）"
+        )
     return 0
 
 

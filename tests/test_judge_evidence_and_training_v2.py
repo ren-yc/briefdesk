@@ -1,0 +1,1312 @@
+"""判官特征截断、底层证据流转、训练导出脱敏与跨任务防泄漏专项回归测试。"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from briefdesk import db as core_db
+from briefdesk import paths
+from briefdesk.config import config
+from briefdesk.plugin.base import PluginContext
+from briefdesk.plugins.benchmark import plugin as bench_plugin_mod
+from briefdesk.plugins.benchmark import recorder as bench_recorder
+from briefdesk.plugins.benchmark import store as bench_store
+from briefdesk.plugins.benchmark.schema import (
+    compute_session_cluster,
+    compute_session_key,
+)
+from briefdesk.plugins.dedup import engine as dedup_engine_mod
+from briefdesk.plugins.dedup.engine import CachedItem, DedupEngine
+from briefdesk.plugins.dedup.plugin import DedupPlugin
+from briefdesk.plugins.merge.plugin import MergePlugin
+from briefdesk.server import routes_items
+from briefdesk.types import (
+    AttachCheck,
+    BatchContext,
+    BurstUnit,
+    ClassifyObservation,
+    ClassifyOutcome,
+    ClassifyResult,
+    InsertedRow,
+    InternalMessage,
+    MergeCard,
+)
+from scripts import eval_denominators as eval_denom
+from scripts import export_filter_training as filter_export
+from scripts import export_judge_training as judge_export
+from scripts import mark_benchmark_manual as manual_tool
+
+
+async def _init_temp_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    db_file = tmp_path / "app.sqlite"
+    monkeypatch.setattr(config, "db_path", str(db_file))
+    monkeypatch.setattr(core_db, "_db", None)
+    monkeypatch.setattr(core_db, "_embed_db", None)
+    monkeypatch.setattr(core_db, "_db_closed", False)
+    await core_db.get_db()
+    return db_file
+
+
+async def _teardown_temp_db(monkeypatch: pytest.MonkeyPatch) -> None:
+    await core_db.close_db()
+    monkeypatch.setattr(core_db, "_db", None)
+    monkeypatch.setattr(core_db, "_embed_db", None)
+    monkeypatch.setattr(core_db, "_db_closed", False)
+
+
+class TestDedupAndMergeEvidenceChain:
+    async def test_dedup_clip_quote_and_negcache_key_alignment(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        engine = DedupEngine()
+        engine._cache_loaded = True
+        long_prefix = "校园摄影社春季招新面试通知" * 35  # > 400 字符
+        engine._cache = [
+            CachedItem(
+                id="item-1",
+                source="weflow",
+                title="校园摄影社春季招新面试通知",
+                source_quote=long_prefix + "候选尾部A",
+                source_msg_id="raw-1",
+                member_msg_ids=("raw-1", "raw-2"),
+                session_id="sess-b",
+                msg_time=1770000100,
+            )
+        ]
+
+        ai_calls: list[str] = []
+
+        async def fake_chat(**kwargs: Any) -> SimpleNamespace:
+            ai_calls.append(kwargs["messages"][1]["content"])
+            return SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        message=SimpleNamespace(content='{"same": false}'),
+                        finish_reason="stop",
+                    )
+                ]
+            )
+
+        monkeypatch.setattr(dedup_engine_mod, "chat", fake_chat)
+
+        r1 = await engine.check_dedup(
+            "校园摄影社春季招新面试通知",
+            "群A",
+            source="weflow",
+            source_quote=long_prefix + "尾部甲111",
+        )
+        assert r1.is_duplicate is False
+        assert len(ai_calls) == 1
+        # 判官实际所见已被截断到 400 字（尾部甲111 与 候选尾部A 均不送入）
+        assert "尾部甲111" not in ai_calls[0]
+        assert "候选尾部A" not in ai_calls[0]
+        # 候选快照完整携带底层原始消息与会话证据
+        assert r1.candidate is not None
+        assert r1.candidate.source_msg_id == "raw-1"
+        assert r1.candidate.member_msg_ids == ("raw-1", "raw-2")
+        assert r1.candidate.session_id == "sess-b"
+        assert r1.candidate.msg_time == 1770000100
+
+        # 前 400 字相同、尾部不同 → 命中负向缓存，不再二次调用 AI
+        r2 = await engine.check_dedup(
+            "校园摄影社春季招新面试通知",
+            "群A",
+            source="weflow",
+            source_quote=long_prefix + "尾部乙222",
+        )
+        assert r2.is_duplicate is False
+        assert len(ai_calls) == 1
+
+    def test_add_to_cache_omit_preserves_and_explicit_replaces(self) -> None:
+        engine = DedupEngine()
+        engine.add_to_cache(
+            "it-1",
+            "原标题",
+            source="weflow",
+            source_quote="原正文",
+            source_msg_id="raw-head",
+            member_msg_ids=("raw-head", "raw-tail"),
+            session_id="sess-1",
+            msg_time=1770000100,
+        )
+        # 省略证据参数时保留已有值
+        engine.add_to_cache("it-1", "新标题", source="weflow", source_quote="新正文")
+        it = engine._cache[0]
+        assert it.title == "新标题"
+        assert it.source_msg_id == "raw-head"
+        assert it.member_msg_ids == ("raw-head", "raw-tail")
+        assert it.session_id == "sess-1"
+        assert it.msg_time == 1770000100
+
+        # 显式传入时按新值替换
+        engine.add_to_cache(
+            "it-1",
+            "合并后标题",
+            source="weflow",
+            source_quote="合并正文",
+            member_msg_ids=("raw-head", "raw-tail", "raw-3"),
+            msg_time=1770000200,
+        )
+        assert it.member_msg_ids == ("raw-head", "raw-tail", "raw-3")
+        assert it.msg_time == 1770000200
+
+    async def test_burst_query_dedup_hit_and_verify_restore_preserve_members(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        await _init_temp_db(tmp_path, monkeypatch)
+        try:
+            # 先入库一张双成员连发卡（来自会话 B）
+            m_b1 = InternalMessage(
+                msg_id="b1",
+                content="摄影社周六招新",
+                sender_name="甲",
+                sender_id="u1",
+                session_id="sess-b",
+                group_name="群B",
+                timestamp=1770000100,
+                source="weflow",
+            )
+            m_b2 = InternalMessage(
+                msg_id="b2",
+                content="体育馆门口集合",
+                sender_name="甲",
+                sender_id="u1",
+                session_id="sess-b",
+                group_name="群B",
+                timestamp=1770000110,
+                source="weflow",
+            )
+            item_id, inserted_new = await core_db.insert_item_with_burst_markers(
+                dedup_engine_mod.build_item_input(
+                    m_b1,
+                    ClassifyResult(msg_index=0, category="活动通知", summary="摄影社招新"),
+                    "摄影社招新",
+                ),
+                [("weflow", "b1", m_b1.content), ("weflow", "b2", m_b2.content)],
+                burst_id="burst-b",
+            )
+            assert inserted_new is True
+
+            engine = DedupEngine()
+            await engine.ensure_cache()
+            assert engine._cache[0].source_msg_id == "b1"
+            assert engine._cache[0].member_msg_ids == ("b1", "b2")
+            assert engine._cache[0].session_id == "sess-b"
+            assert engine._cache[0].msg_time == 1770000100
+
+            # 模拟忽略(-1)删缓存 → 恢复(0)由 _resync_dedup_cache 重建缓存条：成员与会话证据不丢
+            engine.remove_items([item_id])
+            assert engine._cache == []
+
+            async def _noop_pub(_e: str, _p: Any) -> None:
+                return None
+
+            pctx = PluginContext(
+                config=config,
+                publish_event=_noop_pub,
+                subscribe_event=lambda _e, _h: None,
+                register_source=lambda _r: None,
+                register_stage=lambda _s: None,
+                dedup=engine,
+            )
+            monkeypatch.setattr(routes_items, "_stage_context", lambda: pctx)
+            await routes_items._resync_dedup_cache([item_id], verified=0)
+            assert len(engine._cache) == 1
+            assert engine._cache[0].member_msg_ids == ("b1", "b2")
+            assert engine._cache[0].session_id == "sess-b"
+
+            # 多成员连发 query（来自会话 A）命中原文短路判重（无 InsertedRow）：
+            # DedupCheck 仍保留全部 query_member_msg_ids，recorder 保持 legacy case ID
+            q1 = InternalMessage(
+                msg_id="a1",
+                content="摄影社周六招新",
+                sender_name="乙",
+                sender_id="u2",
+                session_id="sess-a",
+                group_name="群A",
+                timestamp=1770000500,
+                source="weflow",
+            )
+            q2 = InternalMessage(
+                msg_id="a2",
+                content="体育馆门口集合",
+                sender_name="乙",
+                sender_id="u2",
+                session_id="sess-a",
+                group_name="群A",
+                timestamp=1770000510,
+                source="weflow",
+            )
+            unit = BurstUnit(
+                unit_id="burst-a",
+                head_msg=q1,
+                member_msgs=(q1, q2),
+                member_indexes=(0, 1),
+                merged_content="摄影社周六招新",
+                merged_image_urls=(),
+                is_pure_image_only=False,
+                classify_msg=q1,
+            )
+            bctx = BatchContext(
+                messages=[q1, q2],
+                client=None,  # type: ignore[arg-type]
+                classify_units=[unit],
+                rows=[
+                    (
+                        q1,
+                        ClassifyResult(msg_index=0, category="活动通知", summary="摄影社招新"),
+                        "摄影社招新",
+                        None,
+                    )
+                ],
+            )
+            plugin = DedupPlugin()
+            plugin._engine = engine
+            await plugin.run(bctx, pctx)
+            assert bctx.inserted == []
+            assert bctx.dupes == 1
+            assert len(bctx.dedup_checks) == 1
+            dcheck = bctx.dedup_checks[0]
+            assert dcheck.is_duplicate is True
+            assert dcheck.query_member_msg_ids == ("a1", "a2")
+
+            dcase = bench_recorder.build_dedup_case(dcheck)
+            assert dcase is not None
+            assert dcase["id"] == bench_store.stable_case_id("dedup", [item_id, "a1"])
+            assert dcase["source_kind"] == "real"
+            assert dcase["items"][0]["source_msg_id"] == "b1"
+            assert dcase["items"][0]["member_msg_ids"] == ["b1", "b2"]
+            assert dcase["items"][0]["session_id"] == "sess-b"
+            assert dcase["items"][0]["timestamp"] == 1770000100
+            assert dcase["query"]["member_msg_ids"] == ["a1", "a2"]
+            assert dcase["query"]["burst_msg_ids"] == ["a1", "a2"]
+        finally:
+            await _teardown_temp_db(monkeypatch)
+
+    async def test_merge_three_cards_and_after_run_preserves_members_and_latest_time(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        await _init_temp_db(tmp_path, monkeypatch)
+        try:
+            engine = DedupEngine()
+            await engine.ensure_cache()
+
+            async def _noop_pub(_e: str, _p: Any) -> None:
+                return None
+
+            pctx = PluginContext(
+                config=config,
+                publish_event=_noop_pub,
+                subscribe_event=lambda _e, _h: None,
+                register_source=lambda _r: None,
+                register_stage=lambda _s: None,
+                dedup=engine,
+            )
+
+            msgs = [
+                InternalMessage(
+                    msg_id=f"m{i}",
+                    content=f"笔记本团购片段{i}",
+                    sender_name="孙悦",
+                    sender_id="u1",
+                    session_id="sess-m",
+                    group_name="拼单群",
+                    timestamp=1770000000 + i * 60,
+                    source="weflow",
+                )
+                for i in (1, 2, 3)
+            ]
+            inserted_rows: list[InsertedRow] = []
+            for idx, m in enumerate(msgs):
+                res = ClassifyResult(
+                    msg_index=idx,
+                    category="交易",
+                    summary=f"团购{idx + 1}",
+                    key_info=f"关键词{idx + 1}",
+                )
+                iid = await core_db.insert_item_with_marker(
+                    dedup_engine_mod.build_item_input(m, res, res.summary),
+                    m.source,
+                    m.msg_id,
+                    m.content,
+                )
+                engine.add_to_cache(
+                    iid,
+                    res.summary,
+                    source=m.source,
+                    source_quote=m.content,
+                    source_msg_id=m.msg_id,
+                    member_msg_ids=(m.msg_id,),
+                    session_id=m.session_id,
+                    msg_time=m.timestamp,
+                )
+                inserted_rows.append(
+                    InsertedRow(
+                        item_id=iid,
+                        msg=m,
+                        result=res,
+                        title=res.summary,
+                        member_msg_ids=(m.msg_id,),
+                    )
+                )
+
+            judge_calls: list[tuple[bool | None, int | None]] = []
+
+            async def fake_judge_merge(
+                *_args: Any,
+                same_sender: bool | None = None,
+                delta_seconds: int | None = None,
+                **_kwargs: Any,
+            ) -> bool:
+                judge_calls.append((same_sender, delta_seconds))
+                return True
+
+            async def fake_title(*_args: Any, **_kwargs: Any) -> str:
+                return "笔记本团购完整标题"
+
+            merge_plugin_mod = importlib.import_module("briefdesk.plugins.merge.plugin")
+            monkeypatch.setattr(merge_plugin_mod, "judge_merge", fake_judge_merge)
+            monkeypatch.setattr(merge_plugin_mod, "summarize_title", fake_title)
+            monkeypatch.setattr(config, "merge_window_minutes", 30)
+
+            bctx = BatchContext(
+                messages=msgs,
+                client=None,  # type: ignore[arg-type]
+                inserted=inserted_rows,
+            )
+            merge_plugin = MergePlugin()
+            await merge_plugin.run(bctx, pctx)
+            await merge_plugin.after_run(bctx, pctx)
+
+            assert bctx.merged == 2
+            assert all(same is True for same, _d in judge_calls)
+            assert all(d is not None and d > 0 for _s, d in judge_calls)
+            # MergeCheck 落盘实测元特征
+            assert len(bctx.merge_checks) == 2
+            assert bctx.merge_checks[0].same_sender is True
+            assert bctx.merge_checks[0].delta_seconds == 60
+            # 最终存活卡在缓存中保留全部 3 条成员与会话证据
+            assert len(engine._cache) == 1
+            survivor = engine._cache[0]
+            assert set(survivor.member_msg_ids) == {"m1", "m2", "m3"}
+            assert survivor.session_id == "sess-m"
+        finally:
+            await _teardown_temp_db(monkeypatch)
+
+
+class TestBenchmarkPluginAfterRunAndRecorder:
+    async def test_after_run_records_attach_and_context_msg_ids(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(paths, "user_data_dir", lambda: tmp_path / "user-data")
+        bench_recorder.reset()
+        bench_recorder.set_enabled(True)
+
+        m1 = InternalMessage(
+            msg_id="c1",
+            content="明晚8点截止",
+            sender_name="孙悦",
+            sender_id="u1",
+            session_id="sess-1",
+            group_name="通知群",
+            timestamp=1770000100,
+            source="weflow",
+        )
+        m2 = InternalMessage(
+            msg_id="c2",
+            content="运费aa",
+            sender_name="孙悦",
+            sender_id="u1",
+            session_id="sess-1",
+            group_name="通知群",
+            timestamp=1770000105,
+            source="weflow",
+        )
+        unit = BurstUnit(
+            unit_id="u-c1",
+            head_msg=m1,
+            member_msgs=(m1, m2),
+            member_indexes=(0, 1),
+            merged_content="明晚8点截止\n运费aa",
+            merged_image_urls=(),
+            is_pure_image_only=False,
+            classify_msg=m1,
+        )
+        head_card = MergeCard(
+            title="笔记本团购",
+            desc="A6方格笔记本团购",
+            sender_name="孙悦",
+            session_id="sess-1",
+            group_name="通知群",
+            msg_time=1770000000,
+            source="weflow",
+            msg_id="h1",
+            member_msg_ids=("h1", "h2"),
+        )
+        bctx = BatchContext(
+            messages=[m1, m2],
+            client=None,  # type: ignore[arg-type]
+            classify_units=[unit],
+            outcomes=ClassifyOutcome(results=[], failed=[], observations=[]),
+            classify_checks=[
+                ClassifyObservation(
+                    msg_index=0,
+                    outcome="include",
+                    category="交易",
+                    key="截团",
+                    quote="明晚8点截止",
+                    context_msg_ids=["ctx-0"],
+                )
+            ],
+            attach_checks=[
+                AttachCheck(
+                    head=head_card,
+                    candidate=m1,
+                    attached=True,
+                    judgment_known=True,
+                    is_reply_to_head=True,
+                ),
+                AttachCheck(
+                    head=head_card,
+                    candidate=m2,
+                    attached=False,
+                    judgment_known=False,  # 未知判定不得导出
+                ),
+            ],
+        )
+
+        plugin = bench_plugin_mod.BenchmarkPlugin()
+        assert plugin.priority == 100
+
+        async def _noop_pub(_e: str, _p: Any) -> None:
+            return None
+
+        pctx = PluginContext(
+            config=config,
+            publish_event=_noop_pub,
+            subscribe_event=lambda _e, _h: None,
+            register_source=lambda _r: None,
+            register_stage=lambda _s: None,
+        )
+        await plugin.run(bctx, pctx)
+        await plugin.after_run(bctx, pctx)
+        res = await bench_recorder.export_recorded()
+        assert res["counts"]["classify"] == 1
+        assert res["counts"]["attach"] == 1
+
+        # 检查 classify 用例携带 session_id、全成员、session_cluster 与 source_kind="real"
+        cls_file = paths.benchmark_cases_dir() / "classify.fromweb.json"
+        cls_case = json.loads(cls_file.read_text(encoding="utf-8"))["cases"][0]
+        assert cls_case["source_kind"] == "real"
+        assert cls_case["session_cluster"]
+        assert cls_case["messages"][0]["session_id"] == "sess-1"
+        assert cls_case["messages"][0]["member_msg_ids"] == ["c1", "c2"]
+
+        # 检查观察 JSONL 落盘 context_msg_ids 与 burst_msg_ids，不落正文
+        obs_files = list((paths.user_data_dir() / "training").glob("classify_observations-*.jsonl"))
+        assert len(obs_files) == 1
+        obs_row = json.loads(obs_files[0].read_text(encoding="utf-8").splitlines()[0])
+        assert obs_row["context_msg_ids"] == ["ctx-0"]
+        assert obs_row["burst_msg_ids"] == ["c1", "c2"]
+        assert "content" not in obs_row
+
+        # 检查 attach 用例带 source_kind="real" 与头卡全成员
+        att_file = paths.benchmark_cases_dir() / "attach.fromweb.json"
+        att_case = json.loads(att_file.read_text(encoding="utf-8"))["cases"][0]
+        assert att_case["source_kind"] == "real"
+        assert att_case["head"]["member_msg_ids"] == ["h1", "h2"]
+        assert att_case["expected"]["attach"] is True
+        bench_recorder.reset()
+
+
+class TestTrainingExportV2AndAntiLeakage:
+    def test_manual_origin_forbidden_across_filter_and_judge_formats(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(paths, "user_data_dir", lambda: tmp_path / "user-data")
+        cases_dir = tmp_path / "manual-cases"
+        cases_dir.mkdir()
+        (cases_dir / "classify.json").write_text(
+            json.dumps(
+                {
+                    "feature": "classify",
+                    "cases": [
+                        {
+                            "id": bench_store.stable_case_id("classify", ["m1"]),
+                            "origin": "manual",
+                            "source_kind": "real",
+                            "batch_fingerprint": "a1b2c3d4e5f60718",
+                            "messages": [{"msg_id": "m1", "content": "活动通知"}],
+                            "expected": [{"index": 0, "category": "活动通知"}],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (cases_dir / "attach.json").write_text(
+            json.dumps(
+                {
+                    "feature": "attach",
+                    "cases": [
+                        {
+                            "id": bench_store.stable_case_id("attach", ["h1", "c1"]),
+                            "origin": "manual",
+                            "source_kind": "real",
+                            "batch_fingerprint": "a1b2c3d4e5f60718",
+                            "head": {"msg_id": "h1", "content": "团购"},
+                            "candidate": {"msg_id": "c1", "content": "运费aa"},
+                            "expected": {"attach": True},
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        # 三条导出路径均硬拒黄金 manual（返回 2 且不写文件）
+        out_f = tmp_path / "out_f"
+        assert (
+            filter_export.main(
+                ["--out", str(out_f), "--cases-dir", str(cases_dir), "--source", "cases"]
+            )
+            == 2
+        )
+        assert not (out_f / "filter_training.jsonl").exists()
+
+        for fmt in ("sft", "canonical"):
+            out_j = tmp_path / f"out_j_{fmt}"
+            assert (
+                judge_export.main(
+                    ["--out", str(out_j), "--cases-dir", str(cases_dir), "--format", fmt]
+                )
+                == 2
+            )
+            assert not (out_j / "judge_training.jsonl").exists()
+
+    def test_case_name_alignment_and_ambiguous_person_placeholder(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(paths, "user_data_dir", lambda: tmp_path / "user-data")
+        cases_dir = tmp_path / "cases"
+        cases_dir.mkdir()
+        # 1) classify: 主消息有 sender_id，context 无 sender_id 但同名 → 应共享同一假名，且正文 @姓名 替换一致
+        cls_id = bench_store.stable_case_id(
+            "classify",
+            bench_store.classify_case_identity(
+                [{"msg_id": "m2"}], [{"msg_id": "m1"}]
+            ),
+        )
+        (cases_dir / "classify.json").write_text(
+            json.dumps(
+                {
+                    "feature": "classify",
+                    "cases": [
+                        {
+                            "id": cls_id,
+                            "origin": "cards",
+                            "source_kind": "real",
+                            "mode": "ctx_rescue",
+                            "batch_fingerprint": "a1b2c3d4e5f60718",
+                            "context": [
+                                {
+                                    "msg_id": "m1",
+                                    "content": "请问素拓表去哪交？",
+                                    "sender_name": "王小明",
+                                    "sender_id": "",
+                                    "session_id": "s1",
+                                    "group_name": "年级通知群",
+                                    "timestamp": 1770000100,
+                                    "source": "weflow",
+                                }
+                            ],
+                            "messages": [
+                                {
+                                    "msg_id": "m2",
+                                    "content": "@王小明 周五前去二食堂门口扫表，年级通知群已发",
+                                    "sender_name": "王小明",
+                                    "sender_id": "u-ming",
+                                    "session_id": "s1",
+                                    "group_name": "年级通知群",
+                                    "timestamp": 1770000130,
+                                    "source": "weflow",
+                                }
+                            ],
+                            "expected": [{"index": 0, "category": "活动通知"}],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        out_f = tmp_path / "out_f"
+        rc = filter_export.main(
+            ["--out", str(out_f), "--cases-dir", str(cases_dir), "--source", "cases"]
+        )
+        assert rc == 0
+        rec = json.loads((out_f / "filter_training.jsonl").read_text(encoding="utf-8"))
+        assert rec["schema"] == "filter-record-v2"
+        assert rec["input"]["mode"] == "ctx_rescue"
+        main_alias = rec["input"]["sender_name"]
+        ctx_alias = rec["input"]["context"][0]["sender_name"]
+        assert main_alias == ctx_alias
+        assert "王小明" not in rec["input"]["content"]
+        assert "年级通知群" not in rec["input"]["content"]
+        assert f"@{main_alias}" in rec["input"]["content"]
+
+        # 2) attach canonical: 同名不同 sender_id（歧义）→ 元字段分开、正文与 reply_quote 替换成 [PERSON] 零残留真实姓名
+        att_id = bench_store.stable_case_id("attach", ["h1", "c1"])
+        (cases_dir / "attach.json").write_text(
+            json.dumps(
+                {
+                    "feature": "attach",
+                    "cases": [
+                        {
+                            "id": att_id,
+                            "origin": "recorder",
+                            "source_kind": "real",
+                            "batch_fingerprint": "a1b2c3d4e5f60718",
+                            "head": {
+                                "msg_id": "h1",
+                                "content": "出二手教材，联系陈大伟",
+                                "sender_name": "陈大伟",
+                                "sender_id": "uid-1",
+                                "session_id": "s2",
+                                "group_name": "交易群",
+                                "timestamp": 1770000100,
+                                "source": "weflow",
+                            },
+                            "candidate": {
+                                "msg_id": "c1",
+                                "content": "@陈大伟 补价格50元",
+                                "sender_name": "陈大伟",
+                                "sender_id": "uid-2",
+                                "session_id": "s2",
+                                "group_name": "交易群",
+                                "timestamp": 1770000200,
+                                "source": "weflow",
+                                "reply_quote": "陈大伟发出的教材帖",
+                            },
+                            "expected": {"attach": True},
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        out_j = tmp_path / "out_j"
+        rc_j = judge_export.main(
+            [
+                "--out",
+                str(out_j),
+                "--cases-dir",
+                str(cases_dir),
+                "--format",
+                "canonical",
+            ]
+        )
+        assert rc_j == 0
+        jrec = json.loads((out_j / "judge_training.jsonl").read_text(encoding="utf-8"))
+        assert jrec["schema"] == "judge-canonical-v1"
+        assert jrec["task"] == "attach"
+        assert (
+            jrec["input"]["head"]["sender_name"]
+            != jrec["input"]["candidate"]["sender_name"]
+        )
+        dumped = json.dumps(jrec, ensure_ascii=False)
+        assert "陈大伟" not in dumped
+        assert "[PERSON]" in jrec["input"]["candidate"]["content"]
+        assert "[PERSON]" in jrec["input"]["candidate"]["reply_quote"]
+
+    def test_cross_session_dedup_jsonl_multi_day_buckets_and_granularity(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(paths, "user_data_dir", lambda: tmp_path / "user-data")
+        train_dir = tmp_path / "train_cases"
+        train_dir.mkdir()
+        day1_ts = 1770000000  # 第一天日期桶
+        day2_ts = day1_ts + 86400 * 3  # 第二天日期桶（不同日）
+        dedup_id = bench_store.stable_case_id("dedup", ["item-uuid-b1", "a1"])
+        (train_dir / "dedup.json").write_text(
+            json.dumps(
+                {
+                    "feature": "dedup",
+                    "cases": [
+                        {
+                            "id": dedup_id,
+                            "origin": "recorder",
+                            "source_kind": "real",
+                            "batch_fingerprint": "a1b2c3d411112222",
+                            "items": [
+                                {
+                                    "msg_id": "item-uuid-b1",
+                                    "source_msg_id": "b1",
+                                    "member_msg_ids": ["b1", "b1-tail"],
+                                    "content": "摄影社招新通知",
+                                    "session_id": "sess-B",
+                                    "timestamp": day1_ts,
+                                    "source": "weflow",
+                                }
+                            ],
+                            "query": {
+                                "msg_id": "a1",
+                                "content": "摄影社招新转发",
+                                "session_id": "sess-A",
+                                "timestamp": day1_ts + 600,
+                                "source": "weflow",
+                            },
+                            "expected": {"same": True},
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        out_train = tmp_path / "train_out"
+        assert (
+            judge_export.main(
+                ["--out", str(out_train), "--cases-dir", str(train_dir)]
+            )
+            == 0
+        )
+        train_jsonl = out_train / "judge_training.jsonl"
+        jrec = json.loads(train_jsonl.read_text(encoding="utf-8").splitlines()[0])
+
+        # 直接断言跨会话 dedup 训练 JSONL 同时落盘会话 A 与会话 B 的双日桶与双 session_keys
+        sc_a = compute_session_cluster("weflow", "sess-A", day1_ts + 600)
+        sc_b = compute_session_cluster("weflow", "sess-B", day1_ts)
+        sk_a = compute_session_key("weflow", "sess-A")
+        sk_b = compute_session_key("weflow", "sess-B")
+        assert set(jrec["provenance"]["session_clusters"]) == {sc_a, sc_b}
+        assert set(jrec["provenance"]["session_keys"]) == {sk_a, sk_b}
+
+        # 验收例 1：会话 B 同日另一消息 b2（不同 id、不同指纹、不共享底层消息）
+        eval_same_day = tmp_path / "eval_same_day"
+        eval_same_day.mkdir()
+        (eval_same_day / "classify.json").write_text(
+            json.dumps(
+                {
+                    "feature": "classify",
+                    "cases": [
+                        {
+                            "id": "eval-b-same-day",
+                            "origin": "manual",
+                            "source_kind": "real",
+                            "batch_fingerprint": "aaaa1111bbbb2222",
+                            "messages": [
+                                {
+                                    "msg_id": "b2",
+                                    "content": "同群同日另一件事",
+                                    "session_id": "sess-B",
+                                    "timestamp": day1_ts + 120,
+                                    "source": "weflow",
+                                }
+                            ],
+                            "expected": [],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        # 仅传 --training-jsonl：session 粒度与 day 粒度都必须拦截会话 B 同日消息
+        assert (
+            eval_denom.main(
+                [
+                    "--cases-dir",
+                    str(eval_same_day),
+                    "--acceptance-only",
+                    "--no-audit-check",
+                    "--training-jsonl",
+                    str(train_jsonl),
+                ]
+            )
+            == 1
+        )
+        assert (
+            eval_denom.main(
+                [
+                    "--cases-dir",
+                    str(eval_same_day),
+                    "--acceptance-only",
+                    "--no-audit-check",
+                    "--cluster-granularity",
+                    "day",
+                    "--training-jsonl",
+                    str(train_jsonl),
+                ]
+            )
+            == 1
+        )
+
+        # 验收例 2：会话 B 不同日另一消息 b3（无共享消息）→ session 粒度拦截，day 粒度不误报
+        eval_diff_day = tmp_path / "eval_diff_day"
+        eval_diff_day.mkdir()
+        (eval_diff_day / "classify.json").write_text(
+            json.dumps(
+                {
+                    "feature": "classify",
+                    "cases": [
+                        {
+                            "id": "eval-b-diff-day",
+                            "origin": "manual",
+                            "source_kind": "real",
+                            "batch_fingerprint": "cccc1111dddd2222",
+                            "messages": [
+                                {
+                                    "msg_id": "b3",
+                                    "content": "三天后的新话题",
+                                    "session_id": "sess-B",
+                                    "timestamp": day2_ts,
+                                    "source": "weflow",
+                                }
+                            ],
+                            "expected": [],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        assert (
+            eval_denom.main(
+                [
+                    "--cases-dir",
+                    str(eval_diff_day),
+                    "--acceptance-only",
+                    "--no-audit-check",
+                    "--training-jsonl",
+                    str(train_jsonl),
+                ]
+            )
+            == 1
+        )
+        assert (
+            eval_denom.main(
+                [
+                    "--cases-dir",
+                    str(eval_diff_day),
+                    "--acceptance-only",
+                    "--no-audit-check",
+                    "--cluster-granularity",
+                    "day",
+                    "--training-jsonl",
+                    str(train_jsonl),
+                ]
+            )
+            == 0
+        )
+
+        # 验收例 3：不同会话但共享连发尾成员 b1-tail → 跨任务精确拦截
+        eval_tail_share = tmp_path / "eval_tail_share"
+        eval_tail_share.mkdir()
+        (eval_tail_share / "classify.json").write_text(
+            json.dumps(
+                {
+                    "feature": "classify",
+                    "cases": [
+                        {
+                            "id": "eval-tail-only",
+                            "origin": "manual",
+                            "source_kind": "real",
+                            "batch_fingerprint": "eeee1111ffff2222",
+                            "messages": [
+                                {
+                                    "msg_id": "b1-tail",
+                                    "content": "共享尾成员",
+                                    "session_id": "sess-C",
+                                    "timestamp": day2_ts,
+                                    "source": "weflow",
+                                }
+                            ],
+                            "expected": [],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        assert (
+            eval_denom.main(
+                [
+                    "--cases-dir",
+                    str(eval_tail_share),
+                    "--acceptance-only",
+                    "--no-audit-check",
+                    "--cluster-granularity",
+                    "day",
+                    "--training-jsonl",
+                    str(train_jsonl),
+                ]
+            )
+            == 1
+        )
+
+    def test_manual_interactive_edit_rederives_attach_id_and_audit_blocks_tampering(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("BRIEFDESK_DATA_DIR", str(tmp_path / "data"))
+        cases_dir = tmp_path / "cases"
+        cases_dir.mkdir()
+        manual_dir = tmp_path / "data" / "manual"
+
+        # 1) 硬拒 synthetic / unknown 候选
+        bad_file = cases_dir / "attach.candidates.json"
+        orig_id = bench_store.stable_case_id("attach", ["h1", "c1"])
+        bad_file.write_text(
+            json.dumps(
+                {
+                    "feature": "attach",
+                    "cases": [
+                        {
+                            "id": "att-syn",
+                            "origin": "cards",
+                            "source_kind": "synthetic",
+                            "head": {"msg_id": "h1", "content": "头1"},
+                            "candidate": {"msg_id": "c1", "content": "补1"},
+                            "expected": {"attach": False},
+                        },
+                        {
+                            "id": orig_id,
+                            "origin": "cards",
+                            "source_kind": "real",
+                            "head": {
+                                "msg_id": "h1",
+                                "content": "头卡1",
+                                "source": "weflow",
+                                "session_id": "s1",
+                                "timestamp": 100,
+                            },
+                            "candidate": {
+                                "msg_id": "c1",
+                                "content": "4月15日截止，50元",
+                                "source": "weflow",
+                                "session_id": "s1",
+                                "timestamp": 200,
+                                "reply_to_msg_id": "h2",
+                            },
+                            "candidate_pool": [
+                                {
+                                    "msg_id": "h1",
+                                    "content": "头卡1",
+                                    "source": "weflow",
+                                    "session_id": "s1",
+                                    "timestamp": 100,
+                                },
+                                {
+                                    "msg_id": "h2",
+                                    "content": "正确头卡2",
+                                    "source": "weflow",
+                                    "session_id": "s1",
+                                    "timestamp": 110,
+                                },
+                            ],
+                            "is_reply_to_head": False,
+                            "expected": {"attach": False},
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        # 尝试审批 synthetic ID 整批拒绝返回 1
+        ids_bad = tmp_path / "bad.txt"
+        ids_bad.write_text("att-syn\n", encoding="utf-8")
+        assert (
+            manual_tool.main(
+                [
+                    "--cases-dir",
+                    str(cases_dir),
+                    "--manual-dir",
+                    str(manual_dir),
+                    "--approve",
+                    str(ids_bad),
+                ]
+            )
+            == 1
+        )
+        assert not (manual_dir / "attach.json").exists()
+
+        # 2) 交互 e 键替换 head 为 pool[1]（h2），改为 attach=True，自动重派生 final_id + parent_case_ids
+        answers = iter(["e", "1", "y", "50元", "start=2026-04-15", "人工纠偏目标头卡"])
+        monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+        rc = manual_tool.main(
+            [
+                "--cases-dir",
+                str(cases_dir),
+                "--manual-dir",
+                str(manual_dir),
+                "--interactive",
+            ]
+        )
+        assert rc == 0
+        saved = json.loads((manual_dir / "attach.json").read_text(encoding="utf-8"))
+        assert len(saved["cases"]) == 1
+        c = saved["cases"][0]
+        expected_new_id = bench_store.stable_case_id("attach", ["h2", "c1"])
+        assert c["id"] == expected_new_id
+        assert orig_id in c["parent_case_ids"]
+        assert c["is_reply_to_head"] is True
+        assert c["expected"]["attach"] is True
+        assert c["origin"] == "manual"
+        assert c["source_kind"] == "real"
+
+        # 3) eval_denominators --acceptance-only（开启完整审计核验）必须通过
+        assert (
+            eval_denom.main(["--cases-dir", str(manual_dir), "--acceptance-only"]) == 0
+        )
+
+        # 4) 手工篡改落盘 manual-cases/attach.json 后，审计摘要校验必须拦截（退码 2，验收分母为空）
+        saved["cases"][0]["expected"]["attach"] = False
+        (manual_dir / "attach.json").write_text(
+            json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        assert (
+            eval_denom.main(["--cases-dir", str(manual_dir), "--acceptance-only"]) == 2
+        )
+
+    def test_observation_context_msg_ids_replay_and_fail_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(paths, "user_data_dir", lambda: tmp_path / "user-data")
+        db_path = tmp_path / "raw.sqlite"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE raw_messages ("
+            "source TEXT NOT NULL, msg_id TEXT NOT NULL, session_id TEXT NOT NULL,"
+            "group_name TEXT NOT NULL, sender_id TEXT NOT NULL,"
+            "sender_name TEXT NOT NULL DEFAULT '', content TEXT NOT NULL,"
+            "timestamp INTEGER NOT NULL, article_url TEXT NOT NULL DEFAULT '',"
+            "PRIMARY KEY (source, msg_id))"
+        )
+        conn.executemany(
+            "INSERT INTO raw_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?, '')",
+            [
+                ("weflow", "ctx1", "s1", "学习群", "u1", "王明", "高数作业什么时候交？", 100),
+                ("weflow", "m1", "s1", "学习群", "u2", "李红", "@王明 周五前交到三教201", 120),
+                ("weflow", "other_sess", "s2", "别的群", "u3", "赵六", "无关内容", 90),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        obs_dir = tmp_path / "obs"
+        obs_dir.mkdir()
+        (obs_dir / "classify_observations-20260401.jsonl").write_text(
+            "\n".join(
+                [
+                    # 合法带 context_msg_ids
+                    json.dumps(
+                        {
+                            "ts": 1000,
+                            "source": "weflow",
+                            "msg_id": "m1",
+                            "case_id": "case-0123456789abcdef",
+                            "outcome": "include",
+                            "category": "学术",
+                            "key": "周五前",
+                            "quote": "周五前交到三教201",
+                            "batch_fingerprint": "a1b2c3d4e5f60718",
+                            "context_msg_ids": ["ctx1"],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    # 跨会话上下文：fail-closed 拒绝
+                    json.dumps(
+                        {
+                            "ts": 1001,
+                            "source": "weflow",
+                            "msg_id": "m1",
+                            "case_id": "case-abcdef0123456789",
+                            "outcome": "include",
+                            "category": "学术",
+                            "key": "",
+                            "quote": "",
+                            "batch_fingerprint": "1111aaaa2222bbbb",
+                            "context_msg_ids": ["other_sess"],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    # 缺失上下文成员：fail-closed 拒绝
+                    json.dumps(
+                        {
+                            "ts": 1002,
+                            "source": "weflow",
+                            "msg_id": "m1",
+                            "case_id": "case-fedcba9876543210",
+                            "outcome": "include",
+                            "category": "学术",
+                            "key": "",
+                            "quote": "",
+                            "batch_fingerprint": "3333cccc4444dddd",
+                            "context_msg_ids": ["missing-ctx"],
+                        },
+                        ensure_ascii=False,
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        out = tmp_path / "out"
+        rc = filter_export.main(
+            [
+                "--out",
+                str(out),
+                "--source",
+                "observations",
+                "--observations-dir",
+                str(obs_dir),
+                "--db-path",
+                str(db_path),
+            ]
+        )
+        assert rc == 0
+        recs = [
+            json.loads(line)
+            for line in (out / "filter_training.jsonl")
+            .read_text(encoding="utf-8")
+            .splitlines()
+        ]
+        assert len(recs) == 1
+        assert recs[0]["schema"] == "filter-record-v2"
+        assert recs[0]["input"]["mode"] == "ctx_rescue"
+        assert len(recs[0]["input"]["context"]) == 1
+        ctx_alias = recs[0]["input"]["context"][0]["sender_name"]
+        assert "王明" not in recs[0]["input"]["content"]
+        assert f"@{ctx_alias}" in recs[0]["input"]["content"]
+        manifest = json.loads(
+            (out / "filter_training.jsonl.manifest.json").read_text(encoding="utf-8")
+        )
+        assert manifest["skipped"]["invalid_context_members"] == 1
+        assert manifest["skipped"]["missing_context_content"] == 1
+
+    def test_replay_candidates_approval_and_dedup_boundary_secret(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("BRIEFDESK_DATA_DIR", str(tmp_path / "data"))
+        monkeypatch.setattr(paths, "user_data_dir", lambda: tmp_path / "data")
+        # 1) --replay-candidates 闭合人工审批 + eval_denominators 审计核验
+        rp_file = tmp_path / "replay.candidates.json"
+        rp_file.write_text(
+            json.dumps(
+                {
+                    "feature": "replay",
+                    "cases": [
+                        {
+                            "id": "rp-1",
+                            "origin": "cards",
+                            "source_kind": "real",
+                            "messages": [
+                                {
+                                    "msg_id": "m1",
+                                    "content": "摄影社周六招新面试",
+                                    "session_id": "s1",
+                                    "timestamp": 1770000100,
+                                    "source": "weflow",
+                                }
+                            ],
+                            "expected_cards": [
+                                {"category": "活动通知", "required_msg_ids": ["m1"]}
+                            ],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        ids_file = tmp_path / "rp_ids.txt"
+        ids_file.write_text("rp-1\n", encoding="utf-8")
+        manual_dir = tmp_path / "data" / "manual"
+        assert (
+            manual_tool.main(
+                [
+                    "--replay-candidates",
+                    str(rp_file),
+                    "--manual-dir",
+                    str(manual_dir),
+                    "--approve",
+                    str(ids_file),
+                ]
+            )
+            == 0
+        )
+        assert (manual_dir / "replay.json").is_file()
+        assert (
+            eval_denom.main(["--cases-dir", str(manual_dir), "--acceptance-only"]) == 0
+        )
+
+        # 2) dedup 与 attach 跨 400 字边界密钥先脱敏再截断
+        token = "9fK2mQ7xR4tY8pL1zN6wB3vC5dH0jS2gA7eU4iO9kM"
+        cases_dir = tmp_path / "judge_cases"
+        cases_dir.mkdir()
+        (cases_dir / "dedup.json").write_text(
+            json.dumps(
+                {
+                    "feature": "dedup",
+                    "cases": [
+                        {
+                            "id": bench_store.stable_case_id("dedup", ["i1", "q1"]),
+                            "origin": "cards",
+                            "source_kind": "real",
+                            "batch_fingerprint": "a1b2c3d4e5f60718",
+                            "items": [
+                                {"msg_id": "i1", "content": "甲" * 390 + token + "尾"}
+                            ],
+                            "query": {"msg_id": "q1", "content": "查询内容"},
+                            "expected": {"same": False},
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (cases_dir / "attach.json").write_text(
+            json.dumps(
+                {
+                    "feature": "attach",
+                    "cases": [
+                        {
+                            "id": bench_store.stable_case_id("attach", ["h1", "c1"]),
+                            "origin": "cards",
+                            "source_kind": "real",
+                            "batch_fingerprint": "a1b2c3d4e5f60718",
+                            "head": {"msg_id": "h1", "content": "头卡内容"},
+                            "candidate": {
+                                "msg_id": "c1",
+                                "content": "乙" * 390 + token + "尾",
+                            },
+                            "expected": {"attach": False},
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        out_j = tmp_path / "judge_out"
+        assert (
+            judge_export.main(["--out", str(out_j), "--cases-dir", str(cases_dir)])
+            == 0
+        )
+        text = (out_j / "judge_training.jsonl").read_text(encoding="utf-8")
+        assert "[TOKEN]" in text
+        assert token[:10] not in text

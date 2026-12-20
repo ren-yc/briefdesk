@@ -182,6 +182,8 @@ class ClassifyObservation:
     input_digest: str = ""  # 判定输入摘要（消息原文截断）
     quote: str = ""  # include 时的 AI 摘录（截断）
     key: str = ""  # include 时的关键词串（逗号分隔）
+    # 按需注入的只读上下文消息 ID 列表（仅落标识，不落正文）
+    context_msg_ids: list[str] = field(default_factory=list)
 
 
 
@@ -197,6 +199,11 @@ class DedupCandidate:
     source_quote: str = ""
     source: str = ""
     image_urls: list[str] = field(default_factory=list)
+    # 底层原始消息与会话证据（独立于 item_id，用于跨任务训练/评测防泄漏）
+    source_msg_id: str = ""
+    member_msg_ids: tuple[str, ...] = ()
+    session_id: str = ""
+    msg_time: int = 0
 
 
 @dataclass
@@ -257,6 +264,8 @@ class DedupCheck:
     candidate: DedupCandidate | None = None
     # 同 DedupResult.judgment_known：False 时观察方应跳过（未知结果不能当负例）。
     judgment_known: bool = True
+    # 查询侧连发单元的全部底层原始 msg_id（早于判重命中 continue 填充，不依赖 InsertedRow）
+    query_member_msg_ids: tuple[str, ...] = ()
 
 
 @dataclass
@@ -275,6 +284,8 @@ class MergeCard:
     msg_id: str = ""
     source_quote: str = ""
     image_urls: list[str] = field(default_factory=list)
+    # 该卡关联的全部底层原始 msg_id（头消息 + 连发成员 + 历史合并吸收成员）
+    member_msg_ids: tuple[str, ...] = ()
 
 
 @dataclass
@@ -318,6 +329,21 @@ class MergeCheck:
     head: MergeCard
     tail: MergeCard
     title: MergeTitleCheck | None = None
+    # 判官实际接收到的同发送者与时间差元特征（录制与导出直存实测值，避免事后口径漂移）
+    same_sender: bool | None = None
+    delta_seconds: int | None = None
+
+
+@dataclass
+class AttachCheck:
+    """锁外活跃头卡附着判定的观察记录（供后置观察插件采集）。"""
+
+    head: MergeCard
+    candidate: InternalMessage
+    attached: bool
+    judgment_known: bool = True
+    is_reply_to_head: bool = False
+    candidate_pool: list[MergeCard] = field(default_factory=list)
 
 
 ReembedEntry = (
@@ -360,6 +386,7 @@ class BatchContext:
     dedup_checks: list[DedupCheck] = field(default_factory=list)
     merge_checks: list[MergeCheck] = field(default_factory=list)
     classify_checks: list[ClassifyObservation] = field(default_factory=list)
+    attach_checks: list[AttachCheck] = field(default_factory=list)
     # classify 阶段的 per-instance 判定观察记录（观察型插件消费；classify
     # 阶段锁外写入、post_insert 锁内消费，批对象单线程传递无竞争，批结束
     # 即弃——与 dedup_checks/merge_checks 同生命周期）

@@ -49,6 +49,8 @@ def _write_classify_cases(cases_dir: Path) -> None:
         "cases": [
             {
                 "id": _classify_id(["m1", "m2"]),
+                "origin": "cards",
+                "source_kind": "real",
                 "batch_fingerprint": "a1b2c3d4e5f60718",
                 "messages": [
                     {
@@ -178,7 +180,7 @@ class TestCaseSource:
         records = _read_records(out)
         assert len(records) == 2
         for record in records:
-            assert record["schema"] == "filter-record-v1"
+            assert record["schema"] == "filter-record-v2"
             assert record["task"] == "filter"
             assert set(record["input"]) == {
                 "content",
@@ -186,13 +188,22 @@ class TestCaseSource:
                 "group_name",
                 "source",
                 "timestamp",
+                "context",
+                "burst_count",
+                "is_burst",
+                "mode",
             }
             assert set(record["label"]) == {"include", "category", "key", "quote"}
             assert set(record["provenance"]) == {
                 "case_id",
                 "origin",
+                "source_kind",
                 "batch_fingerprint",
                 "feature",
+                "session_keys",
+                "session_clusters",
+                "session_cluster",
+                "evidence_keys",
             }
         include, exclude = records
         assert include["label"]["include"] is True
@@ -250,6 +261,7 @@ class TestCaseSource:
             return {
                 "id": case_id,
                 "origin": "recorder",
+                "source_kind": "real",
                 "batch_fingerprint": fingerprint,
                 "messages": [
                     {
@@ -395,6 +407,7 @@ class TestCaseSource:
             "cases": [
                 {
                     "id": valid_id,
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "messages": [
                         {
@@ -412,6 +425,7 @@ class TestCaseSource:
                 },
                 {
                     "id": mismatch_id,
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "messages": [
                         {
@@ -467,6 +481,7 @@ class TestCaseSource:
             "cases": [
                 {
                     "id": normal_id,
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "messages": [
                         {
@@ -479,6 +494,7 @@ class TestCaseSource:
                 },
                 {
                     "id": long_id,
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "messages": [
                         {
@@ -544,6 +560,7 @@ class TestCaseSource:
             "cases": [
                 {
                     "id": valid_id,
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "messages": [
                         {
@@ -561,6 +578,7 @@ class TestCaseSource:
                 },
                 {
                     "id": spoof_id,
+                    "origin": "cards",
                     "messages": [
                         {
                             "msg_id": "vm2",
@@ -608,6 +626,7 @@ class TestCaseSource:
             "cases": [
                 {
                     "id": case_id,
+                    "origin": "cards",
                     # 不提供 batch_fingerprint
                     "messages": [
                         {
@@ -663,6 +682,7 @@ class TestCaseSource:
             "cases": [
                 {
                     "id": bad_id,
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "messages": [
                         {"msg_id": "m1", "content": "甲", "source": "weflow-legacy"},
@@ -675,6 +695,7 @@ class TestCaseSource:
                 },
                 {
                     "id": good_id,
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "messages": [
                         {"msg_id": "m3", "content": "丙", "source": "weflow-legacy"}
@@ -1031,6 +1052,7 @@ class TestObservationSource:
                         {
                             "id": case_id,
                             "origin": "recorder",
+                            "source_kind": "real",
                             "batch_fingerprint": fingerprint,
                             "messages": [{"msg_id": msg_id, "content": "内容"}],
                             "expected": [],

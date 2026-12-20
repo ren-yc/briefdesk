@@ -804,7 +804,7 @@ def assert_writes(base: str, port: int, python: Path, env: dict[str, str], data_
             "--cases-dir", cases_dir,
             "--source", "file",
             "--ai-provider", "stub",
-            "--features", "dedup",
+            "--features", "dedup", "attach",
         ],
         env=env,
         timeout=600,
@@ -813,7 +813,73 @@ def assert_writes(base: str, port: int, python: Path, env: dict[str, str], data_
     )
     if not (run_dir / "report.json").exists():
         raise SmokeFailure(f"基准 runner 未产出报告: {sorted(p.name for p in run_dir.iterdir())}")
-    log("写入步骤 3/5 通过：基准 runner 产出报告")
+    report_data = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+    if "attach" not in (report_data.get("features") or {}):
+        raise SmokeFailure("基准 runner 报告缺少 attach 功能结果")
+
+    # 3b) 安装态顺序会话流回放（stub）与 recorder 导出冒烟（验证包内证据哈希零 scripts 依赖）
+    replay_fixture = tmp / "smoke-replay.json"
+    replay_fixture.write_text(
+        json.dumps(
+            {
+                "feature": "replay",
+                "cases": [
+                    {
+                        "id": "smoke-rp-1",
+                        "origin": "manual",
+                        "source_kind": "synthetic",
+                        "messages": [
+                            {
+                                "msg_id": "rm1",
+                                "content": "校园摄影社招新，4月20日体育馆门口集合报名",
+                                "sender_name": "张伟",
+                                "sender_id": "u1",
+                                "session_id": "s1",
+                                "group_name": "招新群",
+                                "timestamp": "2026-04-05 14:00",
+                                "source": "bench",
+                            }
+                        ],
+                        "expected_cards": [
+                            {"category": "活动通知", "required_msg_ids": ["rm1"]}
+                        ],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    replay_out = tmp / "replay-reports"
+    run(
+        [
+            str(python), "-m", "briefdesk.plugins.benchmark.cli",
+            "--replay", str(replay_fixture),
+            "--ai-provider", "stub",
+            "--out", str(replay_out),
+        ],
+        env=env,
+        timeout=300,
+        cwd=tmp,
+    )
+    if not list(replay_out.glob("replay-*.json")):
+        raise SmokeFailure("安装态 replay CLI 未产出报告 JSON")
+
+    rec_code = (
+        INSTALLED_GUARD
+        + "import asyncio\n"
+        "from briefdesk.plugins.benchmark import recorder\n"
+        "from briefdesk.types import BatchContext, ClassifyObservation, InternalMessage\n"
+        "recorder.reset()\n"
+        "recorder.set_enabled(True)\n"
+        "m = InternalMessage(msg_id='rc1', content='校园活动通知', sender_name='甲', sender_id='u1', session_id='s1', group_name='测试群', timestamp=1770000000, source='bench')\n"
+        "b = BatchContext(messages=[m], client=None, classify_checks=[ClassifyObservation(msg_index=0, outcome='include', category='活动通知')])\n"
+        "recorder.record_batch(b)\n"
+        "res = asyncio.run(recorder.export_recorded())\n"
+        "assert res['counts']['classify'] == 1, res\n"
+    )
+    run([str(python), "-c", rec_code], env=env, timeout=180, cwd=tmp)
+    log("写入步骤 3/5 通过：基准 runner（含 attach）、replay CLI 与 recorder 安装态冒烟通过")
 
     defaults = run(
         [

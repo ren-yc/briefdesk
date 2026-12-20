@@ -27,6 +27,19 @@ BURST_MAX_WAIT_SECONDS: float = 90.0  # 实时防抖最长总等待硬上限，�
 BURST_MAX_GAP_SECONDS: int = 120  # 批内相邻消息允许聚合的最大时间差（秒）
 BURST_MAX_SPAN_SECONDS: int = 300  # 批内单组首尾最大时间跨度（秒）
 
+
+def burst_params_for_debounce(debounce_seconds: int) -> dict[str, int]:
+    """按实时防抖秒数推导同口径的批内聚合窗口参数（生产管道与离线切片共用）。
+
+    防抖秒数放宽时同步放宽相邻间隔与首尾跨度，避免实时桶已累积的同人连发在
+    批内构组时被过窄的默认窗口再次切开。
+    """
+    debounce = max(0, int(debounce_seconds))
+    return {
+        "max_gap_seconds": max(BURST_MAX_GAP_SECONDS, debounce),
+        "max_span_seconds": max(BURST_MAX_SPAN_SECONDS, debounce * 2),
+    }
+
 # 无法证明同人的占位发送者名：空名与「未知」严禁跨条聚合
 _UNKNOWN_SENDER_NAMES: frozenset[str] = frozenset({"", "未知"})
 

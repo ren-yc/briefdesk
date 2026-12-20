@@ -385,6 +385,10 @@ class TestAfterRunEmbeddingGate:
                 "briefdesk.db.get_item_title_snapshot",
                 new=AsyncMock(return_value=("合并标题", "", "合并引文", "", 0)),
             ),
+            patch(
+                "briefdesk.db.get_item_texts_by_ids",
+                new=AsyncMock(return_value=[]),
+            ),
         ):
             await plugin.after_run(batch, ctx)
         ctx.dedup.add_to_cache.assert_called_once_with(

@@ -244,6 +244,7 @@ _FEATURE_COLORS = {
     "classify": "#2563EB",
     "dedup": "#7C3AED",
     "merge": "#D97706",
+    "attach": "#0891B2",
     "title": "#059669",
 }
 
@@ -253,6 +254,7 @@ _OVERVIEW_METRICS = {
     "classify": "类别准确率",
     "dedup": "准确率",
     "merge": "准确率",
+    "attach": "准确率",
     "title": "关键词命中率",
 }
 
@@ -263,10 +265,11 @@ def _overview(payload: dict[str, Any]) -> str:
         "classify": "category_accuracy",
         "dedup": "accuracy",
         "merge": "accuracy",
+        "attach": "accuracy",
         "title": "keyword_hit_rate",
     }
     items: list[tuple[str, float, str]] = []
-    for feature in ("classify", "dedup", "merge", "title"):
+    for feature in ("classify", "dedup", "merge", "attach", "title"):
         summary = payload.get("features", {}).get(feature, {}).get("summary")
         if not summary:
             continue
@@ -410,6 +413,28 @@ def _feature_charts(feature: str, summary: dict[str, Any]) -> str:
             int(summary.get("fn", 0)),
         )
         return f'<div class="chart">{bar}</div><div class="chart">{matrix}</div>'
+    if feature == "attach":
+        items = _chart_items(summary, [
+            ("准确率", "accuracy"),
+            ("精确率", "precision"),
+            ("召回率", "recall"),
+            ("F1", "f1"),
+            ("候选正例召回", "retrieval_positive_recall"),
+            ("写回正确率", "writeback_accuracy"),
+        ])
+        bar = bar_chart_svg(
+            f"{_FEATURE_TITLES[feature]}指标",
+            items,
+            color=_FEATURE_COLORS[feature],
+        )
+        matrix = confusion_svg(
+            "混淆矩阵",
+            int(summary.get("tp", 0)),
+            int(summary.get("fp", 0)),
+            int(summary.get("tn", 0)),
+            int(summary.get("fn", 0)),
+        )
+        return f'<div class="chart">{bar}</div><div class="chart">{matrix}</div>'
     if feature != "title":
         # 未知功能不猜格式：静默落进 title 分支会印出「标题指标 / 用例构成」这种
         # 张冠李戴的图，比空图更难发现。空串让调用方少一段，问题在标题处立刻可见。
@@ -465,7 +490,7 @@ def _verdict(feature: str, case: dict[str, Any]) -> str:
             int(case.get("hits", 0)) == int(case.get("expected_count", 0))
             and int(case.get("false_positives", 0)) == 0
         )
-    elif feature in ("dedup", "merge"):
+    elif feature in ("dedup", "merge", "attach"):
         ok = bool(case.get("predicted")) == bool(case.get("expected"))
     else:  # title
         hard, soft = _title_ok(case)
@@ -529,6 +554,31 @@ def _case_rows(feature: str, cases: list[dict[str, Any]]) -> str:
                 cells.append("是" if c.get("cosine_ran") else "")
             cells.append(_esc(c.get("error", "")))
             rows.append("<tr>" + "".join(f"<td>{cell}</td>" for cell in cells) + "</tr>")
+    elif feature == "attach":
+        headers = ["用例", "结论", "判定", "期望", "检索", "写回", "说明"]
+        rows = []
+        for c in cases:
+            ret = (
+                ("命中" if c.get("retrieval_decision_hit") else "失配")
+                if c.get("retrieval_decision_tested")
+                else "-"
+            )
+            wb = (
+                ("通过" if c.get("writeback_ok") else "失败")
+                if c.get("writeback_tested")
+                else "-"
+            )
+            rows.append(
+                "<tr>"
+                f"<td>{_esc(c.get('case_id'))}</td>"
+                f"<td>{_verdict(feature, c)}</td>"
+                f"<td>{_esc(c.get('predicted'))}</td>"
+                f"<td>{_esc(c.get('expected'))}</td>"
+                f"<td>{_esc(ret)}</td>"
+                f"<td>{_esc(wb)}</td>"
+                f"<td class=\"muted\">{_esc(c.get('error', ''))}</td>"
+                "</tr>"
+            )
     else:  # title
         headers = ["用例", "结论", "输出", "期望标题", "关键词", "字符相似", "说明"]
         rows = []
@@ -617,7 +667,7 @@ def _feature_section(feature: str, data: dict[str, Any]) -> str:
 def build_html_report(payload: dict[str, Any]) -> str:
     """由基准结果 payload 构建自包含 HTML 报告。"""
     parts = [_head(), _header(payload), _overview(payload)]
-    for feature in ("classify", "dedup", "merge", "title"):
+    for feature in ("classify", "dedup", "merge", "attach", "title"):
         data = payload.get("features", {}).get(feature)
         if data:
             parts.append(_feature_section(feature, data))

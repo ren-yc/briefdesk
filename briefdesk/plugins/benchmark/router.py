@@ -26,7 +26,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
-from briefdesk.db import get_items_page
+from briefdesk.db import get_item_member_msg_ids, get_items_page
 from briefdesk.plugins.benchmark import recorder as bench_recorder
 from briefdesk.plugins.benchmark import store as bench_store
 from briefdesk.plugins.benchmark import supervisor
@@ -134,6 +134,15 @@ async def import_current_list(
     noise_rows = [r for r in noise_rows if r.get("id") not in seen_ids]
     classify_rows = kept_rows + noise_rows
 
+    # 批量补齐卡片底层全成员（连发 + 合并吸收），避免导出用例缺失非头成员防泄漏证据
+    all_item_ids = [str(r["id"]) for r in classify_rows if r.get("id")]
+    if all_item_ids:
+        member_map = await get_item_member_msg_ids(all_item_ids)
+        for r in classify_rows:
+            iid = str(r.get("id") or "")
+            if iid and iid in member_map:
+                r["member_msg_ids"] = list(member_map[iid])
+
     exported: dict[str, int] = {}
     paths: dict[str, str] = {}
     classify_messages = 0
@@ -146,7 +155,9 @@ async def import_current_list(
         if not cases:
             continue  # 该功能无可导出用例：保留已有文件
         try:
-            path = await bench_store.export_fromweb(feature, cases)
+            path = await bench_store.export_fromweb(
+                feature, cases, source_kind="real"
+            )
         except Exception as e:
             raise HTTPException(400, f"{feature}: {e}") from e
         exported[feature] = len(cases)

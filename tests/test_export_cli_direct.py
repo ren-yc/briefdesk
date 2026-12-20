@@ -26,6 +26,8 @@ def _write_cases(cases_dir: Path) -> None:
         "cases": [
             {
                 "id": stable_case_id("dedup", ["a", "b"]),
+                "origin": "cards",
+                "source_kind": "real",
                 "batch_fingerprint": "a1b2c3d4e5f60718",
                 "items": [{"msg_id": "a", "content": "甲内容"}],
                 "query": {"msg_id": "b", "content": "乙内容"},
@@ -38,6 +40,8 @@ def _write_cases(cases_dir: Path) -> None:
         "cases": [
             {
                 "id": stable_case_id("merge", ["h", "t"]),
+                "origin": "cards",
+                "source_kind": "real",
                 "batch_fingerprint": "a1b2c3d4e5f60718",
                 "head": {"msg_id": "h", "content": "头内容"},
                 "tail": {"msg_id": "t", "content": "尾内容"},
@@ -50,7 +54,8 @@ def _write_cases(cases_dir: Path) -> None:
         "cases": [
             {
                 "id": stable_case_id("classify", ["m"]),
-                "origin": "manual",
+                "origin": "cards",
+                "source_kind": "real",
                 "batch_fingerprint": "a1b2c3d4e5f60718",
                 "messages": [
                     {
@@ -69,6 +74,7 @@ def _write_cases(cases_dir: Path) -> None:
             {
                 "id": "c-recorder",
                 "origin": "recorder",
+                "source_kind": "real",
                 "batch_fingerprint": "0123456789abcdef",
                 "messages": [{"msg_id": "m2", "content": "内容"}],
                 "expected": [],
@@ -184,6 +190,7 @@ def test_package_import_does_not_mutate_sys_path(tmp_path: Path) -> None:
         "import scripts.export_judge_training\n"
         "import scripts.export_filter_training\n"
         "import scripts.eval_denominators\n"
+        "import scripts.build_offline_candidates\n"
         "assert sys.path == before, (before, sys.path)\n"
         "print('ok')\n"
     )

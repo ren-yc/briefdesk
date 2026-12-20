@@ -34,7 +34,7 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -44,10 +44,15 @@ from pydantic import ValidationError
 from briefdesk import paths
 from briefdesk.config import config
 from briefdesk.plugins.benchmark.schema import (
+    CASE_ORIGINS,
+    CASE_SOURCE_KINDS,
+    AttachCase,
     ClassifyCase,
+    DatasetError,
     DedupCase,
     MergeCase,
     TitleCase,
+    get_case_model,
 )
 
 logger = logging.getLogger(__name__)
@@ -67,6 +72,7 @@ _CASE_MODELS: dict[str, Any] = {
     "classify": ClassifyCase,
     "dedup": DedupCase,
     "merge": MergeCase,
+    "attach": AttachCase,
     "title": TitleCase,
 }
 
@@ -100,6 +106,18 @@ def stable_case_id(feature: str, identity: object) -> str:
     return "case-" + hashlib.sha256(material.encode()).hexdigest()[:16]
 
 
+def classify_case_identity(
+    messages: Sequence[Mapping[str, Any]],
+    context: Sequence[Mapping[str, Any]] = (),
+) -> Any:
+    """构造 classify 稳定用例 ID 材料：无上下文保持旧列表形态，有上下文纳入 ctx IDs 防碰撞。"""
+    msg_ids = sorted(str(m.get("msg_id") or "") for m in messages)
+    ctx_ids = sorted(str(c.get("msg_id") or "") for c in context)
+    if not ctx_ids:
+        return msg_ids
+    return {"messages": msg_ids, "context": ctx_ids}
+
+
 # ── 校验 ──
 
 
@@ -109,10 +127,8 @@ def validate_case(feature: str, case: dict[str, Any]) -> dict[str, Any]:
     model_dump(exclude_none=True)：导出的 JSON 不携带缺省的 None 字段
     （如 title 期望未提供的 keywords），文件保持精简、便于人工复核。
     """
-    from briefdesk.plugins.benchmark.schema import DatasetError
-
     try:
-        model = _CASE_MODELS[feature]
+        model = get_case_model(feature)
         parsed = model.model_validate(case)
     except ValidationError as e:
         raise DatasetError(f"用例校验失败:\n{e}") from e
@@ -125,7 +141,7 @@ def parse_cases_with_errors(
     """文件用例逐条校验：返回 (合法用例, 错误明细)；非法项跳过不影响整轮。"""
     errors: list[str] = []
     ok: list[Any] = []
-    model = _CASE_MODELS[feature]
+    model = get_case_model(feature)
     for i, raw in enumerate(raw_cases):
         raw_id = raw.get("id") if isinstance(raw, dict) else "<非对象>"
         try:
@@ -165,6 +181,7 @@ async def export_fromweb(
     *,
     origin: str = "cards",
     fingerprint: str | None = None,
+    source_kind: str | None = None,
 ) -> Path:
     """把用例列表**合并**写入 cases/<feature>.fromweb.json（原子写）。
 
@@ -183,14 +200,16 @@ async def export_fromweb(
     时显式传 fingerprint。
     既有文件里的用例不再重新校验（历史数据原样保留，新入参为准）。
     """
-    from briefdesk.plugins.benchmark.schema import CASE_ORIGINS, DatasetError
-
     if origin not in CASE_ORIGINS:
         # 受控枚举在写入前校验：绕开它会让非法 origin 落盘、再被 parse 层
         # 静默丢弃（文件数据集路径才报错）——契约（见 architecture.md）是
         # 单点写入处同样拦非法值
         raise DatasetError(
             f"非法 origin {origin!r}；可选：{'、'.join(CASE_ORIGINS)}"
+        )
+    if source_kind is not None and source_kind not in CASE_SOURCE_KINDS:
+        raise DatasetError(
+            f"非法 source_kind {source_kind!r}；可选：{'、'.join(CASE_SOURCE_KINDS)}"
         )
     if not cases:
         raise DatasetError("用例列表为空，未导出（不改动已有文件）")
@@ -200,6 +219,10 @@ async def export_fromweb(
         validated = validate_case(feature, case)
         validated["origin"] = origin
         validated["batch_fingerprint"] = stamped_fingerprint
+        # 仅可信生产采集路径显式传入 source_kind="real"；缺省时保留用例自身声明
+        # （未声明则为 schema 默认 "unknown"），绝不把外部/合成用例洗白为 real。
+        if source_kind is not None:
+            validated["source_kind"] = source_kind
         stamped.append(validated)
     path = fromweb_path(feature)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -332,8 +355,34 @@ def _card_to_message(row: dict[str, Any]) -> dict[str, Any]:
             parsed = None
         if isinstance(parsed, list):
             image_urls = [str(u) for u in parsed if isinstance(u, str)]
+    extra_times: list[dict[str, Any]] = []
+    raw_times = row.get("extra_times")
+    if isinstance(raw_times, str) and raw_times:
+        try:
+            parsed_times = json.loads(raw_times)
+        except json.JSONDecodeError:
+            parsed_times = None
+        if isinstance(parsed_times, list):
+            extra_times = [
+                {
+                    "type": str(t.get("type", "")),
+                    "time": str(t.get("time", "")),
+                    "label": str(t.get("label") or ""),
+                }
+                for t in parsed_times
+                if isinstance(t, dict)
+                and t.get("type") in ("start", "end")
+                and t.get("time")
+            ]
+    src_mid = str(row.get("source_msg_id") or "")
+    raw_members = row.get("member_msg_ids")
+    members = (
+        list(dict.fromkeys(str(m) for m in raw_members if m))
+        if isinstance(raw_members, (list, tuple))
+        else ([src_mid] if src_mid else [])
+    )
     return {
-        "msg_id": row.get("source_msg_id") or str(row.get("id") or ""),
+        "msg_id": src_mid or str(row.get("id") or ""),
         "content": content,
         "sender_name": row.get("sender_name") or "",
         "sender_id": "",
@@ -343,8 +392,15 @@ def _card_to_message(row: dict[str, Any]) -> dict[str, Any]:
         "source": row.get("source") or "bench",
         "image_urls": image_urls,
         "article_url": row.get("article_url") or "",
+        "source_msg_id": src_mid,
+        "member_msg_ids": members,
+        "is_burst": len(members) > 1,
+        "burst_msg_ids": members if len(members) > 1 else [],
         "title": row.get("title") or None,
         "key_info": row.get("key_info") or "",
+        "start": row.get("start") or "",
+        "end": row.get("end") or "",
+        "extra_times": extra_times,
     }
 
 

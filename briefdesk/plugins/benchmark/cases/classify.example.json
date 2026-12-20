@@ -4,6 +4,7 @@
   "cases": [
     {
       "id": "cls-001",
+      "source_kind": "synthetic",
       "note": "同一时段 5 条消息：4 条应分类 + 1 条闲聊（不应输出分类结果）",
       "messages": [
         {
@@ -64,15 +65,37 @@
           "subject": "校园十佳歌手大赛",
           "start": "2026-04-20 19:00",
           "end": "2026-04-15",
-          "times": [{"type": "start", "time": "2026-05-01", "label": "决赛"}]
+          "times": [
+            {
+              "type": "start",
+              "time": "2026-05-01",
+              "label": "决赛"
+            }
+          ]
         },
-        {"index": 1, "category": "社团招新", "subject": "摄影社", "start": "2026-04-06 15:00"},
-        {"index": 2, "category": "学术", "subject": "高数期中考试", "start": "2026-04-28 09:00"},
-        {"index": 3, "category": "交易", "subject": "二手自行车"}
-      ]
+        {
+          "index": 1,
+          "category": "社团招新",
+          "subject": "摄影社",
+          "start": "2026-04-06 15:00"
+        },
+        {
+          "index": 2,
+          "category": "学术",
+          "subject": "高数期中考试",
+          "start": "2026-04-28 09:00"
+        },
+        {
+          "index": 3,
+          "category": "交易",
+          "subject": "二手自行车"
+        }
+      ],
+      "origin": "synthetic"
     },
     {
       "id": "cls-002",
+      "source_kind": "synthetic",
       "note": "单条消息多个截止时间点（主字段取最早，其余进 extra_times）+ 模糊提问不应分类",
       "messages": [
         {
@@ -113,12 +136,26 @@
           "subject": "部门工作提醒",
           "end": "2026-07-31",
           "times": [
-            {"type": "end", "time": "2026-08-15", "label": "材料二"},
-            {"type": "end", "time": "2026-09-01", "label": "材料三"}
+            {
+              "type": "end",
+              "time": "2026-08-15",
+              "label": "材料二"
+            },
+            {
+              "type": "end",
+              "time": "2026-09-01",
+              "label": "材料三"
+            }
           ]
         },
-        {"index": 1, "category": "实习", "subject": "字节跳动实习生招聘", "end": "2026-08-30"}
-      ]
+        {
+          "index": 1,
+          "category": "实习",
+          "subject": "字节跳动实习生招聘",
+          "end": "2026-08-30"
+        }
+      ],
+      "origin": "synthetic"
     }
   ]
 }

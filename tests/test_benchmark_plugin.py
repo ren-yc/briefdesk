@@ -154,10 +154,10 @@ class TestPluginSetup:
         assert "/api/benchmark/export-recorded" in paths
         assert assets == [("benchmark", str(BenchmarkPlugin().asset_dir()))]
         assert BenchmarkPlugin.dependencies == ("ai_provider",)
-        # 同时注册为阶段插件（slot=post_insert，priority=1，在 merge 阶段之后）
+        # 同时注册为阶段插件（slot=post_insert，priority=100，排在全部业务后置阶段之后）
         assert len(stages) == 1
         assert stages[0].slot == "post_insert"
-        assert stages[0].priority == 1
+        assert stages[0].priority == 100
 
 
 class TestStore:
