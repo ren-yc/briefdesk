@@ -20,6 +20,13 @@ from typing import Any, Literal, Protocol
 
 import httpx
 
+from briefdesk.burst import (
+    BURST_MAX_CHARS,
+    BURST_MAX_MESSAGES,
+    BURST_MAX_WAIT_SECONDS,
+    burst_sender_key,
+    can_participate_in_burst,
+)
 from briefdesk.config import config
 from briefdesk.logger import fmt_dur
 from briefdesk.types import InternalMessage, PollResult, SessionInfo
@@ -366,79 +373,332 @@ def session_log_prefix(index: int, total: int, label: str) -> str:
     return f"  [{index}/{total}] {label}: "
 
 
-class BatchBuffer:
-    """按数量或超时批量刷新消息的缓冲区。
+class _FlushTicket:
+    """同会话刷出任务的传递屏障票据（与 pipeline._CommitTicket 同语义）。
 
-    跨源共享（weflow/weflow-legacy/qqflow 三家监听器共用），勿在各插件包
-    另立副本。
+    `done` 完成恒代表「前驱已完成且本任务已结束或取消」。中间任务被取消时若
+    `prev_done` 尚未完成，绝不直接放行后继，而是向 `prev_done` 挂载一次性回调
+    在其完成时级联完成 `done` 并按对象身份清理尾表。
     """
 
-    def __init__(self, on_flush: BatchHandler):
-        self._buffer: list[InternalMessage] = []
+    __slots__ = ("_released", "_tails", "done", "key", "prev_done")
+
+    def __init__(
+        self,
+        tails: dict[tuple[str, str], asyncio.Future[None]],
+        key: tuple[str, str],
+        prev_done: asyncio.Future[None] | None,
+        done: asyncio.Future[None],
+    ) -> None:
+        self._tails = tails
+        self.key = key
+        self.prev_done = prev_done
+        self.done = done
+        self._released = False
+
+    def _finish(self) -> None:
+        if not self.done.done():
+            self.done.set_result(None)
+        if self._tails.get(self.key) is self.done:
+            self._tails.pop(self.key, None)
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        prev = self.prev_done
+        if prev is None or prev.done():
+            self._finish()
+            return
+        prev.add_done_callback(lambda _fut: self._finish())
+
+
+class _SessionBucket:
+    """单会话实时防抖桶。
+
+    `bucket_gen` 仅随新桶单调递增，负责约束 `max_wait_timer` 与 `idle_timer` 的桶身份；
+    `idle_seq` 仅在同一桶内续发时递增，只校验最新静默周期、不干扰 `max_wait_timer`。
+    """
+
+    __slots__ = (
+        "bucket_gen",
+        "char_count",
+        "idle_seq",
+        "idle_timer",
+        "max_wait_timer",
+        "messages",
+        "sender_key",
+        "started_at",
+    )
+
+    def __init__(
+        self,
+        *,
+        bucket_gen: int,
+        sender_key: tuple[str, str],
+        started_at: float,
+    ) -> None:
+        self.bucket_gen = bucket_gen
+        self.idle_seq = 0
+        self.sender_key = sender_key
+        self.started_at = started_at
+        self.messages: list[InternalMessage] = []
+        self.char_count = 0
+        self.idle_timer: asyncio.Task[None] | None = None
+        self.max_wait_timer: asyncio.Task[None] | None = None
+
+
+class BatchBuffer:
+    """实时消息缓冲器：支持按 `(source, session_id)` 隔离防抖与旧计数模式退回。
+
+    跨源共享（weflow/weflow-legacy/qqflow 三家监听器共用），勿在各插件包另立副本。
+    - `REALTIME_BURST_DEBOUNCE_SECONDS > 0`（默认 25）：按会话隔离缓冲，同发送者连发在
+      静默超时、换人、不可聚合消息到达、或触达条数（8）/字符（750，完整成员边界）/
+      最长总等待（90s）硬上限时成组刷出，同会话经 `_FlushTicket` 保序；
+    - `REALTIME_BURST_DEBOUNCE_SECONDS == 0`：退回既有 `REALTIME_BATCH_MAX_COUNT` /
+      `REALTIME_BATCH_TIMEOUT_MS` 行为。
+    """
+
+    def __init__(self, on_flush: BatchHandler, *, source: str = ""):
         self._on_flush = on_flush
-        self._timer: asyncio.Task | None = None
+        self._source = source if isinstance(source, str) else ""
+        # 兼容模式（debounce == 0）单桶状态
+        self._buffer: list[InternalMessage] = []
+        self._timer: asyncio.Task[None] | None = None
         self._started_at: float | None = None
+        # 按会话隔离的防抖桶状态
+        self._buckets: dict[tuple[str, str], _SessionBucket] = {}
+        self._next_bucket_gen: int = 0
+        # 同会话刷出传递屏障尾表：(source, session_id) → 最新刷出票据 Future
+        self._flush_tails: dict[tuple[str, str], asyncio.Future[None]] = {}
         # in-flight 批处理任务跟踪：stop 后等待其收尾，避免关停竞态丢批
-        self._inflight: set[asyncio.Task] = set()
+        self._inflight: set[asyncio.Task[None]] = set()
+
+    @property
+    def pending_messages(self) -> list[InternalMessage]:
+        """返回当前全部尚未刷出的待发消息快照（只读诊断视图）。"""
+        out: list[InternalMessage] = list(self._buffer)
+        for bucket in self._buckets.values():
+            out.extend(bucket.messages)
+        return out
 
     def add(self, msg: InternalMessage) -> None:
-        if not self._buffer:
-            self._started_at = time_module.perf_counter()
-        self._buffer.append(msg)
-        if len(self._buffer) >= config.realtime_batch_max_count:
-            self._schedule_flush()
-        elif self._timer is None:
-            self._timer = asyncio.create_task(self._delayed_flush())
+        debounce = float(config.realtime_burst_debounce_seconds)
+        if debounce <= 0:
+            # 运行期若曾切入防抖桶（例如测试切换配置），先刷出避免残留
+            for key in list(self._buckets):
+                self._flush_bucket(key)
+            if not self._buffer:
+                self._started_at = time_module.perf_counter()
+            self._buffer.append(msg)
+            if len(self._buffer) >= config.realtime_batch_max_count:
+                self._schedule_legacy_flush()
+            elif self._timer is None:
+                self._timer = asyncio.create_task(self._delayed_flush())
+            return
+
+        if self._buffer:
+            self._schedule_legacy_flush()
+
+        key = (msg.source or self._source, msg.session_id)
+        if not can_participate_in_burst(msg):
+            if key in self._buckets:
+                self._flush_bucket(key)
+            self._schedule_batch(
+                key, [msg], started_at=time_module.perf_counter()
+            )
+            return
+
+        sender_key = burst_sender_key(msg)
+        assert sender_key is not None
+        bucket = self._buckets.get(key)
+        if bucket is not None and (
+            bucket.sender_key != sender_key
+            or bucket.char_count + 1 + len(msg.content) > BURST_MAX_CHARS
+        ):
+            self._flush_bucket(key)
+            bucket = None
+
+        if bucket is None:
+            self._next_bucket_gen += 1
+            bucket = _SessionBucket(
+                bucket_gen=self._next_bucket_gen,
+                sender_key=sender_key,
+                started_at=time_module.perf_counter(),
+            )
+            self._buckets[key] = bucket
+
+        bucket.messages.append(msg)
+        if len(bucket.messages) == 1:
+            bucket.char_count = len(msg.content)
+        else:
+            bucket.char_count += 1 + len(msg.content)
+
+        if (
+            len(bucket.messages) >= BURST_MAX_MESSAGES
+            or bucket.char_count >= BURST_MAX_CHARS
+        ):
+            self._flush_bucket(key)
+            return
+
+        bucket.idle_seq += 1
+        expected_gen = bucket.bucket_gen
+        expected_seq = bucket.idle_seq
+        if bucket.idle_timer is not None and not bucket.idle_timer.done():
+            bucket.idle_timer.cancel()
+        bucket.idle_timer = asyncio.create_task(
+            self._idle_flush(key, expected_gen, expected_seq, debounce)
+        )
+        if bucket.max_wait_timer is None:
+            max_wait = max(BURST_MAX_WAIT_SECONDS, debounce)
+            bucket.max_wait_timer = asyncio.create_task(
+                self._max_wait_flush(key, expected_gen, max_wait)
+            )
 
     async def _delayed_flush(self) -> None:
         await asyncio.sleep(config.realtime_batch_timeout_ms / 1000)
-        self._schedule_flush()
+        self._schedule_legacy_flush()
 
-    def _schedule_flush(self) -> None:
-        if self._timer:
-            self._timer.cancel()
+    async def _idle_flush(
+        self,
+        key: tuple[str, str],
+        expected_gen: int,
+        expected_seq: int,
+        delay: float,
+    ) -> None:
+        await asyncio.sleep(delay)
+        bucket = self._buckets.get(key)
+        if (
+            bucket is not None
+            and bucket.bucket_gen == expected_gen
+            and bucket.idle_seq == expected_seq
+        ):
+            self._flush_bucket(key)
+
+    async def _max_wait_flush(
+        self,
+        key: tuple[str, str],
+        expected_gen: int,
+        delay: float,
+    ) -> None:
+        await asyncio.sleep(delay)
+        bucket = self._buckets.get(key)
+        if bucket is not None and bucket.bucket_gen == expected_gen:
+            self._flush_bucket(key)
+
+    def _cancel_bucket_timers(self, bucket: _SessionBucket) -> list[asyncio.Task[None]]:
+        current = asyncio.current_task()
+        cancelled: list[asyncio.Task[None]] = []
+        for timer in (bucket.idle_timer, bucket.max_wait_timer):
+            if timer is not None and timer is not current and not timer.done():
+                timer.cancel()
+                cancelled.append(timer)
+        bucket.idle_timer = None
+        bucket.max_wait_timer = None
+        return cancelled
+
+    def _flush_bucket(self, key: tuple[str, str]) -> list[asyncio.Task[None]]:
+        bucket = self._buckets.pop(key, None)
+        if bucket is None:
+            return []
+        cancelled = self._cancel_bucket_timers(bucket)
+        if bucket.messages:
+            self._schedule_batch(
+                key, bucket.messages, started_at=bucket.started_at
+            )
+        return cancelled
+
+    def _schedule_legacy_flush(self) -> list[asyncio.Task[None]]:
+        cancelled: list[asyncio.Task[None]] = []
+        current = asyncio.current_task()
+        if self._timer is not None:
+            if self._timer is not current and not self._timer.done():
+                self._timer.cancel()
+                cancelled.append(self._timer)
             self._timer = None
         if self._buffer:
             batch = self._buffer[:]
             self._buffer.clear()
-            self._log_flush(batch)
-            task = asyncio.create_task(self._safe_flush(batch))
+            started_at = self._started_at
+            self._started_at = None
+            self._log_flush(batch, started_at)
+            task = asyncio.create_task(self._safe_legacy_flush(batch))
             self._inflight.add(task)
             task.add_done_callback(self._inflight.discard)
+        return cancelled
 
-    async def _safe_flush(self, batch: list[InternalMessage]) -> None:
-        """fire-and-forget 安全包装：批处理异常记日志，不产生
-        "Task exception was never retrieved"（未标记 processed 的消息
-        由回填窗口内重试恢复，不永久丢失）。"""
+    def _reserve_flush_ticket(self, key: tuple[str, str]) -> _FlushTicket:
+        loop = asyncio.get_running_loop()
+        prev = self._flush_tails.get(key)
+        if prev is not None and (prev.get_loop() is not loop or prev.done()):
+            prev = None
+        done: asyncio.Future[None] = loop.create_future()
+        self._flush_tails[key] = done
+        return _FlushTicket(self._flush_tails, key, prev, done)
+
+    def _schedule_batch(
+        self,
+        key: tuple[str, str],
+        batch: list[InternalMessage],
+        *,
+        started_at: float | None,
+    ) -> asyncio.Task[None]:
+        self._log_flush(batch, started_at)
+        ticket = self._reserve_flush_ticket(key)
+        task = asyncio.create_task(self._safe_flush(ticket, batch))
+        self._inflight.add(task)
+
+        def _on_done(t: asyncio.Task[None]) -> None:
+            self._inflight.discard(t)
+            # 即使 task 在首次调度前即被取消、未能进入 _safe_flush 的 finally，
+            # 仍在此幂等释放票据（前驱未完成时挂回调传递，绝不卡死后继）
+            ticket.release()
+
+        task.add_done_callback(_on_done)
+        return task
+
+    async def _safe_legacy_flush(self, batch: list[InternalMessage]) -> None:
         try:
             await self._on_flush(batch)
         except Exception:
             logger.exception("批处理失败（%d 条，下轮回填重试）", len(batch))
 
-    async def flush(self) -> None:
-        """冲刷缓冲区残余消息并等待 in-flight 批处理收尾（stop 后由 drain 任务调用）。"""
-        if self._timer:
-            self._timer.cancel()
-            self._timer = None
-        if self._buffer:
-            batch = self._buffer[:]
-            self._buffer.clear()
-            self._log_flush(batch)
+    async def _safe_flush(
+        self, ticket: _FlushTicket, batch: list[InternalMessage]
+    ) -> None:
+        """同会话传递屏障下的安全刷出包装：业务异常记日志不外抛，取消正常传播。"""
+        try:
+            if ticket.prev_done is not None:
+                # prev_done 仅经 set_result(None) 终结，shield 防止反向取消前驱；
+                # 此处若抛出 CancelledError 必来自当前任务自身取消，直接传播。
+                await asyncio.shield(ticket.prev_done)
             try:
                 await self._on_flush(batch)
             except Exception:
-                # 与 _safe_flush 同口径：异常记日志不上抛（残余消息未标
-                # processed，由回填窗口重试恢复）。若上抛，下方 in-flight
-                # 等待会被跳过——teardown 继续推进（close_db 等），先前
-                # in-flight 批可能撞上已关闭的 DB
-                logger.exception("关停冲刷失败（%d 条，下轮回填重试）", len(batch))
-        pending = [t for t in self._inflight if not t.done()]
-        if pending:
+                logger.exception("批处理失败（%d 条，下轮回填重试）", len(batch))
+        finally:
+            ticket.release()
+
+    async def flush(self) -> None:
+        """冲刷全部残余缓冲并等待所有 in-flight 批处理收尾（stop 后由 drain 任务调用）。"""
+        cancelled_timers: list[asyncio.Task[None]] = []
+        cancelled_timers.extend(self._schedule_legacy_flush())
+        for key in list(self._buckets):
+            cancelled_timers.extend(self._flush_bucket(key))
+        if cancelled_timers:
+            await asyncio.gather(*cancelled_timers, return_exceptions=True)
+        while True:
+            pending = [t for t in self._inflight if not t.done()]
+            if not pending:
+                break
             await asyncio.gather(*pending, return_exceptions=True)
 
-    def _log_flush(self, batch: list[InternalMessage]) -> None:
-        wait = time_module.perf_counter() - (self._started_at or time_module.perf_counter())
-        self._started_at = None
+    def _log_flush(
+        self, batch: list[InternalMessage], started_at: float | None = None
+    ) -> None:
+        wait = time_module.perf_counter() - (
+            started_at if started_at is not None else time_module.perf_counter()
+        )
         logger.debug("批刷新: %d 条 (攒批 %s)", len(batch), fmt_dur(wait))
 
 

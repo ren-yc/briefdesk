@@ -15,7 +15,13 @@ setup：构造 DedupEngine、预热缓存（HTTP 服务启动前、源启动前�
 import logging
 from typing import TYPE_CHECKING
 
-from briefdesk.db import insert_item_with_marker, mark_message_processed
+from briefdesk.burst import is_pure_image_text
+from briefdesk.db import (
+    insert_item_with_burst_markers,
+    insert_item_with_marker,
+    mark_message_processed,
+    mark_messages_processed,
+)
 from briefdesk.events import EVENT_ITEMS_DELETED, EVENT_ITEMS_PURGED
 from briefdesk.plugin.base import PluginContext, StagePlugin
 from briefdesk.plugins.dedup.engine import build_item_input
@@ -80,16 +86,18 @@ class DedupPlugin(StagePlugin):
         outcome = batch.outcomes
         if outcome is None or not outcome.results:
             return
+        units = batch.effective_units()
         planned: list[tuple[InternalMessage, ClassifyResult, str]] = []
         for result in outcome.results:
-            msg = (
-                batch.messages[result.msg_index]
-                if 0 <= result.msg_index < len(batch.messages)
+            unit = (
+                units[result.msg_index]
+                if 0 <= result.msg_index < len(units)
                 else None
             )
-            if msg is None:
+            if unit is None:
                 continue
-            title = result.summary or msg.content[:50]
+            msg = unit.classify_msg
+            title = result.summary or unit.merged_content[:50]
             logger.info('[%s] "%s" — %s', result.category, title, msg.group_name)
             planned.append((msg, result, title))
         # 预嵌入文本用原文 msg.content（去重判定/入库/缓存统一口径，替代原 description）
@@ -105,14 +113,45 @@ class DedupPlugin(StagePlugin):
         """锁内（骨架持有 _storage_lock）：判重 → 入库/标记重复 → 缓存追加。"""
         if self._engine is None:
             return
+        units = batch.effective_units()
+        blocked_units = batch.overlap_done_units | batch.overlap_partial_units
         for msg, result, title, q_emb in batch.rows:
+            raw_idx = getattr(result, "msg_index", None)
+            unit_idx = (
+                raw_idx
+                if isinstance(raw_idx, int)
+                and not isinstance(raw_idx, bool)
+                and 0 <= raw_idx < len(units)
+                and units[raw_idx].head_msg.msg_id == msg.msg_id
+                else None
+            )
+            if unit_idx is not None and unit_idx in blocked_units:
+                continue
+            unit = units[unit_idx] if unit_idx is not None else None
+            member_rows = (
+                [(m.source, m.msg_id, m.content) for m in unit.member_msgs]
+                if unit is not None
+                else [(msg.source, msg.msg_id, msg.content)]
+            )
+            burst_id = unit.unit_id if unit is not None else msg.msg_id
+            image_urls = (
+                list(unit.merged_image_urls)
+                if unit is not None
+                else list(msg.image_urls)
+            )
+            allow_shortcut = (
+                unit.is_pure_image_only
+                if unit is not None
+                else (bool(msg.image_urls) and is_pure_image_text(msg.content))
+            )
             dedup_result = await self._engine.check_dedup(
                 title,
                 msg.group_name,
                 q_emb=q_emb,
-                image_urls=msg.image_urls,
+                image_urls=image_urls,
                 source=msg.source,
                 source_quote=msg.content,
+                allow_image_shortcut=allow_shortcut,
             )
             # 判定观察记录：仅记录发生了实际比较的判定（命中候选或候选被判定
             # 为不同）；无候选（未比较）不记录——供观察型阶段插件（benchmark）
@@ -130,19 +169,50 @@ class DedupPlugin(StagePlugin):
                 )
             if dedup_result.is_duplicate:
                 batch.dupes += 1
-                await mark_message_processed(msg.source, msg.msg_id, msg.content)
+                if len(member_rows) > 1:
+                    await mark_messages_processed(
+                        member_rows,
+                        burst_groups=[
+                            (
+                                burst_id,
+                                "",
+                                [(s, mid) for s, mid, _c in member_rows],
+                            )
+                        ],
+                    )
+                else:
+                    await mark_message_processed(msg.source, msg.msg_id, msg.content)
                 continue
-            item_id = await insert_item_with_marker(
-                build_item_input(msg, result, title), msg.source, msg.msg_id, msg.content,
-            )
-            # 内存同步追加（含预计算向量、图片集合、源名与原文）；向量落库由 after_run 批量完成
+            if len(member_rows) > 1:
+                item_id, inserted_new = await insert_item_with_burst_markers(
+                    build_item_input(msg, result, title),
+                    member_rows,
+                    burst_id=burst_id,
+                )
+                if not inserted_new:
+                    logger.warning(
+                        "聚合单元入库唯一键冲突（source=%s, msg_id=%s），保留既有卡片 %s 归属",
+                        msg.source,
+                        msg.msg_id,
+                        item_id,
+                    )
+                    continue
+            else:
+                item_id = await insert_item_with_marker(
+                    build_item_input(msg, result, title),
+                    msg.source,
+                    msg.msg_id,
+                    msg.content,
+                )
+            # 内存同步追加（含预计算向量、图片集合、源名、原文与纯图短路资格）；向量落库由 after_run 批量完成
             self._engine.add_to_cache(
                 item_id,
                 title,
                 embedding=q_emb,
-                image_urls=msg.image_urls,
+                image_urls=image_urls,
                 source=msg.source,
                 source_quote=msg.content,
+                allow_image_shortcut=allow_shortcut,
             )
             batch.inserted.append(
                 InsertedRow(
@@ -150,6 +220,8 @@ class DedupPlugin(StagePlugin):
                     msg=msg,
                     result=result,
                     title=title,
+                    member_msg_ids=tuple(mid for _s, mid, _c in member_rows),
+                    is_pure_image_only=allow_shortcut,
                 )
             )
 

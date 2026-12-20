@@ -90,10 +90,16 @@ def _start_listener(s: SourceRuntime) -> None:
     """
     async def _on_batch(batch: list[InternalMessage]) -> None:
         # 实时路径不消费返回值（早退标志仅供 backfill 轮询推进水位用）
+        # 防抖开启时，单次刷出已按会话与连发上限成组；须放宽 batch_size 至
+        # max(realtime_batch_max_count, len(batch))，避免默认 REALTIME_BATCH_MAX_COUNT=1
+        # 把防抖攒好的同人连发重新拆碎成单条批。
+        effective_batch_size = config.realtime_batch_max_count
+        if config.realtime_burst_debounce_seconds > 0 and batch:
+            effective_batch_size = max(effective_batch_size, len(batch))
         await process_all_batches(
             batch,
             s.client,
-            batch_size=config.realtime_batch_max_count,
+            batch_size=effective_batch_size,
             origin="realtime",
         )
 

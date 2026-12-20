@@ -666,6 +666,57 @@ async def gc_orphans(
     return removed
 
 
+async def redirect_chunk_item_ids(
+    db: aiosqlite.Connection, redirects: dict[str, str]
+) -> int:
+    """按重定向表批量更新既有 rag_chunks.item_id（仅改归属，不动正文/路由/向量）。"""
+    pairs = [
+        (target, old)
+        for old, target in redirects.items()
+        if old and target and old != target
+    ]
+    if not pairs:
+        return 0
+    updated = 0
+    for target, old in pairs:
+        cursor = await db.execute(
+            "UPDATE rag_chunks SET item_id = ? WHERE item_id = ?",
+            (target, old),
+        )
+        updated += int(cursor.rowcount or 0)
+        await cursor.close()
+    return updated
+
+
+async def reconcile_chunk_item_ids(
+    db: aiosqlite.Connection, core_item_map: dict[tuple[str, str], str]
+) -> int:
+    """以核心库权威 (source, msg_id) → item_id 对账修正既有 rag_chunks.item_id。
+
+    仅更新与核心权威不一致的非空正文 chunk；绝不修改正文、会话路由或触发嵌入。
+    """
+    rows = await fetch_all(
+        db,
+        "SELECT source, msg_id, item_id FROM rag_chunks WHERE content <> ''",
+    )
+    updates: list[tuple[str, str, str]] = []
+    for row in rows:
+        key = (str(row["source"]), str(row["msg_id"]))
+        current = str(row["item_id"] or "")
+        expected = core_item_map.get(key, "")
+        if expected != current:
+            updates.append((expected, key[0], key[1]))
+    if not updates:
+        return 0
+    cursor = await db.executemany(
+        "UPDATE rag_chunks SET item_id = ? WHERE source = ? AND msg_id = ?",
+        updates,
+    )
+    updated = int(cursor.rowcount or 0)
+    await cursor.close()
+    return updated
+
+
 async def backfill_candidates(
     db: aiosqlite.Connection, core_rows: list[dict], model: str,
     allowed_sessions: set[tuple[str, str]], limit: int,

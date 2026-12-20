@@ -20,6 +20,12 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 from briefdesk import announcements
+from briefdesk.burst import (
+    BURST_MAX_GAP_SECONDS,
+    BURST_MAX_SPAN_SECONDS,
+    build_burst_units,
+    is_article_message,
+)
 from briefdesk.config import config
 from briefdesk.db import (
     RawMsgInput,
@@ -41,7 +47,7 @@ from briefdesk.status import (
     note_sync_batch_start,
     set_status,
 )
-from briefdesk.types import BatchContext, ClassifyOutcome, InternalMessage
+from briefdesk.types import BatchContext, BurstUnit, ClassifyOutcome, InternalMessage
 
 logger = logging.getLogger(__name__)
 
@@ -166,17 +172,23 @@ def _split_batches(
 _ISOLATED_SHORT_THRESHOLD = 5
 
 
-def _is_isolated_short_message(msg: InternalMessage, bctx: BatchContext) -> bool:
-    """判定 enrich 之后仍为孤立短句、当前轮应跳过 classify 的消息。
+def _is_isolated_short_unit(
+    unit: BurstUnit,
+    unit_vision_images: dict[tuple[str, str], list[bytes]],
+) -> bool:
+    """判定 enrich + 连发聚合之后仍为孤立短句、当前轮应跳过 classify 的单元。
 
-    带图（含 OCR 失败留原文或已写入 vision_images）与文章卡片一律不跳过，
-    保持既有图片/视觉/文章送审契约。
+    带图（含 OCR 失败留原文或已写入 unit_vision_images）与文章拆条一律不跳过，
+    保持既有图片/视觉/文章送审契约；多条 `<5` 字同人连发若合体后达到门槛则自然送审。
     """
-    if len(msg.content.strip()) >= _ISOLATED_SHORT_THRESHOLD:
+    if len(unit.merged_content.strip()) >= _ISOLATED_SHORT_THRESHOLD:
         return False
-    if msg.image_urls or (msg.source, msg.msg_id) in bctx.vision_images:
+    if (
+        unit.merged_image_urls
+        or (unit.head_msg.source, unit.head_msg.msg_id) in unit_vision_images
+    ):
         return False
-    return not msg.article_url
+    return not is_article_message(unit.head_msg)
 
 
 def _remap_classify_outputs(
@@ -242,7 +254,7 @@ def _remap_classify_outputs(
 
 
 async def _mark_skipped(bctx: BatchContext, failed_set: set[int]) -> None:
-    """未选中且非失败的消息批量标记 processed（闲聊跳过）。
+    """未选中、非失败且非并发交叠退让的单元按全组成员批量标记 processed（闲聊跳过）。
 
     被滤自消息不标记 processed（与纯占位符图片同语义；可恢复路径与「为何
     不是自动重拉」见下方入口过滤处的说明）。
@@ -258,23 +270,33 @@ async def _mark_skipped(bctx: BatchContext, failed_set: set[int]) -> None:
             len(bctx.messages),
         )
         return
-    if not outcome.results:
-        rows = [
-            (msg.source, msg.msg_id, msg.content)
-            for i, msg in enumerate(bctx.messages)
-            if i not in failed_set
-        ]
-    else:
-        selected = {
-            r.msg_index for r in outcome.results if 0 <= r.msg_index < len(bctx.messages)
-        }
-        rows = [
-            (msg.source, msg.msg_id, msg.content)
-            for i, msg in enumerate(bctx.messages)
-            if i not in selected and i not in failed_set
-        ]
+    units = bctx.effective_units()
+    selected = (
+        {r.msg_index for r in outcome.results if 0 <= r.msg_index < len(units)}
+        if outcome.results
+        else set()
+    )
+    blocked = failed_set | bctx.overlap_done_units | bctx.overlap_partial_units
+    rows: list[tuple[str, str, str]] = []
+    burst_groups: list[tuple[str, str, list[tuple[str, str]]]] = []
+    for ui, unit in enumerate(units):
+        if ui in selected or ui in blocked:
+            continue
+        for m in unit.member_msgs:
+            rows.append((m.source, m.msg_id, m.content))
+        if len(unit.member_msgs) > 1:
+            burst_groups.append(
+                (
+                    unit.unit_id,
+                    "",
+                    [(m.source, m.msg_id) for m in unit.member_msgs],
+                )
+            )
     bctx.skipped += len(rows)
-    await mark_messages_processed(rows)
+    if burst_groups:
+        await mark_messages_processed(rows, burst_groups=burst_groups)
+    else:
+        await mark_messages_processed(rows)
 
 
 async def _check_vision_without_ocr(enrich_stages: list[StagePlugin]) -> None:
@@ -365,6 +387,7 @@ async def process_all_batches(
     total_skipped = 0
     total_merged = 0
     total_failed = 0
+    total_already_done = 0
     completed_in_batch = 0
     sync_progress_started = False
     to_store: list[InternalMessage] = []
@@ -556,22 +579,36 @@ async def process_all_batches(
         async def _run_front(
             batch_index: int, batch: list[InternalMessage]
         ) -> tuple[int, BatchContext]:
-            """锁外阶段：enrich（OCR 等）→ 孤立短句分流 → classify。"""
+            """锁外阶段：enrich（OCR 等）→ 同人连发聚合 → 孤立短句分流 → classify。"""
+            raw_pure_image_flags = [
+                bool(m.image_urls) and bool(PLACEHOLDER_ONLY_RE.match(m.content))
+                for m in batch
+            ]
             bctx = BatchContext(messages=batch, client=client)
             for stage in enrich_stages:
                 await stage.run(bctx, ctx)
+
+            debounce = int(config.realtime_burst_debounce_seconds)
+            max_gap = max(BURST_MAX_GAP_SECONDS, debounce)
+            max_span = max(BURST_MAX_SPAN_SECONDS, debounce * 2)
+            units, unit_vision_images = build_burst_units(
+                bctx.messages,
+                vision_images=bctx.vision_images,
+                raw_pure_image_flags=raw_pure_image_flags,
+                max_gap_seconds=max_gap,
+                max_span_seconds=max_span,
+                vision_max_images=config.ai_vision_max_images,
+            )
+            bctx.classify_units = units
+
             skipped_indexes = {
-                i
-                for i, msg in enumerate(bctx.messages)
-                if _is_isolated_short_message(msg, bctx)
+                ui
+                for ui, unit in enumerate(units)
+                if _is_isolated_short_unit(unit, unit_vision_images)
             }
             bctx.classify_skipped_indexes = skipped_indexes
-            if not skipped_indexes:
-                for stage in classify_stages:
-                    await stage.run(bctx, ctx)
-                return batch_index, bctx
-            if len(skipped_indexes) == len(bctx.messages):
-                # 全批均为孤立短句：跳过 classify（零 LLM 调用、零 exclude 观察），
+            if len(skipped_indexes) == len(units):
+                # 全批均为孤立短句单元：跳过 classify（零 LLM 调用、零 exclude 观察），
                 # 置非 None 空 outcome 由 _mark_skipped 落终态防钉窗。
                 bctx.outcomes = ClassifyOutcome(
                     results=[], failed=[], observations=[]
@@ -580,17 +617,21 @@ async def process_all_batches(
                 return batch_index, bctx
 
             full_messages = bctx.messages
+            full_vision = bctx.vision_images
             index_map = [
-                i for i in range(len(full_messages)) if i not in skipped_indexes
+                ui for ui in range(len(units)) if ui not in skipped_indexes
             ]
-            sub_messages = [full_messages[i] for i in index_map]
+            sub_messages = [units[ui].classify_msg for ui in index_map]
             try:
                 bctx.messages = sub_messages
+                bctx.vision_images = unit_vision_images
                 for stage in classify_stages:
                     await stage.run(bctx, ctx)
             finally:
                 bctx.messages = full_messages
-            _remap_classify_outputs(bctx, index_map, len(sub_messages))
+                bctx.vision_images = full_vision
+            if skipped_indexes:
+                _remap_classify_outputs(bctx, index_map, len(sub_messages))
             return batch_index, bctx
 
         async def _drain_session(
@@ -598,7 +639,7 @@ async def process_all_batches(
         ) -> None:
             """单会话顺序消费者：锁外等待跨调用前驱后，按批序号顺序提交与收尾。"""
             nonlocal total_inserted, total_dupes, total_skipped
-            nonlocal total_merged, total_failed, completed_in_batch
+            nonlocal total_merged, total_failed, total_already_done, completed_in_batch
             try:
                 # 仅在锁外等待同会话前驱；shield 防止本协程被取消时反向取消前驱 Future
                 if ticket.prev_done is not None:
@@ -608,6 +649,7 @@ async def process_all_batches(
                     batch_start = time_module.perf_counter()
                     outcome = bctx.outcomes
                     failed_set = set(outcome.failed) if outcome else set()
+                    units = bctx.effective_units()
                     # 锁外预计算：存储相阶段（dedup + post_insert）的 before_run——
                     # dedup 做行规划/批内预嵌入，rag 等后置阶段做各自的预嵌入；网络调用
                     # 只允许发生在锁外（避免在 _storage_lock 内 await 远程嵌入阻塞管道）。
@@ -622,7 +664,33 @@ async def process_all_batches(
                         if before is not None:
                             await before(bctx, ctx)
                     # 存储锁内：判重/入库/缓存 → 跳过标记 → 同话题合并（原子段）
+                    already_done_msgs = 0
+                    already_processed: set[str] = set()
                     async with _storage_lock:
+                        # 提交前成员终态复查：根除并发实时/回填交叠构组导致的主键冲突或成员抢占
+                        already_processed = await are_messages_processed(
+                            source, [m.msg_id for m in bctx.messages]
+                        )
+                        if already_processed:
+                            for ui, unit in enumerate(units):
+                                done_cnt = sum(
+                                    1
+                                    for m in unit.member_msgs
+                                    if m.msg_id in already_processed
+                                )
+                                if done_cnt == len(unit.member_msgs):
+                                    bctx.overlap_done_units.add(ui)
+                                    already_done_msgs += len(unit.member_msgs)
+                                elif done_cnt > 0:
+                                    bctx.overlap_partial_units.add(ui)
+                                    logger.warning(
+                                        "并发交叠构组退让：单元 %s 中 %d/%d 条已由前驱处理，"
+                                        "剩余 %d 条保留待回填重新构组",
+                                        unit.unit_id,
+                                        done_cnt,
+                                        len(unit.member_msgs),
+                                        len(unit.member_msgs) - done_cnt,
+                                    )
                         for stage in dedup_stages:
                             await stage.run(bctx, ctx)
                         await _mark_skipped(bctx, failed_set)
@@ -633,13 +701,27 @@ async def process_all_batches(
                         after = getattr(stage, "after_run", None)
                         if after is not None:
                             await after(bctx, ctx)
+                    # 按成员粒度核算失败/退让未处理原始消息条数，与同步进度/日志/SSE 对齐
+                    failed_msg_count = 0
+                    for ui, unit in enumerate(units):
+                        if ui in bctx.overlap_done_units:
+                            continue
+                        if ui in bctx.overlap_partial_units:
+                            failed_msg_count += sum(
+                                1
+                                for m in unit.member_msgs
+                                if m.msg_id not in already_processed
+                            )
+                        elif ui in failed_set:
+                            failed_msg_count += len(unit.member_msgs)
                     # 累计与扣减同步进度之间无 await，保证异常/取消时 finally 补扣精确归零
                     batch_count = len(bctx.messages)
                     total_inserted += len(bctx.inserted)
                     total_dupes += bctx.dupes
                     total_skipped += bctx.skipped
                     total_merged += bctx.merged
-                    total_failed += len(failed_set)
+                    total_failed += failed_msg_count
+                    total_already_done += already_done_msgs
                     completed_in_batch += batch_count
                     note_sync_batch_done(batch_count)
                     await publish_sync_progress(get_sync_progress())
@@ -652,7 +734,7 @@ async def process_all_batches(
                         bctx.dupes,
                         bctx.skipped,
                         bctx.merged,
-                        len(failed_set),
+                        failed_msg_count,
                         fmt_dur(time_module.perf_counter() - batch_start),
                     )
 
@@ -665,7 +747,7 @@ async def process_all_batches(
                                 "duplicates": bctx.dupes,
                                 "skipped": bctx.skipped,
                                 "merged": bctx.merged,
-                                "failed": len(failed_set),
+                                "failed": failed_msg_count,
                             }
                         )
             finally:
@@ -720,7 +802,10 @@ async def process_all_batches(
         total_failed,
     )
 
-    if total_inserted + total_dupes + total_skipped > 0:
+    processed_any = (
+        total_inserted + total_dupes + total_skipped + total_already_done > 0
+    )
+    if processed_any:
         # 有实际处理产出（入库/去重/闲聊跳过均算消息已处理）才刷新
         # "上次同步"并清错误；仅当全部消息失败（三者全为 0）时视为零产出，
         # 保持旧状态，避免前端误报同步成功（旧实现中分类失败会抛错中止）。
@@ -736,5 +821,4 @@ async def process_all_batches(
     # True/False 的返回契约见本函数 docstring；此处 False 的成因是「本轮零产出
     # （全部消息分类失败）」——poll_cycle 据此跳过水位推进，失败消息由"最早未处理
     # 消息钉窗"在后续轮次找回；实时路径忽略返回值。
-    processed_any = total_inserted + total_dupes + total_skipped > 0
     return processed_any

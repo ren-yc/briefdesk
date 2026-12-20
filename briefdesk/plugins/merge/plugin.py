@@ -14,11 +14,11 @@ import logging
 from typing import Any
 
 from briefdesk import ai_ports, ai_roles, telemetry
+from briefdesk.burst import IMAGE_SHORTCUT_SOURCES, is_pure_image_text
 from briefdesk.config import config
 from briefdesk.db import (
-    delete_items,
     get_merge_candidates,
-    update_item_merged,
+    merge_absorbed_item,
     update_item_title,
 )
 from briefdesk.masking import normalize_subject
@@ -38,6 +38,7 @@ from briefdesk.types import (
     MergeCheck,
     MergeTitleCheck,
     PendingTitleRewrite,
+    ReembedEntry,
 )
 
 logger = logging.getLogger(__name__)
@@ -56,6 +57,15 @@ def _images_from_db(raw: object) -> list[str]:
     if not isinstance(data, list):
         return []
     return [str(u) for u in data if u]
+
+
+def _unpack_reembed_entry(
+    entry: ReembedEntry,
+) -> tuple[str, str, str, list[str] | None, str, bool | None]:
+    if len(entry) == 6:
+        return entry
+    item_id, title, quote, imgs, src = entry
+    return item_id, title, quote, imgs, src, None
 
 
 def _candidate_cosine(
@@ -132,6 +142,8 @@ class MergePlugin(StagePlugin):
         defer_title = ai_roles.resolve_role(config, ai_ports.ROLE_GEN).active
         window_seconds = config.merge_window_minutes * 60
         for row in batch.inserted:
+            if row.item_id in batch.item_redirects:
+                continue
             candidates = await get_merge_candidates(
                 source=row.msg.source,
                 session_id=row.msg.session_id,
@@ -231,6 +243,7 @@ class MergePlugin(StagePlugin):
                     survive = {
                         "id": cand["id"],
                         "source": cand["source"],
+                        "msg_id": cand.get("source_msg_id") or "",
                         "title": cand["title"],
                         "key_info": cand["key_info"] or "",
                         "quote": cand["source_quote"] or "",
@@ -244,6 +257,8 @@ class MergePlugin(StagePlugin):
                     }
                     absorb = {
                         "id": row.item_id,
+                        "source": row.msg.source,
+                        "msg_id": row.msg.msg_id,
                         "title": row.title,
                         "key_info": row.result.key_info or "",
                         "quote": row.msg.content,
@@ -263,6 +278,7 @@ class MergePlugin(StagePlugin):
                     survive = {
                         "id": row.item_id,
                         "source": row.msg.source,
+                        "msg_id": row.msg.msg_id,
                         "title": row.title,
                         "key_info": row.result.key_info or "",
                         "quote": row.msg.content,
@@ -280,6 +296,8 @@ class MergePlugin(StagePlugin):
                     }
                     absorb = {
                         "id": cand["id"],
+                        "source": cand["source"],
+                        "msg_id": cand.get("source_msg_id") or "",
                         "title": cand["title"],
                         "key_info": cand["key_info"] or "",
                         "quote": cand["source_quote"] or "",
@@ -331,8 +349,38 @@ class MergePlugin(StagePlugin):
                     merged_imgs = json.loads(merged_images) if merged_images else None
                 except json.JSONDecodeError:
                     merged_imgs = None
-                await update_item_merged(
+                get_shortcut = getattr(
+                    ctx.dedup, "cached_allow_image_shortcut", None
+                )
+                cand_cached_shortcut = (
+                    get_shortcut(cand["id"]) if get_shortcut is not None else None
+                )
+                if isinstance(cand_cached_shortcut, bool):
+                    cand_shortcut = cand_cached_shortcut
+                else:
+                    cand_shortcut = (
+                        bool(_images_from_db(cand.get("image_urls") or ""))
+                        and (cand.get("source") or "") in IMAGE_SHORTCUT_SOURCES
+                        and is_pure_image_text(cand.get("source_quote") or "")
+                    )
+                row_shortcut = (
+                    bool(row.is_pure_image_only)
+                    and bool(row.msg.image_urls)
+                    and row.msg.source in IMAGE_SHORTCUT_SOURCES
+                    and is_pure_image_text(row.msg.content)
+                )
+                merged_allow_shortcut = (
+                    cand_shortcut
+                    and row_shortcut
+                    and bool(merged_imgs)
+                    and survive["source"] in IMAGE_SHORTCUT_SOURCES
+                    and is_pure_image_text(merged_quote)
+                )
+                await merge_absorbed_item(
                     survive["id"],
+                    absorb["id"],
+                    absorb_source=absorb["source"],
+                    absorb_msg_id=absorb["msg_id"],
                     title=merged_title,
                     key_info=merged_key,
                     source_quote=merged_quote,
@@ -346,11 +394,18 @@ class MergePlugin(StagePlugin):
                     # 拆条的同话题多卡合并后「原文链接」不从卡片上消失
                     article_url=survive["article_url"] or absorb["article_url"],
                 )
-                # 保留被吸收片段的 raw 行：它们仍属该对话上下文（/api/context 引用）
-                await delete_items([absorb["id"]], keep_raw_messages=True)
+                batch.item_redirects[absorb["id"]] = survive["id"]
+                batch.reembed_queue = [
+                    entry for entry in batch.reembed_queue if entry[0] != absorb["id"]
+                ]
+                batch.title_rewrite_queue = [
+                    job
+                    for job in batch.title_rewrite_queue
+                    if job.item_id != absorb["id"]
+                ]
                 # 去重缓存同步：删两张、按合并后文本重加存活卡（带合并后图片集合
-                # 与源名，保持图片精确短路可用）；未带向量（不参与余弦候选），
-                # 重启后由缓存加载补齐
+                # 与保守推导的纯图短路资格）；未带向量（不参与余弦候选），
+                # after_run 或重启后由缓存加载补齐
                 if ctx.dedup is not None:
                     ctx.dedup.remove_items([survive["id"], absorb["id"]])
                     ctx.dedup.add_to_cache(
@@ -359,12 +414,24 @@ class MergePlugin(StagePlugin):
                         image_urls=merged_imgs,
                         source=survive["source"],
                         source_quote=merged_quote,
+                        allow_image_shortcut=merged_allow_shortcut,
                     )
                     # 补嵌请求锁内登记、after_run 锁外消化：
                     # 合并后文本未嵌入，存活卡否则退出余弦候选直到重启
+                    batch.reembed_queue = [
+                        entry
+                        for entry in batch.reembed_queue
+                        if entry[0] != survive["id"]
+                    ]
                     batch.reembed_queue.append(
-                        (survive["id"], merged_title, merged_quote,
-                         merged_imgs, survive["source"])
+                        (
+                            survive["id"],
+                            merged_title,
+                            merged_quote,
+                            merged_imgs,
+                            survive["source"],
+                            merged_allow_shortcut,
+                        )
                     )
                 if defer_title:
                     job = PendingTitleRewrite(
@@ -374,6 +441,7 @@ class MergePlugin(StagePlugin):
                         quote=merged_quote,
                         source=row.msg.source,
                         image_urls=merged_imgs,
+                        allow_image_shortcut=merged_allow_shortcut,
                     )
                     # 同一张存活卡在同批内可被多次合并：只留最后一份快照，
                     # after_run 按最终内容补拟一次。
@@ -458,12 +526,16 @@ class MergePlugin(StagePlugin):
                         # 旧 DIFFERENT 结论对新标题不再成立；失效必须紧跟
                         # UPDATE 在锁内完成，不能等锁外的补嵌结束。
                         ctx.dedup.invalidate_negcache([job.item_id])
+                        add_kwargs: dict[str, Any] = {}
+                        if job.allow_image_shortcut is not None:
+                            add_kwargs["allow_image_shortcut"] = job.allow_image_shortcut
                         ctx.dedup.add_to_cache(
                             job.item_id,
                             new_title,
                             image_urls=job.image_urls,
                             source=job.source,
                             source_quote=job.quote,
+                            **add_kwargs,
                         )
                 if changed:
                     final_titles[job.item_id] = new_title
@@ -508,7 +580,9 @@ class MergePlugin(StagePlugin):
             vectors = await embed_texts(
                 [
                     _embedding_text(final_titles.get(item_id, title), quote)
-                    for item_id, title, quote, _imgs, _src in reembed
+                    for item_id, title, quote, _imgs, _src, _allow in (
+                        _unpack_reembed_entry(e) for e in reembed
+                    )
                 ]
             )
         except Exception:
@@ -521,12 +595,15 @@ class MergePlugin(StagePlugin):
                 len(reembed),
             )
             return
-        for (item_id, title, quote, images, source), vec in zip(
-            reembed, vectors
+        for (item_id, title, quote, images, source, allow_shortcut), vec in zip(
+            (_unpack_reembed_entry(e) for e in reembed), vectors
         ):
             target_title = final_titles.get(item_id, title)
             job = title_jobs.get(item_id)
             if job is None:
+                reembed_kwargs: dict[str, Any] = {}
+                if allow_shortcut is not None:
+                    reembed_kwargs["allow_image_shortcut"] = allow_shortcut
                 ctx.dedup.add_to_cache(
                     item_id,
                     target_title,
@@ -534,6 +611,7 @@ class MergePlugin(StagePlugin):
                     image_urls=images,
                     source=source,
                     source_quote=quote,
+                    **reembed_kwargs,
                 )
                 continue
             expected_images = json.dumps(job.image_urls) if job.image_urls else ""
@@ -547,6 +625,14 @@ class MergePlugin(StagePlugin):
                     0,
                 ):
                     continue
+                final_shortcut = (
+                    job.allow_image_shortcut
+                    if job.allow_image_shortcut is not None
+                    else allow_shortcut
+                )
+                job_kwargs: dict[str, Any] = {}
+                if final_shortcut is not None:
+                    job_kwargs["allow_image_shortcut"] = final_shortcut
                 ctx.dedup.add_to_cache(
                     item_id,
                     target_title,
@@ -554,6 +640,7 @@ class MergePlugin(StagePlugin):
                     image_urls=images,
                     source=source,
                     source_quote=quote,
+                    **job_kwargs,
                 )
 
 

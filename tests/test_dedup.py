@@ -825,7 +825,7 @@ class TestImageUrlShortCircuit:
     async def test_identical_images_skip_ai(self):
         """weflow-legacy 同图重发（标题措辞不同也不影响）→ 不调 AI，直接判重合并。"""
         engine = self._engine(
-            [("img1", "模政社团招新", "杨高模政社团招新", ["a/b.jpg"], "weflow-legacy")]
+            [("img1", "模政社团招新", "[OCR]\n杨高模政社团招新", ["a/b.jpg"], "weflow-legacy")]
         )
         with (
             patch("briefdesk.plugins.dedup.engine.chat", new=AsyncMock()) as chat_mock,
@@ -838,6 +838,7 @@ class TestImageUrlShortCircuit:
                 "我们四个",
                 image_urls=["a/b.jpg"],
                 source="weflow-legacy",
+                source_quote="[OCR]\n模拟政协招新海报",
             )
         assert result.is_duplicate
         assert result.similar_to_id == "img1"
@@ -847,7 +848,7 @@ class TestImageUrlShortCircuit:
     async def test_order_insensitive_set_equality(self):
         """weflow-legacy 多图乱序（集合相等）→ 仍判重。"""
         engine = self._engine(
-            [("img1", "摄影展", "内容", ["a.jpg", "b.jpg"], "weflow-legacy")]
+            [("img1", "摄影展", "[OCR]\n内容", ["a.jpg", "b.jpg"], "weflow-legacy")]
         )
         with (
             patch(
@@ -859,6 +860,7 @@ class TestImageUrlShortCircuit:
                 "群A",
                 image_urls=["b.jpg", "a.jpg"],
                 source="weflow-legacy",
+                source_quote="[图片]",
             )
         assert result.is_duplicate
         assert result.similar_to_id == "img1"
@@ -981,7 +983,7 @@ class TestImageUrlShortCircuit:
             CachedItem(
                 id="img1",
                 title="模政社团招新",
-                source_quote="杨高模政社团招新",
+                source_quote="[OCR]\n杨高模政社团招新",
                 image_urls=_parse_images('["a/b.jpg"]'),
                 source="weflow-legacy",
             )
@@ -997,6 +999,7 @@ class TestImageUrlShortCircuit:
                 "我们四个",
                 image_urls=["a/b.jpg"],
                 source="weflow-legacy",
+                source_quote="[图片]",
             )
         assert result.is_duplicate
         assert result.similar_to_id == "img1"

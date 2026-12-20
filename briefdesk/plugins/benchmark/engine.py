@@ -249,8 +249,15 @@ class _ProbeDedupEngine(DedupEngine):
         image_urls: list[str] | None,
         source: str,
         source_quote: str,
+        *,
+        allow_image_shortcut: bool | None = None,
     ) -> tuple[CachedItem, str] | None:
-        hit = super()._exact_shortcut(image_urls, source, source_quote)
+        hit = super()._exact_shortcut(
+            image_urls,
+            source,
+            source_quote,
+            allow_image_shortcut=allow_image_shortcut,
+        )
         if hit is not None:
             self.channel = "exact"
         return hit

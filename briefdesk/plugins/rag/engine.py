@@ -53,6 +53,8 @@ from briefdesk.plugins.rag.db import (
     gc_orphans,
     mark_skipped,
     parse_embedding_rows,
+    reconcile_chunk_item_ids,
+    redirect_chunk_item_ids,
     skipped_recheck_candidates,
     skipped_recheck_keys,
     sync_fts,
@@ -199,6 +201,71 @@ class _VecSnapshot:
     # 这份缓存覆盖的会话白名单。会话重新启用后它自己的向量早于当前水位，增量
     # 读取永远取不到，只能靠白名单变化触发整表重读。
     allowed: frozenset[tuple[str, str]] = frozenset()
+
+
+def _resolve_redirect(item_id: str, redirects: dict[str, str]) -> str:
+    """沿重定向映射链式解析最终存活 item_id（带防环守卫）。"""
+    seen: set[str] = set()
+    cur = item_id
+    while cur in redirects and cur not in seen:
+        seen.add(cur)
+        cur = redirects[cur]
+    return cur
+
+
+async def _core_item_map_for_keys(
+    core: aiosqlite.Connection, keys: list[tuple[str, str]]
+) -> dict[tuple[str, str], str]:
+    """从核心库 items 与 burst_members 批量查询权威 (source, msg_id) → item_id。"""
+    unique_keys = list(dict.fromkeys((s, m) for s, m in keys if s and m))
+    if not unique_keys:
+        return {}
+    mapping: dict[tuple[str, str], str] = {}
+    for start in range(0, len(unique_keys), _INDEX_KEYS_CHUNK):
+        chunk = unique_keys[start : start + _INDEX_KEYS_CHUNK]
+        placeholders = ", ".join("(?, ?)" for _ in chunk)
+        flat = [value for pair in chunk for value in pair]
+        try:
+            bm_rows = await fetch_all(
+                core,
+                "SELECT source, msg_id, item_id FROM burst_members "
+                f"WHERE item_id <> '' AND (source, msg_id) IN (VALUES {placeholders})",
+                flat,
+            )
+            for row in bm_rows:
+                mapping[(str(row["source"]), str(row["msg_id"]))] = str(row["item_id"])
+        except aiosqlite.OperationalError:
+            pass
+        item_rows = await fetch_all(
+            core,
+            "SELECT source, source_msg_id, id FROM items "
+            f"WHERE (source, source_msg_id) IN (VALUES {placeholders})",
+            flat,
+        )
+        for row in item_rows:
+            mapping[(str(row["source"]), str(row["source_msg_id"]))] = str(row["id"])
+    return mapping
+
+
+async def _all_core_item_map(
+    core: aiosqlite.Connection,
+) -> dict[tuple[str, str], str]:
+    """全量读取核心库权威 (source, msg_id) → item_id（maintenance_gc 对账用）。"""
+    mapping: dict[tuple[str, str], str] = {}
+    try:
+        for row in await fetch_all(
+            core,
+            "SELECT source, msg_id, item_id FROM burst_members WHERE item_id <> ''",
+        ):
+            mapping[(str(row["source"]), str(row["msg_id"]))] = str(row["item_id"])
+    except aiosqlite.OperationalError:
+        pass
+    for row in await fetch_all(
+        core,
+        "SELECT source, source_msg_id, id FROM items WHERE source_msg_id <> ''",
+    ):
+        mapping[(str(row["source"]), str(row["source_msg_id"]))] = str(row["id"])
+    return mapping
 
 
 class RagEngine:
@@ -580,6 +647,10 @@ class RagEngine:
             return None, hosted
         if not hosted or not _indexable(content):
             return None, hosted
+        core_items = await _core_item_map_for_keys(db, [key])
+        item_id = core_items.get(key) or (
+            str(chunk["item_id"] or "") if chunk is not None else ""
+        )
         return ChunkRow(
             source=source, msg_id=msg_id, content=content,
             session_id=route["session_id"] if route is not None else "",
@@ -587,6 +658,7 @@ class RagEngine:
             sender_name=metadata["sender_name"] if metadata is not None else "",
             sender_id=metadata["sender_id"] if metadata is not None else "",
             msg_time=raw["timestamp"] if raw is not None else chunk["msg_time"] if chunk is not None else 0,
+            item_id=item_id,
         ), hosted
 
     async def _delete_pending_indexes(self, keys: list[tuple[str, str]]) -> None:
@@ -730,8 +802,36 @@ class RagEngine:
         """锁内落库：纯 SQLite 操作，禁止任何网络调用。"""
 
         db = await self._db_factory()
+        redirects = getattr(batch, "item_redirects", None) or {}
+        resolved_redirects = {
+            old: _resolve_redirect(old, redirects)
+            for old in redirects
+            if old and _resolve_redirect(old, redirects) != old
+        }
+        if resolved_redirects and self.storage is not None:
+            try:
+                async with self.storage.transaction() as index:
+                    self._raise_if_retired()
+                    redirected = await redirect_chunk_item_ids(index, resolved_redirects)
+            except BaseException:
+                # 同删除/GC 路径：更新可能已入队或提交，取消/异常时登记全量刷新义务
+                self._require_full_refresh()
+                raise
+            if redirected:
+                self._require_full_refresh()
+
         allowed = await self._allowed_sessions(db, self.settings.group_only, None)
-        item_map = {(r.msg.source, r.msg.msg_id): r.item_id for r in batch.inserted}
+        # 核心 items/burst_members 为权威归属（避免过期 InsertedRow 或 Case 1 重放丢归属）；
+        # 仅在核心无记录时（如隔离单测直调 RagEngine）回退经重定向解析的 batch.inserted。
+        fallback_map: dict[tuple[str, str], str] = {}
+        for r in batch.inserted:
+            final_id = _resolve_redirect(r.item_id, resolved_redirects)
+            mids = r.member_msg_ids if r.member_msg_ids else (r.msg.msg_id,)
+            for mid in mids:
+                fallback_map[(r.msg.source, mid)] = final_id
+        core_map = await _core_item_map_for_keys(
+            db, [(m.source, m.msg_id) for m in batch.messages]
+        )
         rows: list[ChunkRow] = []
         emb_items: list[tuple[str, str]] = []
         emb_vecs: list[list[float]] = []
@@ -741,6 +841,8 @@ class RagEngine:
                 continue
             if (msg.source, msg.session_id) not in allowed:
                 continue
+            key = (msg.source, msg.msg_id)
+            item_id = core_map.get(key) or fallback_map.get(key, "")
             row = ChunkRow(
                 source=msg.source,
                 msg_id=msg.msg_id,
@@ -749,7 +851,7 @@ class RagEngine:
                 sender_name=msg.sender_name,
                 msg_time=msg.timestamp,
                 content=msg.content,
-                item_id=item_map.get((msg.source, msg.msg_id), ""),
+                item_id=item_id,
                 sender_id=msg.sender_id,
             )
             rows.append(row)
@@ -907,18 +1009,37 @@ class RagEngine:
         if not candidates:
             return []
         placeholders = ", ".join("(?, ?)" for _ in candidates)
-        bodies = await fetch_all(
-            core, f"WITH candidate_keys(source,msg_id) AS (VALUES {placeholders}) "
-            "SELECT r.source,r.msg_id,r.session_id,r.group_name,r.sender_name,"
-            "r.sender_id,r.timestamp AS msg_time,a.content AS archived_content,"
-            "r.content AS raw_content,COALESCE(i.id,'') AS item_id "
-            "FROM candidate_keys k JOIN raw_messages r "
-            "ON r.source=k.source AND r.msg_id=k.msg_id "
-            "LEFT JOIN enriched_messages a "
-            "ON a.source=r.source AND a.msg_id=r.msg_id "
-            "LEFT JOIN items i ON i.source=r.source AND i.source_msg_id=r.msg_id",
-            [value for row in candidates for value in (row["source"], row["msg_id"])],
-        )
+        params = [value for row in candidates for value in (row["source"], row["msg_id"])]
+        try:
+            bodies = await fetch_all(
+                core,
+                f"WITH candidate_keys(source,msg_id) AS (VALUES {placeholders}) "
+                "SELECT r.source,r.msg_id,r.session_id,r.group_name,r.sender_name,"
+                "r.sender_id,r.timestamp AS msg_time,a.content AS archived_content,"
+                "r.content AS raw_content,"
+                "COALESCE(NULLIF(i.id,''),NULLIF(bm.item_id,''),'') AS item_id "
+                "FROM candidate_keys k JOIN raw_messages r "
+                "ON r.source=k.source AND r.msg_id=k.msg_id "
+                "LEFT JOIN enriched_messages a "
+                "ON a.source=r.source AND a.msg_id=r.msg_id "
+                "LEFT JOIN items i ON i.source=r.source AND i.source_msg_id=r.msg_id "
+                "LEFT JOIN burst_members bm ON bm.source=r.source AND bm.msg_id=r.msg_id",
+                params,
+            )
+        except aiosqlite.OperationalError:
+            bodies = await fetch_all(
+                core,
+                f"WITH candidate_keys(source,msg_id) AS (VALUES {placeholders}) "
+                "SELECT r.source,r.msg_id,r.session_id,r.group_name,r.sender_name,"
+                "r.sender_id,r.timestamp AS msg_time,a.content AS archived_content,"
+                "r.content AS raw_content,COALESCE(i.id,'') AS item_id "
+                "FROM candidate_keys k JOIN raw_messages r "
+                "ON r.source=k.source AND r.msg_id=k.msg_id "
+                "LEFT JOIN enriched_messages a "
+                "ON a.source=r.source AND a.msg_id=r.msg_id "
+                "LEFT JOIN items i ON i.source=r.source AND i.source_msg_id=r.msg_id",
+                params,
+            )
         by_key = {(row["source"], row["msg_id"]): dict(row) for row in bodies}
         return [{**by_key[(row["source"], row["msg_id"])], "chunk_content": row["chunk_content"]}
                 for row in candidates if (row["source"], row["msg_id"]) in by_key]
@@ -967,15 +1088,17 @@ class RagEngine:
             core = await self._db_factory()
             raw_keys = {(row["source"], row["msg_id"])
                         for row in await fetch_all(core, "SELECT source,msg_id FROM raw_messages")}
+            core_item_map = await _all_core_item_map(core)
             try:
                 async with self.storage.transaction() as index:
                     self._raise_if_retired()
                     removed = await gc_orphans(index, raw_keys)
+                    reconciled = await reconcile_chunk_item_ids(index, core_item_map)
             except BaseException:
                 # 同删除路径：孤儿行可能已删掉，取消也要按可能已提交登记。
                 self._require_full_refresh()
                 raise
-        if removed:
+        if removed or reconciled:
             # 孤儿行被删掉的向量不会再出现在任何增量读取里：宿主消失的键不会
             # 有新版本推着水位前进，只能靠整表重读把缓存里的旧候选剔掉。
             self._require_full_refresh()

@@ -554,8 +554,9 @@ class TestWeflowSseDedup:
             settings=WeFlowLegacySettings(),
         )
         ev = _wf_event()
-        await listener._handle_event(ev)
-        await listener._handle_event(ev)
+        with patch.object(config, "realtime_burst_debounce_seconds", 0):
+            await listener._handle_event(ev)
+            await listener._handle_event(ev)
         await asyncio.sleep(0)  # 让 fire-and-forget 的批刷新任务跑完
         assert len(received) == 1, "重复投递的事件只允许进管道一次"
         assert listener._stats_deduped == 1
@@ -570,8 +571,9 @@ class TestWeflowSseDedup:
             WeFlowLegacyClient("http://127.0.0.1:5031", "tok"), on_batch,
             settings=WeFlowLegacySettings(),
         )
-        await listener._handle_event(_wf_event(rawid="a"))
-        await listener._handle_event(_wf_event(rawid="b"))
+        with patch.object(config, "realtime_burst_debounce_seconds", 0):
+            await listener._handle_event(_wf_event(rawid="a"))
+            await listener._handle_event(_wf_event(rawid="b"))
         await asyncio.sleep(0)
         assert len(received) == 2
 
@@ -790,7 +792,8 @@ class TestStopDrainsBuffer:
 
         client = WeFlowLegacyClient("http://127.0.0.1:5031", "tok")
         listener = WeFlowLegacySseClient(client, slow_on_batch, settings=WeFlowLegacySettings())
-        await listener._handle_event(_wf_event())  # 默认 max_count=1 → in-flight
+        with patch.object(config, "realtime_burst_debounce_seconds", 0):
+            await listener._handle_event(_wf_event())  # 即时模式 max_count=1 → in-flight
         assert len(received) == 0
         listener.stop()
         release.set()
@@ -909,7 +912,8 @@ class TestQqFlowControlEventStats:
         assert listener._stats_events == 0
         assert listener._stats_filtered == 0
 
-        await listener._handle_event(_qq_message_new_event())
+        with patch.object(config, "realtime_burst_debounce_seconds", 0):
+            await listener._handle_event(_qq_message_new_event())
         await asyncio.sleep(0)
         assert listener._stats_events == 1
         assert len(received) == 1

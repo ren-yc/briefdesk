@@ -445,6 +445,7 @@ async def _resync_dedup_cache(ids: list[str], verified: int) -> None:
             image_urls=imgs,
             source=row["source"] or "",
             source_quote=row["source_quote"] or "",
+            allow_image_shortcut=row.get("allow_image_shortcut"),
         )
 
 

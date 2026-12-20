@@ -431,7 +431,11 @@ class TestStoreBatchFailed(_StageTestBase):
     """骨架 + dedup 阶段：failed index 的消息不标记 processed（本轮抛弃、下轮回填）。"""
 
     async def _store(self, results, failed):
-        batch = [_pipeline_msg("m0"), _pipeline_msg("m1"), _pipeline_msg("m2")]
+        batch = [
+            _pipeline_msg("m0", sender_id="u0", sender_name="甲"),
+            _pipeline_msg("m1", sender_id="u1", sender_name="乙"),
+            _pipeline_msg("m2", sender_id="u2", sender_name="丙"),
+        ]
         processed: list[str] = []
 
         async def fake_mark(source, msg_id, content):
@@ -849,8 +853,8 @@ class TestIgnoreSelfFilter(_StageTestBase):
         ):
             await self._run(
                 [
-                    _pipeline_msg("m1", session_id="s1", is_self=True),
-                    _pipeline_msg("m2", session_id="s1"),
+                    _pipeline_msg("m1", session_id="s1", is_self=True, sender_id="u_self", sender_name="己"),
+                    _pipeline_msg("m2", session_id="s1", sender_id="u_other", sender_name="他"),
                 ],
                 classify,
                 raw_rows,
@@ -994,7 +998,10 @@ class TestImageFilterWhenNoEnrich(_StageTestBase):
         raw_rows = []
         with patch.object(config, "realtime_batch_max_count", 10):
             await self._run(
-                [self._img_msg("m1", content="123"), _pipeline_msg("m2", session_id="s1")],
+                [
+                    self._img_msg("m1", content="123"),
+                    _pipeline_msg("m2", session_id="s1", sender_id="u2", sender_name="乙"),
+                ],
                 classify,
                 raw_rows,
             )
@@ -1034,7 +1041,7 @@ class TestImageFilterWhenNoEnrich(_StageTestBase):
             await self._run(
                 [
                     self._img_msg("m1", content="[图片] 这是说明"),
-                    _pipeline_msg("m2", session_id="s1"),
+                    _pipeline_msg("m2", session_id="s1", sender_id="u2", sender_name="乙"),
                 ],
                 classify,
                 raw_rows,
@@ -2934,8 +2941,8 @@ class TestIsolatedShortMessageSkip:
             ), patch("briefdesk.db.get_db", new=AsyncMock(return_value=db)):
                 ok = await process_all_batches(
                     [
-                        _pipeline_msg("short1", content="已出", session_id="s1", ts=100),
-                        _pipeline_msg("short2", content="50r", session_id="s1", ts=101),
+                        _pipeline_msg("short1", content="已出", session_id="s1", ts=100, sender_id="u1", sender_name="甲"),
+                        _pipeline_msg("short2", content="50r", session_id="s1", ts=101, sender_id="u2", sender_name="乙"),
                     ],
                     _pipeline_client(),
                     batch_size=10,
@@ -3022,12 +3029,12 @@ class TestIsolatedShortMessageSkip:
             ), patch("briefdesk.db.get_db", new=AsyncMock(return_value=db)):
                 ok = await process_all_batches(
                     [
-                        _pipeline_msg("short0", content="已出", session_id="s1", ts=1),
+                        _pipeline_msg("short0", content="已出", session_id="s1", ts=1, sender_id="u0", sender_name="甲"),
                         _pipeline_msg(
-                            "longA", content="明晚七点学术报告厅有讲座", session_id="s1", ts=2
+                            "longA", content="明晚七点学术报告厅有讲座", session_id="s1", ts=2, sender_id="u1", sender_name="乙"
                         ),
                         _pipeline_msg(
-                            "longB", content="今天食堂新开了窗口挺好吃", session_id="s1", ts=3
+                            "longB", content="今天食堂新开了窗口挺好吃", session_id="s1", ts=3, sender_id="u2", sender_name="丙"
                         ),
                     ],
                     _pipeline_client(),
@@ -3093,9 +3100,9 @@ class TestIsolatedShortMessageSkip:
             ), patch("briefdesk.db.get_db", new=AsyncMock(return_value=db)):
                 ok = await process_all_batches(
                     [
-                        _pipeline_msg("longA", content="第一条普通长消息内容", session_id="s1"),
-                        _pipeline_msg("longB", content="第二条普通长消息内容", session_id="s1"),
-                        _pipeline_msg("short2", content="已出", session_id="s1"),
+                        _pipeline_msg("longA", content="第一条普通长消息内容", session_id="s1", sender_id="u1", sender_name="甲"),
+                        _pipeline_msg("longB", content="第二条普通长消息内容", session_id="s1", sender_id="u2", sender_name="乙"),
+                        _pipeline_msg("short2", content="已出", session_id="s1", sender_id="u3", sender_name="丙"),
                     ],
                     _pipeline_client(),
                     batch_size=10,
@@ -3139,12 +3146,12 @@ class TestIsolatedShortMessageSkip:
             stages.register_stage(_Stage("enrich", fake_enrich))
             stages.register_stage(_Stage("classify", none_outcome_classify))
             stages.register_stage(_Stage("dedup", _noop_async))
-            m_ocr = _pipeline_msg("img_ocr", content="图", session_id="s1")
-            m_vis = _pipeline_msg("img_vis", content="图", session_id="s1")
+            m_ocr = _pipeline_msg("img_ocr", content="图", session_id="s1", sender_id="u1", sender_name="甲")
+            m_vis = _pipeline_msg("img_vis", content="图", session_id="s1", sender_id="u2", sender_name="乙")
             # 带图但 OCR 失败保留原短文且无 vision_images -> 仅靠 image_urls 判据进入 classify
-            m_img_fail = _pipeline_msg("img_fail", content="图", session_id="s1")
+            m_img_fail = _pipeline_msg("img_fail", content="图", session_id="s1", sender_id="u3", sender_name="丙")
             m_img_fail.image_urls = ["c.jpg"]
-            m_short = _pipeline_msg("pure_short", content="已出", session_id="s1")
+            m_short = _pipeline_msg("pure_short", content="已出", session_id="s1", sender_id="u4", sender_name="丁")
             with patch(
                 "briefdesk.pipeline.get_enabled_sessions",
                 new=AsyncMock(return_value=[{"session_id": "s1"}]),

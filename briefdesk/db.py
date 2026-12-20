@@ -15,8 +15,9 @@ from typing import Any, Literal, NotRequired, TypedDict, cast, overload
 
 import aiosqlite
 
+from briefdesk.burst import IMAGE_SHORTCUT_SOURCES, is_pure_image_text
 from briefdesk.config import config
-from briefdesk.masking import normalize_subject
+from briefdesk.masking import PLACEHOLDER_ONLY_RE, normalize_subject
 from briefdesk.types import ContextMsg
 
 _db: aiosqlite.Connection | None = None
@@ -331,6 +332,7 @@ class ItemText(TypedDict):
     content_hash: str
     image_urls: str
     source_quote: str
+    allow_image_shortcut: NotRequired[bool]
 
 
 class ItemsPage(TypedDict):
@@ -1031,6 +1033,27 @@ async def init_schema(db: aiosqlite.Connection) -> None:
         )
     """)
 
+    # 同人连发聚合与会话合并成员归属表（可选扩展表，不进 EXPECTED_SCHEMA）：
+    # 记录多成员聚合单元或合并吸收卡片中各原始消息的归属关系，供删除级联清理、
+    # RAG 核心权威 item_id 同步、图片精确短路重启复核与训练导出使用。
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS burst_members (
+            burst_id   TEXT NOT NULL,
+            item_id    TEXT NOT NULL DEFAULT '',
+            source     TEXT NOT NULL,
+            msg_id     TEXT NOT NULL,
+            member_idx INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (source, msg_id)
+        )
+    """)
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_burst_members_item ON burst_members(item_id)"
+    )
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_burst_members_burst ON burst_members(burst_id)"
+    )
+
     await _seed_default_categories(db)
     await _backfill_default_categories(db)
     await _migrate_activity_notice_prompt(db)
@@ -1133,9 +1156,75 @@ async def insert_item_with_marker(
     return item_id
 
 
+async def insert_item_with_burst_markers(
+    item: ItemInput,
+    member_rows: list[tuple[str, str, str]],
+    *,
+    burst_id: str,
+) -> tuple[str, bool]:
+    """新卡、全组成员已处理标记、单条富化档案与 burst_members 同事务提交。
+
+    返回 `(item_id, inserted_new)`：
+    - `inserted_new=True`：新卡落库成功，全组成员写入 `processed_messages` +
+      各自单条 `enriched_messages`；成员数 > 1 时同事务写入 `burst_members`；
+    - `inserted_new=False`：`(source, source_msg_id)` 已存在旧卡（唯一键冲突），
+      绝不覆盖已有 `burst_members` 归属，仅确保头消息已标 processed，冲突多余成员
+      保留未处理供下轮安全重试。
+    """
+    db = await get_db()
+    now = datetime.now(UTC).isoformat()
+    async with atomic_transaction(db):
+        item_id, inserted_new = await _insert_item_ex(db, item)
+        if inserted_new:
+            if member_rows:
+                cursor = await db.executemany(
+                    "INSERT OR IGNORE INTO processed_messages "
+                    "(source, msg_id, processed_at) VALUES (?, ?, ?)",
+                    [(s, mid, now) for s, mid, _content in member_rows],
+                )
+                await cursor.close()
+                cursor = await db.executemany(
+                    "INSERT OR IGNORE INTO enriched_messages "
+                    "(source, msg_id, content, created_at) VALUES (?, ?, ?, ?)",
+                    [(s, mid, content, now) for s, mid, content in member_rows],
+                )
+                await cursor.close()
+                if len(member_rows) > 1:
+                    cursor = await db.executemany(
+                        "INSERT OR IGNORE INTO burst_members "
+                        "(burst_id, item_id, source, msg_id, member_idx, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        [
+                            (burst_id, item_id, s, mid, idx, now)
+                            for idx, (s, mid, _content) in enumerate(member_rows)
+                        ],
+                    )
+                    await cursor.close()
+        else:
+            head_source = item["source"]
+            head_msg_id = item["source_msg_id"]
+            head_content = next(
+                (
+                    content
+                    for s, mid, content in member_rows
+                    if s == head_source and mid == head_msg_id
+                ),
+                item.get("source_quote") or "",
+            )
+            await _mark_message_processed(db, head_source, head_msg_id, head_content)
+    return item_id, inserted_new
+
+
 async def _insert_item(
     db: aiosqlite.Connection, item: ItemInput, *, commit: bool = False,
 ) -> str:
+    item_id, _inserted = await _insert_item_ex(db, item, commit=commit)
+    return item_id
+
+
+async def _insert_item_ex(
+    db: aiosqlite.Connection, item: ItemInput, *, commit: bool = False,
+) -> tuple[str, bool]:
     item_id = str(uuid.uuid4())
     created_at = datetime.now(UTC).isoformat()
     # INSERT OR IGNORE + RETURNING：唯一键 (source, source_msg_id) 冲突时
@@ -1176,7 +1265,7 @@ async def _insert_item(
     if commit:
         await db.commit()
     if row is not None:
-        return str(row["id"])
+        return str(row["id"]), True
     # 冲突路径：返回冲突行的**真实 id**——这正是为了避免把未插入的新 uuid
     # 当「幽灵 id」交给去重缓存/合并阶段（见上方 insert_item 的说明）；只有
     # 冲突却查不到行（理论不可达）才落到末尾兜底。
@@ -1186,8 +1275,8 @@ async def _insert_item(
         (item["source"], item["source_msg_id"]),
     )
     if row2 is not None:
-        return str(row2["id"])
-    return item_id  # 极端兜底（冲突却查不到行，理论不可达）
+        return str(row2["id"]), False
+    return item_id, False  # 极端兜底（冲突却查不到行，理论不可达）
 
 
 def _escape_like(term: str) -> str:
@@ -1538,50 +1627,92 @@ async def update_items_verify(ids: list[str], verified: int) -> int:
     return affected
 
 
-async def delete_items(ids: list[str], *, keep_raw_messages: bool = False) -> int:
-    """批量删除卡片：item_embeddings → (raw_messages/档案) → items（单事务）。
+async def _delete_items_cascade(
+    db: aiosqlite.Connection,
+    ids: list[str],
+    *,
+    keep_raw_messages: bool = False,
+) -> int:
+    """事务内无 commit 卡片级联清理助手（调用方负责包裹 atomic_transaction）。
 
-    raw_messages 先于 items 删除（子查询依赖 items 中尚未删除的行）；
+    顺序：item_embeddings → (raw_messages + enriched_messages，同时覆盖 items.source_msg_id
+    与 burst_members 全部成员) → burst_members（仅删匹配非空 item_id）→ items；
+    始终保留 processed_messages，防止消息在回填窗口内被重新处理。
+    """
+    clean_ids = [i for i in ids if i]
+    if not clean_ids:
+        return 0
+    await _execute_chunked(
+        db,
+        "DELETE FROM item_embeddings WHERE item_id IN ({placeholders})",
+        clean_ids,
+        chunk_size=_SQL_VARS_CHUNK,
+        fetch=False,
+    )
+    if not keep_raw_messages:
+        await _execute_chunked(
+            db,
+            "DELETE FROM raw_messages WHERE (source, msg_id) IN ("
+            "SELECT source, source_msg_id FROM items WHERE id IN ({placeholders}))",
+            clean_ids,
+            chunk_size=_SQL_VARS_CHUNK,
+            fetch=False,
+        )
+        await _execute_chunked(
+            db,
+            "DELETE FROM raw_messages WHERE (source, msg_id) IN ("
+            "SELECT source, msg_id FROM burst_members WHERE item_id IN ({placeholders}))",
+            clean_ids,
+            chunk_size=_SQL_VARS_CHUNK,
+            fetch=False,
+        )
+        await _execute_chunked(
+            db,
+            "DELETE FROM enriched_messages WHERE (source, msg_id) IN ("
+            "SELECT source, source_msg_id FROM items WHERE id IN ({placeholders}))",
+            clean_ids,
+            chunk_size=_SQL_VARS_CHUNK,
+            fetch=False,
+        )
+        await _execute_chunked(
+            db,
+            "DELETE FROM enriched_messages WHERE (source, msg_id) IN ("
+            "SELECT source, msg_id FROM burst_members WHERE item_id IN ({placeholders}))",
+            clean_ids,
+            chunk_size=_SQL_VARS_CHUNK,
+            fetch=False,
+        )
+    await _execute_chunked(
+        db,
+        "DELETE FROM burst_members WHERE item_id IN ({placeholders})",
+        clean_ids,
+        chunk_size=_SQL_VARS_CHUNK,
+        fetch=False,
+    )
+    return await _execute_chunked(
+        db,
+        "DELETE FROM items WHERE id IN ({placeholders})",
+        clean_ids,
+        chunk_size=_SQL_VARS_CHUNK,
+        fetch=False,
+    )
+
+
+async def delete_items(ids: list[str], *, keep_raw_messages: bool = False) -> int:
+    """批量删除卡片：item_embeddings → (raw_messages/档案) → burst_members → items（单事务）。
+
+    raw_messages 与 enriched_messages 先于 burst_members/items 删除（子查询依赖尚未删除的行）；
     保留 processed_messages，避免消息在回填窗口内被重新处理
     （同 purge_expired_ignored / delete_category）。
-    keep_raw_messages=True 时保留原文与档案行：会话合并吸收的片段卡仍属于
-    对话上下文（/api/context 引用展示），与闲聊消息的 raw 行保留语义一致。
+    keep_raw_messages=True 时保留原文与档案行但清理 burst_members 避免悬空 item_id。
     返回删除的卡片数。
     """
     if not ids:
         return 0
     db = await get_db()
     async with atomic_transaction(db):
-        await _execute_chunked(
-            db,
-            "DELETE FROM item_embeddings WHERE item_id IN ({placeholders})",
-            ids,
-            chunk_size=_SQL_VARS_CHUNK,
-            fetch=False,
-        )
-        if not keep_raw_messages:
-            await _execute_chunked(
-                db,
-                "DELETE FROM raw_messages WHERE (source, msg_id) IN ("
-                "SELECT source, source_msg_id FROM items WHERE id IN ({placeholders}))",
-                ids,
-                chunk_size=_SQL_VARS_CHUNK,
-                fetch=False,
-            )
-            await _execute_chunked(
-                db,
-                "DELETE FROM enriched_messages WHERE (source, msg_id) IN ("
-                "SELECT source, source_msg_id FROM items WHERE id IN ({placeholders}))",
-                ids,
-                chunk_size=_SQL_VARS_CHUNK,
-                fetch=False,
-            )
-        deleted = await _execute_chunked(
-            db,
-            "DELETE FROM items WHERE id IN ({placeholders})",
-            ids,
-            chunk_size=_SQL_VARS_CHUNK,
-            fetch=False,
+        deleted = await _delete_items_cascade(
+            db, ids, keep_raw_messages=keep_raw_messages
         )
     return deleted
 
@@ -1886,6 +2017,87 @@ async def update_item_merged(
         )
 
 
+async def merge_absorbed_item(
+    survive_id: str,
+    absorb_id: str,
+    *,
+    absorb_source: str,
+    absorb_msg_id: str,
+    title: str,
+    key_info: str,
+    source_quote: str,
+    subject: str,
+    start: str,
+    end: str,
+    msg_time: int,
+    image_urls: str,
+    extra_times: str = "",
+    article_url: str = "",
+) -> None:
+    """同事务完成会话吸收合并：更新存活卡、转移成员归属并删除被吸收卡。
+
+    - 存活卡字段更新与旧 item_embeddings 删除同 update_item_merged；
+    - 将 burst_members 中属于 absorb_id 的全部成员归属转移至 survive_id
+      （保留各自原 burst_id 与 member_idx）；
+    - 对单条被吸收卡（无既有 burst_members 行），在 burst_members 中补记
+      (absorb_source, absorb_msg_id) → survive_id，使后续 RAG 对账、重启图片短路
+      复核与删除存活卡级联清理均能感知被吸收原文；
+    - 删除 absorb_id 的 item_embeddings 与 items，保留全部 raw_messages 与 enriched_messages。
+    """
+    db = await get_db()
+    now = datetime.now(UTC).isoformat()
+    content_hash = hashlib.sha256(source_quote.encode()).hexdigest()[:16]
+    async with atomic_transaction(db):
+        await db.execute(
+            "UPDATE items SET title = ?, key_info = ?, "
+            "source_quote = ?, subject = ?, start = ?, end = ?, "
+            "msg_time = ?, image_urls = ?, extra_times = ?, content_hash = ?, "
+            "article_url = ? WHERE id = ?",
+            (
+                title,
+                key_info or None,
+                source_quote,
+                subject or None,
+                start or None,
+                end or None,
+                msg_time,
+                image_urls,
+                extra_times,
+                content_hash,
+                article_url or "",
+                survive_id,
+            ),
+        )
+        await db.execute(
+            "DELETE FROM item_embeddings WHERE item_id = ?", (survive_id,)
+        )
+        await db.execute(
+            "UPDATE burst_members SET item_id = ? WHERE item_id = ?",
+            (survive_id, absorb_id),
+        )
+        if absorb_source and absorb_msg_id:
+            await db.execute(
+                "INSERT INTO burst_members "
+                "(burst_id, item_id, source, msg_id, member_idx, created_at) "
+                "VALUES (?, ?, ?, ?, 0, ?) "
+                "ON CONFLICT(source, msg_id) DO UPDATE SET "
+                "item_id = excluded.item_id "
+                "WHERE burst_members.item_id = '' OR burst_members.item_id = ?",
+                (
+                    absorb_msg_id,
+                    survive_id,
+                    absorb_source,
+                    absorb_msg_id,
+                    now,
+                    absorb_id,
+                ),
+            )
+        await db.execute(
+            "DELETE FROM item_embeddings WHERE item_id = ?", (absorb_id,)
+        )
+        await db.execute("DELETE FROM items WHERE id = ?", (absorb_id,))
+
+
 async def update_item_title(
     item_id: str,
     title: str,
@@ -2067,30 +2279,7 @@ async def purge_expired_ignored(expiry_hours: int) -> int:
                 (cutoff,),
             )
         ]
-        await db.execute(
-            "DELETE FROM item_embeddings WHERE item_id IN ("
-            "SELECT id FROM items WHERE is_verified = -1 AND verified_at <= ?"
-            ")",
-            (cutoff,),
-        )
-        await db.execute(
-            "DELETE FROM raw_messages WHERE (source, msg_id) IN ("
-            "SELECT source, source_msg_id FROM items WHERE is_verified = -1 AND verified_at <= ?"
-            ")",
-            (cutoff,),
-        )
-        await db.execute(
-            "DELETE FROM enriched_messages WHERE (source, msg_id) IN ("
-            "SELECT source, source_msg_id FROM items WHERE is_verified = -1 AND verified_at <= ?"
-            ")",
-            (cutoff,),
-        )
-        async with _cursor(
-            db,
-            "DELETE FROM items WHERE is_verified = -1 AND verified_at <= ?",
-            (cutoff,),
-        ) as cursor:
-            purged = cursor.rowcount
+        purged = await _delete_items_cascade(db, doomed, keep_raw_messages=False)
     # 事务提交、行确实删除后才发事件；无将删行时不发（与路由删除口径
     # 一致：无删除发生的事件只会让订阅方白跑一轮对账；purged 与 doomed
     # 同源同事务，一个判断即可）。发布在事务外，事件处理器不延长事务窗口。
@@ -2152,31 +2341,54 @@ async def _mark_message_processed(
     )
 
 
-async def mark_messages_processed(rows: list[tuple[str, str, str]]) -> None:
+async def mark_messages_processed(
+    rows: list[tuple[str, str, str]],
+    *,
+    burst_groups: list[tuple[str, str, list[tuple[str, str]]]] | None = None,
+) -> None:
     """批量标记已处理并保存富化正文档案（闲聊跳过路径），入参
     [(source, msg_id, content)]。两次 executemany 同事务、单次 commit，
     失败或取消时标记与档案一起回滚，避免已处理消息在索引重建时丢失 OCR 文本。
+
+    可选 `burst_groups` 为 `[(burst_id, item_id, [(source, msg_id), ...])]`，
+    多成员组（成员数 > 1）在同事务内写入 `burst_members`（INSERT OR IGNORE 不可抢占）。
 
     逐条 commit 在大回填时每条一次 fsync（Windows NTFS 单次 5-20ms，数千
     条串行拉长存储锁窗口、阻塞实时批）；INSERT OR IGNORE 幂等，与逐条
     语义一致（同 bulk_upsert_contacts 的优化动机）。
     """
-    if not rows:
+    if not rows and not burst_groups:
         return
     db = await get_db()
     now = datetime.now(UTC).isoformat()
     async with atomic_transaction(db):
-        cursor = await db.executemany(
-            "INSERT OR IGNORE INTO processed_messages (source, msg_id, processed_at) VALUES (?, ?, ?)",
-            [(source, msg_id, now) for source, msg_id, _content in rows],
-        )
-        await cursor.close()
-        cursor = await db.executemany(
-            "INSERT OR IGNORE INTO enriched_messages (source, msg_id, content, created_at) "
-            "VALUES (?, ?, ?, ?)",
-            [(source, msg_id, content, now) for source, msg_id, content in rows],
-        )
-        await cursor.close()
+        if rows:
+            cursor = await db.executemany(
+                "INSERT OR IGNORE INTO processed_messages (source, msg_id, processed_at) VALUES (?, ?, ?)",
+                [(source, msg_id, now) for source, msg_id, _content in rows],
+            )
+            await cursor.close()
+            cursor = await db.executemany(
+                "INSERT OR IGNORE INTO enriched_messages (source, msg_id, content, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                [(source, msg_id, content, now) for source, msg_id, content in rows],
+            )
+            await cursor.close()
+        if burst_groups:
+            bm_rows = [
+                (burst_id, item_id, src, mid, idx, now)
+                for burst_id, item_id, members in burst_groups
+                if len(members) > 1
+                for idx, (src, mid) in enumerate(members)
+            ]
+            if bm_rows:
+                cursor = await db.executemany(
+                    "INSERT OR IGNORE INTO burst_members "
+                    "(burst_id, item_id, source, msg_id, member_idx, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    bm_rows,
+                )
+                await cursor.close()
 
 
 # ── 会话水位（增量轮询）──
@@ -2493,37 +2705,8 @@ async def delete_category(
             )
             deleted_ids = [r["id"] for r in rows]
             if deleted_ids:
-                # 按 IN 占位符预算分块：类别下卡片超过 SQLite 变量上限时
-                # 整条 DELETE 会抛 "too many SQL variables"，purge 整体失败
-                await _execute_chunked(
-                    db,
-                    "DELETE FROM item_embeddings WHERE item_id IN ({placeholders})",
-                    deleted_ids,
-                    chunk_size=_SQL_VARS_CHUNK,
-                    fetch=False,
-                )
-                await _execute_chunked(
-                    db,
-                    "DELETE FROM raw_messages WHERE (source, msg_id) IN ("
-                    "SELECT source, source_msg_id FROM items WHERE id IN ({placeholders}))",
-                    deleted_ids,
-                    chunk_size=_SQL_VARS_CHUNK,
-                    fetch=False,
-                )
-                await _execute_chunked(
-                    db,
-                    "DELETE FROM enriched_messages WHERE (source, msg_id) IN ("
-                    "SELECT source, source_msg_id FROM items WHERE id IN ({placeholders}))",
-                    deleted_ids,
-                    chunk_size=_SQL_VARS_CHUNK,
-                    fetch=False,
-                )
-                await _execute_chunked(
-                    db,
-                    "DELETE FROM items WHERE id IN ({placeholders})",
-                    deleted_ids,
-                    chunk_size=_SQL_VARS_CHUNK,
-                    fetch=False,
+                await _delete_items_cascade(
+                    db, deleted_ids, keep_raw_messages=False
                 )
         await db.execute("DELETE FROM categories WHERE id = ?", (cat_id,))
     return cast(CategoryRow, dict(row)), deleted_ids
@@ -2603,23 +2786,31 @@ async def bulk_insert_raw_messages(messages: list[RawMsgInput]) -> None:
 
 _OCR_MARKER_LINE_RE = re.compile(r"^\[(?:OCR|图片 \d+ OCR 结果)\]$")
 
-# 图片 raw 占位符：weflow 与 weflow-legacy 为 [图片]；qqflow 的图片占位符常量是
-# [image]（其附件判定另接受任意单段方括号，故 [图片] 也可能出现）。三源都在
-# 上下文里回填 items.source_quote 的 OCR 正文，保持一致的展示行为。
-_IMAGE_PLACEHOLDER_RE = re.compile(r"^\[(?:图片|image)\]$")
+# 图片 raw 占位符：覆盖单图 [图片]/[image] 与多段纯图拼接 [图片][图片]（不放宽到非图附件）。
+_IMAGE_PLACEHOLDER_RE = re.compile(r"^(?:\s*\[(?:图片|image)\])+\s*$")
 
 
-def _context_content(content: str, source_quote: str) -> str:
-    """上下文展示用内容：图片占位消息回填 OCR 原文，去掉 [OCR]/[图片 N OCR 结果] 标记行。
-
-    OCR 消息的 content 形如 "[OCR]\\n[图片 1 OCR 结果]\\n正文…"，直接在原文列表里
-    显示会只剩标记行；这里回填 items.source_quote 并剥掉标记，让上下文高亮行展示真实正文。
-    """
-    if not source_quote or not _IMAGE_PLACEHOLDER_RE.match(content.strip()):
-        return content
-    lines = [ln.strip() for ln in source_quote.split("\n")]
+def _strip_ocr_markers(text: str) -> str:
+    lines = [ln.strip() for ln in text.split("\n")]
     meaningful = [ln for ln in lines if ln and not _OCR_MARKER_LINE_RE.match(ln)]
-    return "\n".join(meaningful) if meaningful else source_quote
+    return "\n".join(meaningful) if meaningful else text
+
+
+def _context_content(
+    content: str, enriched_content: str, source_quote: str = ""
+) -> str:
+    """上下文展示用内容：图片占位消息优先回填单条 enriched_messages OCR，缺失时回退 items.source_quote。
+
+    OCR 消息的富化正文形如 "[OCR]\\n[图片 1 OCR 结果]\\n正文…"，回填并剥掉标记行，
+    使连发聚合中的非头图片消息（无独立 items.source_msg_id）也能展示单条真实 OCR 文本。
+    """
+    if not _IMAGE_PLACEHOLDER_RE.match(content.strip()):
+        return content
+    if enriched_content and not _IMAGE_PLACEHOLDER_RE.match(enriched_content.strip()):
+        return _strip_ocr_markers(enriched_content)
+    if source_quote and not _IMAGE_PLACEHOLDER_RE.match(source_quote.strip()):
+        return _strip_ocr_markers(source_quote)
+    return content
 
 
 async def get_context_messages(
@@ -2646,10 +2837,12 @@ async def get_context_messages(
                  r.sender_id
                ) as sender,
                r.content, r.timestamp as time, r.msg_id, r.article_url,
+               e.content as enriched_content,
                i.source_quote
            FROM raw_messages r
            LEFT JOIN contacts c ON r.source = c.source AND r.sender_id = c.sender_id
            LEFT JOIN sessions s ON r.source = s.source AND r.session_id = s.session_id
+           LEFT JOIN enriched_messages e ON e.source = r.source AND e.msg_id = r.msg_id
            LEFT JOIN items i ON i.source = r.source AND i.source_msg_id = r.msg_id
            WHERE r.source = ? AND r.session_id = ? AND r.timestamp BETWEEN ? AND ?"""
     before_rows = [
@@ -2690,7 +2883,12 @@ async def get_context_messages(
             rows.sort(key=lambda r: r["time"])
     out: list[ContextMsg] = []
     for d in rows:
-        d["content"] = _context_content(d["content"], d.get("source_quote") or "")
+        d["content"] = _context_content(
+            d["content"],
+            d.get("enriched_content") or "",
+            d.get("source_quote") or "",
+        )
+        d.pop("enriched_content", None)
         d.pop("source_quote", None)
         out.append(cast(ContextMsg, d))
     return out
@@ -2726,6 +2924,88 @@ async def merge_source_group(item_id: str, new_group: str) -> None:
         await db.commit()
 
 
+async def _attach_image_shortcut_flags(
+    db: aiosqlite.Connection, raw_rows: list[dict[str, Any]]
+) -> list[ItemText]:
+    """为去重缓存装载行统一计算 `allow_image_shortcut`（重启预热与审核态回加共用）。
+
+    仅当卡片属于 `IMAGE_SHORTCUT_SOURCES`、含图片、原文为纯图占位符/纯 `[OCR]`，
+    且其全部已知原始成员（items.source_msg_id + burst_members）在 raw_messages 中
+    均无人工非占位符文字时，才允许参与图片精确短路。
+    """
+    if not raw_rows:
+        return []
+    candidates: list[dict[str, Any]] = [
+        r
+        for r in raw_rows
+        if (r.get("source") or "") in IMAGE_SHORTCUT_SOURCES
+        and bool(r.get("image_urls"))
+        and is_pure_image_text(r.get("source_quote") or "")
+    ]
+    non_pure_items: set[str] = set()
+    if candidates:
+        cand_ids = [str(r["id"]) for r in candidates]
+        item_to_keys: dict[str, list[tuple[str, str]]] = {}
+        keys_by_source: dict[str, set[str]] = {}
+        for r in candidates:
+            item_id = str(r["id"])
+            src = str(r.get("source") or "")
+            mid = str(r.get("source_msg_id") or "")
+            if src and mid:
+                item_to_keys.setdefault(item_id, []).append((src, mid))
+                keys_by_source.setdefault(src, set()).add(mid)
+        try:
+            bm_rows = await _execute_chunked(
+                db,
+                "SELECT item_id, source, msg_id FROM burst_members "
+                "WHERE item_id IN ({placeholders})",
+                cand_ids,
+                chunk_size=_SQL_VARS_CHUNK,
+            )
+        except sqlite3.OperationalError:
+            bm_rows = []
+        for bm in bm_rows:
+            item_id = str(bm["item_id"] or "")
+            src = str(bm["source"] or "")
+            mid = str(bm["msg_id"] or "")
+            if item_id and src and mid:
+                item_to_keys.setdefault(item_id, []).append((src, mid))
+                keys_by_source.setdefault(src, set()).add(mid)
+
+        raw_contents: dict[tuple[str, str], str] = {}
+        for src, mids in keys_by_source.items():
+            r_rows = await _execute_chunked(
+                db,
+                "SELECT msg_id, content FROM raw_messages "
+                "WHERE source = ? AND msg_id IN ({placeholders})",
+                list(mids),
+                chunk_size=_SQL_VARS_CHUNK,
+                extra_params=(src,),
+            )
+            for rr in r_rows:
+                raw_contents[(src, str(rr["msg_id"]))] = str(rr["content"] or "")
+
+        for item_id, keys in item_to_keys.items():
+            for key in keys:
+                raw_text = raw_contents.get(key)
+                if raw_text is not None and not PLACEHOLDER_ONLY_RE.match(
+                    raw_text.strip()
+                ):
+                    non_pure_items.add(item_id)
+                    break
+
+    cand_id_set = {str(r["id"]) for r in candidates}
+    out: list[ItemText] = []
+    for r in raw_rows:
+        item_id = str(r["id"])
+        r["allow_image_shortcut"] = (
+            item_id in cand_id_set and item_id not in non_pure_items
+        )
+        r.pop("source_msg_id", None)
+        out.append(cast(ItemText, r))
+    return out
+
+
 async def get_all_item_texts() -> list[ItemText]:
     """全量已处理卡片（is_verified >= 0），供去重缓存预热。
 
@@ -2736,12 +3016,12 @@ async def get_all_item_texts() -> list[ItemText]:
     db = await get_db()
     rows = await _fetchall(
         db,
-        "SELECT id, source, title, "
+        "SELECT id, source, COALESCE(source_msg_id, '') as source_msg_id, title, "
         "COALESCE(content_hash, '') as content_hash, COALESCE(image_urls, '') as image_urls, "
         "COALESCE(source_quote, '') as source_quote "
         "FROM items WHERE is_verified >= 0",
     )
-    return [cast(ItemText, dict(row)) for row in rows]
+    return await _attach_image_shortcut_flags(db, [dict(row) for row in rows])
 
 
 async def get_item_texts_by_ids(item_ids: list[str]) -> list[ItemText]:
@@ -2752,7 +3032,7 @@ async def get_item_texts_by_ids(item_ids: list[str]) -> list[ItemText]:
     db = await get_db()
     rows = await _execute_chunked(
         db,
-        "SELECT id, source, title, "
+        "SELECT id, source, COALESCE(source_msg_id, '') as source_msg_id, title, "
         "COALESCE(content_hash, '') as content_hash, "
         "COALESCE(image_urls, '') as image_urls, "
         "COALESCE(source_quote, '') as source_quote "
@@ -2760,7 +3040,7 @@ async def get_item_texts_by_ids(item_ids: list[str]) -> list[ItemText]:
         item_ids,
         chunk_size=_SQL_VARS_CHUNK,
     )
-    return [cast(ItemText, dict(row)) for row in rows]
+    return await _attach_image_shortcut_flags(db, [dict(row) for row in rows])
 
 
 async def get_existing_item_ids(item_ids: list[str]) -> set[str]:

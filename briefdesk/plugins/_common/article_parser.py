@@ -120,6 +120,7 @@ def _article_messages(
                 timestamp=timestamp,
                 article_url=a["url"],
                 is_self=is_self,
+                is_article=True,
             )
         )
     return msgs

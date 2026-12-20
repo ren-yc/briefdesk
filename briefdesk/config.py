@@ -242,6 +242,13 @@ class Settings(KeyringSettingsBase):
     realtime_batch_timeout_ms: int = Field(
         default=180000, alias="REALTIME_BATCH_TIMEOUT_MS", gt=0
     )
+    realtime_burst_debounce_seconds: int = Field(
+        default=25, alias="REALTIME_BURST_DEBOUNCE_SECONDS", ge=0, le=300
+    )
+    """实时流按会话隔离的同人连发静默防抖秒数（默认 25，范围 0-300）。
+    设为 0 时关闭防抖，严格退回既有 REALTIME_BATCH_MAX_COUNT /
+    REALTIME_BATCH_TIMEOUT_MS 行为；大于 0 时同会话内同发送者连发在静默期满、
+    换人或触达条数/字符/最长总等待硬上限时成组刷出。"""
     backfill_batch_max_count: int = Field(
         default=10, alias="BACKFILL_BATCH_MAX_COUNT", gt=0
     )

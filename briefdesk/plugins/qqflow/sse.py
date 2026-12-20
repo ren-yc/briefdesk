@@ -67,7 +67,7 @@ class QqFlowSseClient(DrainableListenerMixin, RealtimeListener[QqFlowClient]):
         self._settings = settings
         self._running = False
         self._reconnect_attempt = 0
-        self._batch_buffer = BatchBuffer(self._on_batch)
+        self._batch_buffer = BatchBuffer(self._on_batch, source=qqflow.name)
         self._task: asyncio.Task | None = None
         self._seen: set[tuple[str, str]] = set()
         self._seen_order: deque[tuple[str, str]] = deque()

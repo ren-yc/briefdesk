@@ -365,6 +365,25 @@ class SettingsSchemaTest(unittest.TestCase):
         for key, copy in _CORE_UI.items():
             self.assertTrue(copy.get("label"), f"{key} 的 label 不能为空")
 
+    def test_core_settings_expose_realtime_burst_debounce(self) -> None:
+        from briefdesk.server.routes_settings_env import _core_schema
+
+        items = {item["key"]: item for item in _core_schema()}
+        item = items["REALTIME_BURST_DEBOUNCE_SECONDS"]
+        self.assertEqual(item["type"], "number")
+        self.assertEqual(item["numberKind"], "integer")
+        self.assertEqual(item["default"], 25)
+        self.assertEqual(item["min"], 0)
+        self.assertEqual(item["max"], 300)
+        self.assertEqual(item["applyWhen"], "restart")
+        self.assertEqual(item["label"], "实时连发防抖（秒）")
+        self.assertEqual(normalize_setting(item, "0"), "0")
+        self.assertEqual(normalize_setting(item, "25"), "25")
+        with self.assertRaises(ValueError):
+            normalize_setting(item, "-1")
+        with self.assertRaises(ValueError):
+            normalize_setting(item, "301")
+
 
 class DefaultFactorySchemaTest(unittest.TestCase):
     """default_factory 字段的默认值：工厂是唯一取值来源（field.default 恒为
