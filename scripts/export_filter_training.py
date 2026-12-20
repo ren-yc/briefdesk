@@ -550,7 +550,6 @@ async def build_observation_records(
                 skipped.get("duplicate_observation", 0) + 1
             )
             continue
-        seen_keys.add(dedupe_key)
         raw: dict[str, Any] | None
         if "burst_msg_ids" in observation:
             # 按键存在性严格分流：显式带 burst_msg_ids（含空列表等坏形态）绝不降级单条路径
@@ -582,8 +581,17 @@ async def build_observation_records(
                 continue
             head_raw = member_rows[0]
             head_session = str(head_raw.get("session_id") or "")
+            head_group = str(head_raw.get("group_name") or "").strip()
+            head_ts = head_raw.get("timestamp")
+            valid_ts = (
+                isinstance(head_ts, int)
+                and not isinstance(head_ts, bool)
+                and head_ts > 0
+            )
             if (
                 not head_session
+                or not head_group
+                or not valid_ts
                 or any(str(m.get("session_id") or "") != head_session for m in member_rows)
                 or not (
                     str(head_raw.get("sender_name") or "").strip()
@@ -611,6 +619,8 @@ async def build_observation_records(
                 # join 缺失可能是原文已删/换库：只计数，不拿观察里的残缺字段凑一条
                 skipped["missing_content"] = skipped.get("missing_content", 0) + 1
                 continue
+        # 仅在成员与基础元数据校验全部通过后才占去重键，防止前序坏记录挡掉同键合法观察
+        seen_keys.add(dedupe_key)
         input_fields = await sanitizer.canonical_input(
             content=raw["content"],
             sender_name=raw["sender_name"],

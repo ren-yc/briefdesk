@@ -49,6 +49,7 @@ from briefdesk.plugins.merge.plugin import MergePlugin
 from briefdesk.plugins.rag.config import RagSettings
 from briefdesk.plugins.rag.db import fetch_all, fetch_one
 from briefdesk.plugins.rag.engine import RagEngine
+from briefdesk.plugins.rag.journal import RagJournal
 from briefdesk.plugins.rag.plugin import RagPlugin
 from briefdesk.plugins.rag.storage import RagStorage
 from briefdesk.server.routes_items import _resync_dedup_cache
@@ -387,6 +388,30 @@ class TestPerSessionDebounceBuffer:
             buf.add(_msg("second", session_id="s1"))
             await buf.flush()
         assert seen == ["first", "second"]
+
+    async def test_buffer_hard_limits_flush_immediately_on_count_and_chars(self):
+        """BatchBuffer 触达 8 条或 750 字（按完整成员边界）即刷出，无需等防抖超时。"""
+        flushed: list[list[str]] = []
+
+        async def on_flush(batch: list[InternalMessage]) -> None:
+            flushed.append([m.msg_id for m in batch])
+
+        buf = BatchBuffer(on_flush, source="weflow")
+        with patch.object(config, "realtime_burst_debounce_seconds", 25):
+            # 1) 8 条上限立即刷出
+            for i in range(BURST_MAX_MESSAGES):
+                buf.add(_msg(f"c{i}", f"短句{i}", session_id="s_cnt"))
+            await asyncio.sleep(0.02)
+            assert flushed == [[f"c{i}" for i in range(BURST_MAX_MESSAGES)]]
+
+            # 2) 字符上限 750 按完整成员边界切组刷出
+            buf.add(_msg("ch1", "字" * 400, session_id="s_chr"))
+            buf.add(_msg("ch2", "词" * 400, session_id="s_chr"))
+            await asyncio.sleep(0.02)
+            assert flushed[1] == ["ch1"]
+            assert [m.msg_id for m in buf.pending_messages] == ["ch2"]
+            await buf.flush()
+        assert flushed[2] == ["ch2"]
 
 
 class TestBurstPipelineEndToEnd:
@@ -985,7 +1010,12 @@ class TestMergeRagRestartCascadeChain:
         db.row_factory = aiosqlite.Row
         await init_schema(db)
         rag_db_path = tmp_path / "rag_rev.sqlite"
-        rag_engine = RagEngine(RagSettings(group_only=False), db_factory=AsyncMock(return_value=db))
+        journal = RagJournal(str(rag_db_path))
+        rag_engine = RagEngine(
+            RagSettings(group_only=False),
+            db_factory=AsyncMock(return_value=db),
+            journal=journal,
+        )
 
         await db.execute(
             "INSERT INTO sessions(source, session_id, name, is_group, enabled, last_seen) "
@@ -1076,25 +1106,25 @@ class TestMergeRagRestartCascadeChain:
                 ):
                     await MergePlugin().run(batch_a, ctx)
                 assert batch_a.item_redirects == {item_b: item_a}
-                await rag_engine.run(batch_a)
-
+                # 2a) 真实注入 redirect_chunk_item_ids 失败：校验登记全量刷新且旧 UUID 保留，
+                #     随后由 maintenance_gc() 权威对账真正修复并触发刷新。
+                rag_engine._vec_full_retry = False
+                with (
+                    patch(
+                        "briefdesk.plugins.rag.engine.redirect_chunk_item_ids",
+                        new=AsyncMock(side_effect=RuntimeError("injected redirect fail")),
+                    ),
+                    pytest.raises(RuntimeError, match="injected redirect fail"),
+                ):
+                    await rag_engine.run(batch_a)
+                assert rag_engine._vec_full_retry is True
                 assert rag_engine.storage is not None
                 async with rag_engine.storage.read() as idx:
-                    rows = await fetch_all(
-                        idx, "SELECT msg_id, item_id FROM rag_chunks ORDER BY msg_id"
+                    stale_row = await fetch_one(
+                        idx, "SELECT item_id FROM rag_chunks WHERE msg_id = 'b2'"
                     )
-                assert [(r["msg_id"], r["item_id"]) for r in rows] == [
-                    ("a1", item_a),
-                    ("b1", item_a),
-                    ("b2", item_a),
-                ]
+                assert stale_row is not None and stale_row["item_id"] == item_b
 
-                # 3) 模拟先前即时重定向失败遗留旧 UUID：maintenance_gc 对账修正并标记全量刷新
-                async with rag_engine.storage.transaction() as idx:
-                    await idx.execute(
-                        "UPDATE rag_chunks SET item_id = ? WHERE msg_id = 'b2'",
-                        (item_b,),
-                    )
                 rag_engine._vec_full_retry = False
                 prev_obligation = rag_engine._vec_full_obligation
                 await rag_engine.maintenance_gc()
@@ -1105,6 +1135,23 @@ class TestMergeRagRestartCascadeChain:
                         idx, "SELECT item_id FROM rag_chunks WHERE msg_id = 'b2'"
                     )
                 assert row_b2 is not None and row_b2["item_id"] == item_a
+
+                # 2b) 正常反向吸收即时重定向路径：再次把 b1 改为旧 UUID，走真实 rag_engine.run(batch_a)
+                async with rag_engine.storage.transaction() as idx:
+                    await idx.execute(
+                        "UPDATE rag_chunks SET item_id = ? WHERE msg_id = 'b1'",
+                        (item_b,),
+                    )
+                await rag_engine.run(batch_a)
+                async with rag_engine.storage.read() as idx:
+                    rows = await fetch_all(
+                        idx, "SELECT msg_id, item_id FROM rag_chunks ORDER BY msg_id"
+                    )
+                assert [(r["msg_id"], r["item_id"]) for r in rows] == [
+                    ("a1", item_a),
+                    ("b1", item_a),
+                    ("b2", item_a),
+                ]
 
                 # 4) Case 1 重放（batch.inserted 为空，而 b2 chunk 丢失）与 journal 恢复 _pending_content 均从核心权威恢复 item_a
                 async with rag_engine.storage.transaction() as idx:
@@ -1118,11 +1165,29 @@ class TestMergeRagRestartCascadeChain:
                     )
                 assert replayed is not None and replayed["item_id"] == item_a
 
-                pending_row, hosted = await rag_engine._pending_content(
+                # 5) 真实 recover_pending() journal 恢复：从核心权威恢复 b2 → item_a
+                async with rag_engine.storage.transaction() as idx:
+                    await idx.execute("DELETE FROM rag_chunks WHERE msg_id = 'b2'")
+                journal.append([("weflow-legacy", "b2")])
+                with patch(
+                    "briefdesk.ai_ports.embed_texts",
+                    new=AsyncMock(side_effect=lambda texts: [[0.1, 0.2] for _ in texts]),
+                ):
+                    await rag_engine.recover_pending()
+                assert rag_engine.recovery_ready is True
+                async with rag_engine.storage.read() as idx:
+                    recovered = await fetch_one(
+                        idx, "SELECT item_id FROM rag_chunks WHERE msg_id = 'b2'"
+                    )
+                assert recovered is not None and recovered["item_id"] == item_a
+
+                # 6) 核心删卡（keep_raw_messages=True）后 journal 恢复不得借用旧 chunk UUID，必须清为 ""
+                await delete_items([item_a], keep_raw_messages=True)
+                pending_row_cleared, hosted_cleared = await rag_engine._pending_content(
                     db, ("weflow-legacy", "b2"), {("weflow-legacy", "g_demo")}
                 )
-                assert hosted is True
-                assert pending_row is not None and pending_row.item_id == item_a
+                assert hosted_cleared is True
+                assert pending_row_cleared is not None and pending_row_cleared.item_id == ""
         finally:
             await rag_engine.teardown()
             await db.close()
@@ -1166,6 +1231,43 @@ class TestMergeRagRestartCascadeChain:
                 assert all(e[0] != id2 for e in batch.reembed_queue)
         finally:
             await db.close()
+
+    async def test_merge_after_run_without_title_job_rechecks_snapshot_under_lock(self):
+        """无标题待办的补嵌返回时，若等待期间卡片已被删或忽略，绝不复活幽灵缓存或覆写资格。"""
+        from types import SimpleNamespace
+
+        engine = DedupEngine()
+        engine._embed_cache_ok = True
+        batch = BatchContext(messages=[], client=_pipeline_client("weflow-legacy"))
+        batch.reembed_queue.append(
+            ("deleted-id", "旧标题", "[OCR]\n海报", ["a.jpg"], "weflow-legacy", True)
+        )
+        batch.reembed_queue.append(
+            ("ignored-id", "旧标题2", "[OCR]\n海报2", ["b.jpg"], "weflow-legacy", True)
+        )
+
+        async def fake_snapshot(item_id: str):
+            if item_id == "deleted-id":
+                return None  # 嵌入期间被删除
+            return ("旧标题2", "", "[OCR]\n海报2", '["b.jpg"]', -1)  # 嵌入期间被忽略
+
+        with (
+            patch("briefdesk.ai_ports.is_embedding_enabled", return_value=True),
+            patch(
+                "briefdesk.ai_ports.embed_texts",
+                new=AsyncMock(return_value=[[0.1, 0.2], [0.3, 0.4]]),
+            ),
+            patch(
+                "briefdesk.db.get_existing_item_ids",
+                new=AsyncMock(return_value={"deleted-id", "ignored-id"}),
+            ),
+            patch(
+                "briefdesk.db.get_item_title_snapshot",
+                new=AsyncMock(side_effect=fake_snapshot),
+            ),
+        ):
+            await MergePlugin().after_run(batch, SimpleNamespace(dedup=engine))  # type: ignore[arg-type]
+        assert engine._cache == [], "嵌入等待期间被删或忽略的卡片不得复活进缓存"
 
 
 class TestImageShortcutContextCascadeAndExport:
@@ -1401,6 +1503,10 @@ class TestImageShortcutContextCascadeAndExport:
                 ("weflow", "m1", "g1", "测试群", "u1", "甲", "降价急出", 1000),
                 ("weflow", "m2", "g1", "测试群", "u1", "甲", "[图片]", 1002),
                 ("weflow", "m_other_sess", "g2", "别群", "u1", "甲", "跨会话", 1003),
+                ("weflow", "no_grp1", "g1", "", "u1", "甲", "无群名头句", 1010),
+                ("weflow", "no_grp2", "g1", "", "u1", "甲", "无群名尾句", 1011),
+                ("weflow", "no_ts1", "g1", "测试群", "u1", "甲", "零时间头句", 0),
+                ("weflow", "no_ts2", "g1", "测试群", "u1", "甲", "零时间尾句", 1012),
                 ("weflow", "leg1", "g1", "测试群", "u2", "乙", "历史头句", 2000),
                 ("weflow", "leg2", "g1", "测试群", "u2", "乙", "历史尾句", 2001),
             ],
@@ -1418,7 +1524,20 @@ class TestImageShortcutContextCascadeAndExport:
         fp = "a1b2c3d4e5f6a7b8"
         cid_ok = stable_case_id("classify", ["m1"])
         cid_bad = stable_case_id("classify", ["leg1"])
+        cid_no_meta = stable_case_id("classify", ["no_grp1"])
         observations: list[dict[str, Any]] = [
+            # 0) 同 dedupe_key 前置坏记录：不得抢占 seen_keys 挡掉紧随其后的合法观察 (1)
+            {
+                "source": "weflow",
+                "msg_id": "m1",
+                "case_id": cid_ok,
+                "outcome": "include",
+                "category": "交易",
+                "key": "键盘",
+                "quote": "降价急出",
+                "batch_fingerprint": fp,
+                "burst_msg_ids": [],
+            },
             # 1) 合法多成员观察：恢复 m1 + enriched(m2)
             {
                 "source": "weflow",
@@ -1502,6 +1621,30 @@ class TestImageShortcutContextCascadeAndExport:
                 "quote": "q",
                 "batch_fingerprint": "eeeeeeeeeeeeeeee",
             },
+            # 8) 缺 group_name 基础元数据：fail-closed 拒导且不占 identities
+            {
+                "source": "weflow",
+                "msg_id": "no_grp1",
+                "case_id": cid_no_meta,
+                "outcome": "include",
+                "category": "交易",
+                "key": "k",
+                "quote": "q",
+                "batch_fingerprint": "1234567890abcdef",
+                "burst_msg_ids": ["no_grp1", "no_grp2"],
+            },
+            # 9) 缺有效 timestamp（timestamp=0）：fail-closed 拒导
+            {
+                "source": "weflow",
+                "msg_id": "no_ts1",
+                "case_id": cid_no_meta,
+                "outcome": "include",
+                "category": "交易",
+                "key": "k",
+                "quote": "q",
+                "batch_fingerprint": "2345678901abcdef",
+                "burst_msg_ids": ["no_ts1", "no_ts2"],
+            },
         ]
 
         reader = exporter.RawMessageReader(db_path)
@@ -1517,11 +1660,11 @@ class TestImageShortcutContextCascadeAndExport:
         assert len(records) == 1
         assert records[0]["input"]["content"] == "降价急出\n[OCR]\n机械键盘海报"
         assert identities == [(cid_ok, "weflow", "m1")]
-        assert skipped["invalid_burst_members"] == 4
+        assert skipped["invalid_burst_members"] == 7
         assert skipped["missing_content"] == 1
         assert skipped["incomplete_burst_observation"] == 1
         # cid_bad 的全部坏观察均未占 identities，确保 --source both 不会压掉对应的 case 样本
-        assert all(ident[0] != cid_bad for ident in identities)
+        assert all(ident[0] not in {cid_bad, cid_no_meta} for ident in identities)
 
         # 端到端验证 --source both：合法聚合观察压掉同身份 case，坏聚合观察不压掉完整 case
         cases_dir = tmp_path / "cases"
@@ -1563,6 +1706,22 @@ class TestImageShortcutContextCascadeAndExport:
                             ],
                             "expected": [{"index": 0, "category": "交易"}],
                         },
+                        {
+                            "id": cid_no_meta,
+                            "origin": "recorder",
+                            "batch_fingerprint": "1234567890abcdef",
+                            "messages": [
+                                {
+                                    "msg_id": "no_grp1",
+                                    "content": "元数据完整的用例应保留",
+                                    "sender_name": "甲",
+                                    "group_name": "测试群",
+                                    "timestamp": 1010,
+                                    "source": "weflow",
+                                }
+                            ],
+                            "expected": [{"index": 0, "category": "交易"}],
+                        },
                     ],
                 },
                 ensure_ascii=False,
@@ -1583,6 +1742,7 @@ class TestImageShortcutContextCascadeAndExport:
         finally:
             reader2.close()
         by_cid = {r["provenance"]["case_id"]: r for r in both_records}
-        assert set(by_cid) == {cid_ok, cid_bad}
+        assert set(by_cid) == {cid_ok, cid_bad, cid_no_meta}
         assert by_cid[cid_ok]["label"]["key"] == "键盘", "合法聚合观察优先于无 key 的 case 记录"
         assert by_cid[cid_bad]["input"]["content"] == "完整用例正文应被保留", "坏聚合观察不得压掉完整 case"
+        assert by_cid[cid_no_meta]["input"]["content"] == "元数据完整的用例应保留", "缺元数据观察不得压掉完整 case"

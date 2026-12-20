@@ -648,9 +648,8 @@ class RagEngine:
         if not hosted or not _indexable(content):
             return None, hosted
         core_items = await _core_item_map_for_keys(db, [key])
-        item_id = core_items.get(key) or (
-            str(chunk["item_id"] or "") if chunk is not None else ""
-        )
+        # 核心 items + burst_members 是唯一权威：核心无归属时必须置 ""，不得借用旧 chunk UUID
+        item_id = core_items.get(key, "")
         return ChunkRow(
             source=source, msg_id=msg_id, content=content,
             session_id=route["session_id"] if route is not None else "",
@@ -808,7 +807,10 @@ class RagEngine:
             for old in redirects
             if old and _resolve_redirect(old, redirects) != old
         }
-        if resolved_redirects and self.storage is not None:
+        if resolved_redirects:
+            self._raise_if_retired()
+            await self._ensure_db_ready()
+            assert self.storage is not None
             try:
                 async with self.storage.transaction() as index:
                     self._raise_if_retired()

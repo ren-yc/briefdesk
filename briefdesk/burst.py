@@ -135,7 +135,7 @@ def _make_unit(
         head_msg=head,
         member_msgs=member_msgs,
         member_indexes=member_indexes,
-        merged_content=merged_content,
+        merged_content=classify_msg.content,
         merged_image_urls=merged_images,
         is_pure_image_only=is_pure_image_only,
         classify_msg=classify_msg,

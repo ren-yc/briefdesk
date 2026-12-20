@@ -503,6 +503,9 @@ class TestMergeAfterRunReembed:
             # after_run 补嵌前复查存在性；本测试 i1 仍存在
             "briefdesk.db.get_existing_item_ids",
             AsyncMock(return_value={"i1"}),
+        ), patch(
+            "briefdesk.db.get_item_title_snapshot",
+            AsyncMock(return_value=("合并后标题", "", "合并后原文", "", 0)),
         ):
             await MergePlugin().after_run(batch, SimpleNamespace(dedup=engine))
         assert engine._cache[0].title == "合并后标题"

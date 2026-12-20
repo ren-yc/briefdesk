@@ -196,7 +196,7 @@ def _remap_classify_outputs(
     index_map: list[int],
     sub_len: int,
 ) -> None:
-    """将子集坐标系下的 classify 产出安全重映射回完整 batch.messages 坐标系。
+    """将子集坐标系下的 classify 产出安全重映射回完整 `bctx.classify_units` 单元坐标系。
 
     1. 严格校验 `0 <= idx < sub_len`：任何子集越界下标一律丢弃并告警，防止
        越界值落入完整批有效下标范围而把未送审的孤立短句误入卡；

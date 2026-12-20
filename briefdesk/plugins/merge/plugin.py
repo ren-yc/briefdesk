@@ -601,18 +601,30 @@ class MergePlugin(StagePlugin):
             target_title = final_titles.get(item_id, title)
             job = title_jobs.get(item_id)
             if job is None:
-                reembed_kwargs: dict[str, Any] = {}
-                if allow_shortcut is not None:
-                    reembed_kwargs["allow_image_shortcut"] = allow_shortcut
-                ctx.dedup.add_to_cache(
-                    item_id,
-                    target_title,
-                    embedding=vec,
-                    image_urls=images,
-                    source=source,
-                    source_quote=quote,
-                    **reembed_kwargs,
-                )
+                expected_images = json.dumps(images) if images else ""
+                # 远程嵌入等待期间卡片可能被删除、忽略或再次合并：写回缓存前持锁复查快照，
+                # 防止复活幽灵缓存条目或以旧图片短路资格覆盖合并后已收紧的条目。
+                async with storage_lock:
+                    snap = await get_item_title_snapshot(item_id)
+                    if snap is None or (
+                        snap[0] != target_title
+                        or snap[2] != quote
+                        or snap[3] != expected_images
+                        or snap[4] < 0
+                    ):
+                        continue
+                    reembed_kwargs: dict[str, Any] = {}
+                    if allow_shortcut is not None:
+                        reembed_kwargs["allow_image_shortcut"] = allow_shortcut
+                    ctx.dedup.add_to_cache(
+                        item_id,
+                        target_title,
+                        embedding=vec,
+                        image_urls=images,
+                        source=source,
+                        source_quote=quote,
+                        **reembed_kwargs,
+                    )
                 continue
             expected_images = json.dumps(job.image_urls) if job.image_urls else ""
             # 嵌入等待期间再次核对整行快照；删卡或内容变了就丢弃这份过期补嵌。
