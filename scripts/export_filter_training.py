@@ -699,6 +699,7 @@ async def build_observation_records(
                 **head_raw,
                 "content": "\n".join(str(m["content"]) for m in member_rows),
             }
+            burst_member_rows = [{**m, "source": source} for m in member_rows]
             burst_member_ids = list(raw_burst)
         else:
             if reader.is_multi_member_burst(source, msg_id):
@@ -712,6 +713,7 @@ async def build_observation_records(
                 # join 缺失可能是原文已删/换库：只计数，不拿观察里的残缺字段凑一条
                 skipped["missing_content"] = skipped.get("missing_content", 0) + 1
                 continue
+            burst_member_rows = [{**raw, "source": source}]
 
         context_rows: list[dict[str, Any]] = []
         context_ids: list[str] = []
@@ -733,13 +735,16 @@ async def build_observation_records(
                 continue
             ctx_missing = False
             ctx_invalid = False
-            raw_session = str(raw.get("session_id") or "")
+            raw_session = str(raw.get("session_id") or "").strip()
             for cid in raw_ctx:
                 craw = reader.lookup(source, cid)
                 if craw is None:
                     ctx_missing = True
                     break
-                if raw_session and str(craw.get("session_id") or "") != raw_session:
+                if (
+                    not raw_session
+                    or str(craw.get("session_id") or "").strip() != raw_session
+                ):
                     ctx_invalid = True
                     break
                 context_rows.append({**craw, "source": source})
@@ -759,7 +764,7 @@ async def build_observation_records(
         # 仅在成员与基础元数据校验全部通过后才占去重键，防止前序坏记录挡掉同键合法观察
         seen_keys.add(dedupe_key)
         case_ctx = await sanitizer.prepare_case_context(
-            [*context_rows, {**raw, "source": source}]
+            [*context_rows, *burst_member_rows]
         )
         sanitized_context: list[dict[str, Any]] = []
         for craw in context_rows:
@@ -810,7 +815,7 @@ async def build_observation_records(
             skipped["missing_quote"] = skipped.get("missing_quote", 0) + 1
         obs_s_keys: set[str] = set()
         obs_s_clusters: set[str] = set()
-        for row_item in (*context_rows, raw):
+        for row_item in (*context_rows, *burst_member_rows):
             rsid = str(row_item.get("session_id") or "")
             rts = int(row_item.get("timestamp") or 0)
             if rsid:

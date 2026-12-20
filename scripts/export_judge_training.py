@@ -309,18 +309,20 @@ async def _build_merge_record_async(
     title_b, desc_b = card_fields(case.tail)
     if _empty_card(title_a, desc_a) or _empty_card(title_b, desc_b):
         return None, "empty_content", None
-    if case.same_sender is not None or case.delta_seconds is not None:
-        same_sender = case.same_sender
-        delta_seconds = case.delta_seconds
-    else:
-        same_sender, delta_seconds = compute_pair_meta(
-            case.head.sender_id,
-            case.head.sender_name,
-            case.head.timestamp,
-            case.tail.sender_id,
-            case.tail.sender_name,
-            case.tail.timestamp,
-        )
+    derived_same, derived_delta = compute_pair_meta(
+        case.head.sender_id,
+        case.head.sender_name,
+        case.head.timestamp,
+        case.tail.sender_id,
+        case.tail.sender_name,
+        case.tail.timestamp,
+    )
+    same_sender = (
+        case.same_sender if case.same_sender is not None else derived_same
+    )
+    delta_seconds = (
+        case.delta_seconds if case.delta_seconds is not None else derived_delta
+    )
     case_ctx = await sanitizer.prepare_case_context(
         [
             case.head.model_dump(exclude_none=True),

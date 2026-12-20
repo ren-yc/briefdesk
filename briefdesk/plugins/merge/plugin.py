@@ -514,7 +514,7 @@ class MergePlugin(StagePlugin):
                         source_msg_id=survive["msg_id"],
                         member_msg_ids=survive_members,
                         session_id=survive_session_id,
-                        msg_time=int(survive["msg_time"] or 0),
+                        msg_time=int(merged_msg_time or 0),
                     )
                     # 补嵌请求锁内登记、after_run 锁外消化：
                     # 合并后文本未嵌入，存活卡否则退出余弦候选直到重启

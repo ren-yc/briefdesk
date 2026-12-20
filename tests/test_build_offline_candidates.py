@@ -245,3 +245,73 @@ def test_build_offline_candidates_runs_directly_without_pythonpath(
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
     assert "离线会话窗候选统计" in proc.stdout
     assert not (tmp_path / "out").exists()
+
+
+def test_burst_tail_member_excluded_from_attach_and_old_reply_head_in_pool(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "burst_and_pool.sqlite"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE raw_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source TEXT, msg_id TEXT, session_id TEXT, group_name TEXT,
+            sender_id TEXT, sender_name TEXT, content TEXT, timestamp INTEGER,
+            reply_to_msg_id TEXT DEFAULT '', image_urls TEXT DEFAULT ''
+        );
+        CREATE TABLE items (
+            id TEXT PRIMARY KEY, category TEXT, title TEXT, key_info TEXT,
+            subject TEXT, sender_name TEXT, source_quote TEXT, source_group TEXT,
+            source TEXT, source_msg_id TEXT, session_id TEXT, msg_time INTEGER,
+            is_verified INTEGER DEFAULT 0, image_urls TEXT DEFAULT '',
+            start TEXT DEFAULT '', end TEXT DEFAULT '', extra_times TEXT DEFAULT ''
+        );
+        CREATE TABLE burst_members (
+            item_id TEXT, source TEXT, msg_id TEXT, member_idx INTEGER
+        );
+        """
+    )
+    base_ts = 1770000000
+    # 6 张活跃头卡，其中 h0 包含连发尾成员 h0_tail
+    for i in range(6):
+        mid = f"h{i}"
+        ts = base_ts + i * 300
+        conn.execute(
+            "INSERT INTO raw_messages (source, msg_id, session_id, group_name, sender_id, sender_name, content, timestamp) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("weflow", mid, "s1", "通知群", f"u{i}", f"发信人{i}", f"第{i}条重要通知内容", ts),
+        )
+        conn.execute(
+            "INSERT INTO items (id, category, title, source_quote, source_group, source, source_msg_id, session_id, msg_time, is_verified) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+            (f"item-{i}", "活动通知", f"标题{i}", f"第{i}条重要通知内容", "通知群", "weflow", mid, "s1", ts),
+        )
+    # 连发尾成员 h0_tail（已归属 item-0）
+    conn.execute(
+        "INSERT INTO raw_messages (source, msg_id, session_id, group_name, sender_id, sender_name, content, timestamp) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("weflow", "h0_tail", "s1", "通知群", "u0", "发信人0", "地点改到综合楼二楼", base_ts + 20),
+    )
+    conn.execute(
+        "INSERT INTO burst_members VALUES ('item-0', 'weflow', 'h0', 0), ('item-0', 'weflow', 'h0_tail', 1)"
+    )
+    # 显式引用最早头卡 h0（早于最近 5 张活跃头卡 h1..h5）的新未成卡消息
+    conn.execute(
+        "INSERT INTO raw_messages (source, msg_id, session_id, group_name, sender_id, sender_name, content, timestamp, reply_to_msg_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("weflow", "reply_old", "s1", "通知群", "u0", "发信人0", "顺便补充报名链接在群公告", base_ts + 2000, "h0"),
+    )
+    conn.commit()
+    conn.close()
+
+    built = builder.build_offline_candidates(db_path, features=("attach", "replay"))
+    attach_cand_ids = {c["candidate"]["msg_id"] for c in built["attach"]}
+    assert "h0_tail" not in attach_cand_ids
+    reply_cases = [c for c in built["attach"] if c["candidate"]["msg_id"] == "reply_old"]
+    assert len(reply_cases) == 1
+    assert reply_cases[0]["head"]["msg_id"] == "h0"
+    pool_ids = {p["msg_id"] for p in reply_cases[0]["candidate_pool"]}
+    assert "h0" in pool_ids
+    # replay 候选中 h0_tail 已归属 item-0，不得落入 expected_excluded_msg_ids
+    assert all("h0_tail" not in c["expected_excluded_msg_ids"] for c in built["replay"])

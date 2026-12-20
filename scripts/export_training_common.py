@@ -121,6 +121,7 @@ _EXTRA_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 # `ghp_abc[PHONE]def`，此时上面的整 token 正则与高熵规则都匹配不到；只要最终
 # 记录里还出现这些前缀，就说明有残片漏出（前缀本身也是线索），按命中中止。
 _TOKEN_PREFIX_RE = re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ghp_|xox[baprs]-)")
+_SK_SECRET_RE = re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}")
 
 # 标识与指纹的严格形状闸门（**保留原值，不生成/转换任何新
 # 值**）。训练记录里的 provenance 必须与来源评测用例文件逐字节相同，这样
@@ -158,12 +159,21 @@ def derived_case_id_is_safe(value: object) -> bool:
 
 
 def manual_case_id_is_safe(value: object) -> bool:
-    """手写数据集 id 闸门：字母开头、≤64 位标识符字符、无长数字段。"""
+    """手写数据集 id 闸门：字母开头、≤64 位标识符字符、无长数字段与密钥/高熵形态。"""
     if not isinstance(value, str):
         return False
     if MANUAL_CASE_ID_RE.fullmatch(value) is None:
         return False
-    return _LONG_DIGIT_RUN_RE.search(value) is None
+    if _LONG_DIGIT_RUN_RE.search(value) is not None:
+        return False
+    if _TOKEN_PREFIX_RE.search(value) is not None:
+        return False
+    if _SK_SECRET_RE.search(value) is not None:
+        return False
+    for _name, pattern in _EXTRA_SECRET_PATTERNS:
+        if pattern.search(value) is not None:
+            return False
+    return not _is_high_entropy(value)
 
 
 def evidence_key_is_safe(value: object) -> bool:
@@ -627,9 +637,27 @@ def scrub_text_with_context(
         value = pattern.sub(TOKEN_PLACEHOLDER, value)
     value = _HIGH_ENTROPY_CANDIDATE_RE.sub(_high_entropy_replace, value)
     if case_ctx and case_ctx.text_replacements:
-        for raw_name, replacement in case_ctx.text_replacements:
-            if raw_name and raw_name in value:
-                value = value.replace(raw_name, replacement)
+        rep_map = {
+            raw_name: replacement
+            for raw_name, replacement in case_ctx.text_replacements
+            if raw_name
+        }
+        if rep_map:
+            # 单遍正则：官方占位符先原样透传，避免 TOKEN/PERSON/GROUP 等显示名
+            # 破坏已生成的 [TOKEN]/[PERSON]/[GROUP]，也杜绝前次替换结果被二次误替。
+            tokens = sorted(
+                (*MASK_PLACEHOLDERS, *rep_map.keys()),
+                key=lambda s: (-len(s), s),
+            )
+            pattern = re.compile("|".join(re.escape(tok) for tok in tokens))
+            value = pattern.sub(
+                lambda m: (
+                    m.group(0)
+                    if m.group(0) in MASK_PLACEHOLDERS
+                    else rep_map[m.group(0)]
+                ),
+                value,
+            )
     value = mask_content(value)
     return _HIGH_ENTROPY_CANDIDATE_RE.sub(_high_entropy_replace, value)
 
@@ -1172,16 +1200,16 @@ class CaseLibrary:
 
 
 def _feature_from_filename(path: Path) -> str | None:
-    """文件名 → 功能名：`<feature>.json` / `.fromweb.json` / `.example.json`。"""
+    """文件名 → 功能名：`<feature>.json` / `.fromweb.json` / `.example.json` / `.candidates.json`。"""
     name = path.name
     if not name.endswith(".json"):
         return None
     stem = name[: -len(".json")]
-    for suffix in (".fromweb", ".example"):
+    for suffix in (".fromweb", ".example", ".candidates"):
         if stem.endswith(suffix):
             stem = stem[: -len(suffix)]
             break
-    return stem if stem in FEATURES else None
+    return stem if stem in (*FEATURES, "replay") else None
 
 
 def _is_manifest_file(path: Path) -> bool:
@@ -1269,7 +1297,7 @@ def load_cases(
                 continue
             feature = _feature_from_filename(path)
             declared = payload.get("feature")
-            if isinstance(declared, str) and declared in FEATURES:
+            if isinstance(declared, str) and declared in (*FEATURES, "replay"):
                 feature = declared
             elif feature is None:
                 library.bad_files += 1

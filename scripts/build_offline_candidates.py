@@ -209,6 +209,10 @@ def _load_items_index(conn: sqlite3.Connection) -> tuple[
             dict.fromkeys([*( [src_mid] if src_mid else [] ), *member_map.get(iid, [])])
         )
         item["member_msg_ids"] = members
+        if src:
+            # 同时按全部成员消息建索引，避免已成卡的连发/合并尾成员被误作「未成卡」候选
+            for mid in members:
+                by_msg.setdefault((src, mid), item)
         if src and src_mid:
             by_msg[(src, src_mid)] = item
         if int(item.get("is_verified") or 0) == 0 and src and item["session_id"]:
@@ -497,7 +501,21 @@ def build_offline_candidates(
                         prior_heads[-1],
                     )
                     head_dict = _item_to_head_message(chosen)
-                    pool_dicts = [_item_to_head_message(c) for c in prior_heads[-5:]]
+                    pool_cards = list(prior_heads[-5:])
+                    chosen_key = (
+                        str(chosen.get("source") or ""),
+                        str(chosen.get("source_msg_id") or ""),
+                    )
+                    if all(
+                        (
+                            str(c.get("source") or ""),
+                            str(c.get("source_msg_id") or ""),
+                        )
+                        != chosen_key
+                        for c in pool_cards
+                    ):
+                        pool_cards = [chosen, *pool_cards]
+                    pool_dicts = [_item_to_head_message(c) for c in pool_cards]
                     cand_dict = _row_to_message_in(r)
                     is_reply = bool(reply_id and reply_id == head_dict["msg_id"])
                     aid = stable_case_id(

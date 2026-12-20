@@ -429,9 +429,11 @@ def aggregate_attach(evals: list[AttachCaseEval]) -> dict[str, Any]:
     recall = _safe_div(tp, tp + fn)
     fpr = _safe_div(fp, fp + tn)
 
-    pos_tested = [e for e in valid if e.retrieval_positive_tested]
+    # Layer 1 检索层与 Layer 2 判官层独立统计：判官失败/unknown 不得把已完成检索的
+    # miss 从检索分母中剔除（否则故障反而抬高检索召回率）。
+    pos_tested = [e for e in evals if e.retrieval_positive_tested]
     pos_hits = sum(1 for e in pos_tested if e.retrieval_positive_hit is True)
-    dec_tested = [e for e in valid if e.retrieval_decision_tested]
+    dec_tested = [e for e in evals if e.retrieval_decision_tested]
     dec_hits = sum(1 for e in dec_tested if e.retrieval_decision_hit is True)
     wb_tested = [e for e in valid if e.writeback_tested]
     wb_ok = sum(1 for e in wb_tested if e.writeback_ok is True)

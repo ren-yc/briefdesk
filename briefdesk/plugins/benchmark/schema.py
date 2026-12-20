@@ -10,7 +10,7 @@ timestamp 为方便手工录入，除整数 epoch 秒外还接受本地时间字
 
 数据文件顶层结构（benchmark/cases/<feature>.json）：
 {
-  "feature": "classify" | "dedup" | "merge" | "title",
+  "feature": "classify" | "dedup" | "merge" | "attach" | "title",
   "description": "可选：数据集说明",
   "categories": [可选，仅 classify：覆盖默认五类的类别定义 {name, prompt?, color?}],
   "cases": [ ... 各功能用例见下方 Case 模型 ... ]
@@ -658,7 +658,10 @@ def extract_case_evidence(
                 if not has_raw or not has_session:
                     incomplete = True
                     break
-    elif msgs and not session_keys and not session_clusters:
+        query = data.get("query")
+        if isinstance(query, Mapping) and not str(query.get("session_id") or "").strip():
+            incomplete = True
+    elif msgs and any(not str(m.get("session_id") or "").strip() for m in msgs):
         incomplete = True
 
     return CaseEvidence(

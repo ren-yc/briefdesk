@@ -710,6 +710,7 @@ def build_review_sheet(
     cases_dir: Path | None = None,
     ambiguous: dict[str, list[str]] | None = None,
     features: list[str] | None = None,
+    replay_candidates: Path | None = None,
 ) -> str:
     """生成人工核对清单（Markdown 文本；只读，不落盘）。
 
@@ -720,13 +721,16 @@ def build_review_sheet(
     test_review_sheet_includes_cases_dir_in_approval_command）。
     """
     by_feature: dict[str, list[tuple[str, dict[str, Any]]]] = {
-        feature: [] for feature in _FEATURES
+        feature: [] for feature in _ALL_REVIEW_FEATURES
     }
     for case_id, (feature, case) in candidates.items():
         by_feature[feature].append((case_id, case))
     approve_cmd = "python scripts/mark_benchmark_manual.py --approve <ids-file>"
     interactive_cmd = "python scripts/mark_benchmark_manual.py --interactive"
-    if cases_dir is not None:
+    if replay_candidates is not None:
+        approve_cmd += f' --replay-candidates "{replay_candidates}"'
+        interactive_cmd += f' --replay-candidates "{replay_candidates}"'
+    elif cases_dir is not None:
         approve_cmd += f' --cases-dir "{cases_dir}"'
         interactive_cmd += f' --cases-dir "{cases_dir}"'
     if features:
@@ -745,7 +749,7 @@ def build_review_sheet(
         "",
         f"候选用例 {len(candidates)} 条，来源：",
     ]
-    for feature in _FEATURES:
+    for feature in _ALL_REVIEW_FEATURES:
         meta = sources.get(feature)
         if meta is not None:
             lines.append(f"- {meta['path']}")
@@ -794,7 +798,7 @@ def build_review_sheet(
         for case_id, labels in ambiguous.items():
             lines.append(f"- `{case_id}` — {' / '.join(labels)}")
         lines.append("")
-    for feature in _FEATURES:
+    for feature in _ALL_REVIEW_FEATURES:
         items = by_feature[feature]
         if not items:
             continue
@@ -1228,6 +1232,7 @@ def _ensure_review_sheet_safe(
     review_path: Path,
     cases_dir: Path,
     manual_dir: Path,
+    replay_candidates: Path | None = None,
 ) -> None:
     """核对清单目标不能覆盖任何源用例文件/既有核对集/审计日志。
 
@@ -1242,13 +1247,13 @@ def _ensure_review_sheet_safe(
             f"核对清单不能写进候选目录（可能截断/覆盖源用例文件）：{review_path}"
         )
     _ensure_within_data_root(review_path, "核对清单")
-    for source in _source_paths(cases_dir):
+    for source in _source_paths(cases_dir, replay_candidates):
         if _same_entity(review_path, source):
             raise SafetyError(
                 "核对清单路径与源用例文件是同一实体（符号链接/硬链接/路径别名），"
                 f"拒绝写入：{review_path} ↔ {source}"
             )
-    protected = [manual_path(manual_dir, feature) for feature in _FEATURES]
+    protected = [manual_path(manual_dir, feature) for feature in _ALL_REVIEW_FEATURES]
     protected.append(manual_dir / _AUDIT_LOG_NAME)
     protected.append(rejection_log_path(manual_dir))
     for item in protected:
@@ -1344,7 +1349,7 @@ def load_rejections(manual_dir: Path) -> list[dict[str, Any]]:
         digest = obj.get("content_digest")
         ts = obj.get("ts")
         if (
-            feature not in _FEATURES
+            feature not in _ALL_REVIEW_FEATURES
             or not isinstance(case_id, str)
             or not case_id
             or not isinstance(codes, list)
@@ -1420,6 +1425,7 @@ def _print_inventory(
     cases_dir: Path,
     manual_dir: Path,
     features: list[str] | None = None,
+    replay_candidates: Path | None = None,
 ) -> int:
     """默认动作：生成核对清单并只打印（不写任何文件，除非显式 --review-sheet）。"""
     sheet = build_review_sheet(
@@ -1428,6 +1434,7 @@ def _print_inventory(
         cases_dir=cases_dir,
         ambiguous=ambiguous,
         features=features,
+        replay_candidates=replay_candidates,
     )
     if review_sheet is None or review_sheet == "-":
         print(sheet)
@@ -1439,7 +1446,9 @@ def _print_inventory(
         return 0
     review_path = Path(review_sheet)
     try:
-        _ensure_review_sheet_safe(review_path, cases_dir, manual_dir)
+        _ensure_review_sheet_safe(
+            review_path, cases_dir, manual_dir, replay_candidates
+        )
     except SafetyError as e:
         print(f"错误：{e}", file=sys.stderr)
         return 2
@@ -1620,11 +1629,11 @@ def _approve_entries(
         existing_by_feature = {
             feature: read_manual_cases(manual_dir, feature) for feature in features
         }
-        existing_categories = (
-            read_manual_categories(manual_dir, "classify")
-            if "classify" in features
-            else None
-        )
+        existing_categories_by_feature: dict[str, list[Any] | None] = {
+            feat: read_manual_categories(manual_dir, feat)
+            for feat in ("classify", "replay")
+            if feat in features
+        }
     except SafetyError as e:
         print(f"错误：{e}", file=sys.stderr)
         return 2
@@ -1693,11 +1702,12 @@ def _approve_entries(
                 "description": _MANUAL_DESCRIPTION,
                 "cases": merged,
             }
-            if feature == "classify":
+            if feature in ("classify", "replay"):
                 # 网页导出不写 categories；候选没声明时保留既有类别配置，
                 # 两边都声明且不一致则拒绝整批——在未核对的类别配置下继续
                 # 评测旧用例，等于让指标对错口径。
                 incoming_categories = _declared_categories(sources.get(feature))
+                existing_categories = existing_categories_by_feature.get(feature)
                 if incoming_categories is not None:
                     if (
                         existing_categories is not None
@@ -1858,11 +1868,18 @@ def _approve_entries(
         # test_approve_writes_manual_cases_and_audit 的 CLI --dry-run 校验）。
         accepted_features = [
             feature for feature in _FEATURES if manual_path(manual_dir, feature).exists()
-        ] or features
-        print(
-            "验收跑法：python -m briefdesk.plugins.benchmark.cli "
-            f'--feature {" ".join(accepted_features)} --cases-dir "{manual_dir}"'
-        )
+        ]
+        if accepted_features:
+            print(
+                "验收跑法：python -m briefdesk.plugins.benchmark.cli "
+                f'--feature {" ".join(accepted_features)} --cases-dir "{manual_dir}"'
+            )
+        replay_manual = manual_path(manual_dir, "replay")
+        if replay_manual.exists():
+            print(
+                "回放跑法：python -m briefdesk.plugins.benchmark.cli "
+                f'--replay "{replay_manual}"'
+            )
         print(
             "分母统计：python scripts/eval_denominators.py "
             f"--cases-dir {manual_dir} --acceptance-only"
@@ -1963,10 +1980,17 @@ def _prompt_edit_case(
             if mode_in:
                 edited["mode"] = mode_in
             act = input(
-                "修改 expected？[a]添加/覆盖一条正例 / [c]清空为全噪声 / [回车]保留："
+                "修改 expected？[a]添加/覆盖一条正例 / [d]删除指定 index 正例 / [c]清空为全噪声 / [回车]保留："
             ).strip().lower()
             if act == "c":
                 edited["expected"] = []
+            elif act == "d":
+                del_idx = int(input("要删除的正例消息 index：").strip())
+                edited["expected"] = [
+                    e
+                    for e in (edited.get("expected") or [])
+                    if isinstance(e, dict) and e.get("index") != del_idx
+                ]
             elif act == "a":
                 idx_str = input("正例消息 index（默认 0）：").strip() or "0"
                 idx = int(idx_str)
@@ -1974,6 +1998,9 @@ def _prompt_edit_case(
                 subj = input("期望主体 subject（可选，回车跳过）：").strip()
                 start_val = input("期望开始时间 start（可选，回车跳过）：").strip()
                 end_val = input("期望截止时间 end（可选，回车跳过）：").strip()
+                times_raw = input(
+                    "期望时间点列表 times（如 start=2026-04-15, end=2026-04-16，可选，回车跳过）："
+                ).strip()
                 new_exp: dict[str, Any] = {"index": idx, "category": cat}
                 if subj:
                     new_exp["subject"] = subj
@@ -1981,6 +2008,8 @@ def _prompt_edit_case(
                     new_exp["start"] = start_val
                 if end_val:
                     new_exp["end"] = end_val
+                if times_raw:
+                    new_exp["times"] = _parse_times_spec(times_raw)
                 cur_exp = [
                     e
                     for e in (edited.get("expected") or [])
@@ -1991,7 +2020,7 @@ def _prompt_edit_case(
                 edited["expected"] = cur_exp
         elif feature == "attach":
             pool = edited.get("candidate_pool")
-            if isinstance(pool, list) and len(pool) > 1:
+            if isinstance(pool, list) and len(pool) >= 1:
                 print("可选目标头卡：")
                 for pidx, pcard in enumerate(pool):
                     if isinstance(pcard, dict):
@@ -2044,11 +2073,17 @@ def _prompt_edit_case(
             if val in ("y", "n"):
                 edited["expected"] = {"merge": val == "y"}
         elif feature == "title":
+            exp = dict(edited.get("expected") or {})
+            title_in = input(
+                f"期望标题 title（当前 {exp.get('title') or '未设'}；回车保留）："
+            ).strip()
+            if title_in:
+                exp["title"] = title_in
             kw_raw = input("期望 keywords（逗号分隔，回车保留）：").strip()
             if kw_raw:
                 kws = [k.strip() for k in re.split(r"[,，、]+", kw_raw) if k.strip()]
-                exp = dict(edited.get("expected") or {})
                 exp["keywords"] = kws
+            if title_in or kw_raw:
                 edited["expected"] = exp
         elif feature == "replay":
             cards_raw = input("替换 expected_cards（JSON 列表，回车保留）：").strip()
@@ -2294,12 +2329,17 @@ def _run_interactive(
             else:
                 skipped.append(case_id)
         elif choice == "n":
+            src_name = (
+                Path(str(sources[feature]["path"])).name
+                if feature in sources and sources[feature].get("path")
+                else f"{feature}.fromweb.json"
+            )
             rejection_records.append(
                 {
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
                     "feature": feature,
                     "id": case_id,
-                    "source": f"{feature}.fromweb.json",
+                    "source": src_name,
                     "content_digest": f"sha256:{case_content_digest(case)}",
                     "codes": codes,
                     "note": note,
@@ -2526,6 +2566,7 @@ def main(argv: list[str] | None = None) -> int:
             cases_dir=cases_dir,
             manual_dir=manual_dir,
             features=args.feature,
+            replay_candidates=args.replay_candidates,
         )
         if args.dry_run:
             print(

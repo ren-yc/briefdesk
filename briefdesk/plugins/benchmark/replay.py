@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import dataclasses
+import hmac
 import json
 import logging
 import os
@@ -30,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from briefdesk import ai_ports, stages
+from briefdesk import ai_ports, paths, stages
 from briefdesk.config import config
 from briefdesk.db import (
     _fetchall,
@@ -182,10 +183,8 @@ def evaluate_replay_case(
 async def _clear_replay_tables() -> None:
     db = await get_db()
     for table in _REPLAY_TABLES_TO_CLEAR:
-        try:
-            await db.execute(f"DELETE FROM {table}")
-        except Exception:  # noqa: BLE001 — 可选表尚未创建时忽略
-            logger.debug("replay 清表跳过不存在的可选表: %s", table)
+        cursor = await db.execute(f"DELETE FROM {table}")
+        await cursor.close()
     await db.commit()
 
 
@@ -305,7 +304,11 @@ async def _run_single_replay_case(
     try:
         await dedup_engine.ensure_cache()
         # 按三源入口同口径先执行短句硬丢弃预滤，放行有效短句与常规消息进入真实管道
-        kept = [m for m in internal_msgs if not should_drop_text_noise(m.content)]
+        kept = [
+            m
+            for m in internal_msgs
+            if m.image_urls or not should_drop_text_noise(m.content)
+        ]
         for src, chunk in _split_contiguous_by_source(kept):
             client = _ReplaySourceClient(src)
             await process_all_batches(
@@ -402,16 +405,32 @@ def run_replay_dataset_isolated(
     with tempfile.TemporaryDirectory(prefix="bench-replay-") as tmp:
         tmp_path = Path(tmp)
         isolated_data = tmp_path / "data"
+        isolated_cache = tmp_path / "cache"
+        isolated_settings = tmp_path / "settings.env"
         isolated_data.mkdir(parents=True, exist_ok=True)
+        isolated_cache.mkdir(parents=True, exist_ok=True)
+        isolated_settings.write_text("", encoding="utf-8")
         isolated_db = tmp_path / "replay.sqlite"
+        resolved_isolated = isolated_db.resolve()
+        if resolved_isolated in {
+            Path(config.db_path).resolve(),
+            paths.database_path().resolve(),
+        }:
+            raise RuntimeError("replay 临时库路径与生产库重合，拒绝执行")
+        owned_token = uuid.uuid4().hex
+        (tmp_path / ".replay_owned").write_text(owned_token, encoding="utf-8")
 
         env = os.environ.copy()
+        env.pop("DB_PATH", None)
         env["BRIEFDESK_DATA_DIR"] = str(isolated_data)
-        env["DB_PATH"] = str(isolated_db)
+        env["BRIEFDESK_CACHE_DIR"] = str(isolated_cache)
+        env["BRIEFDESK_SETTINGS_FILE"] = str(isolated_settings)
         env["PLUGINS"] = "[]"
         env["PLUGINS_REQUIRED"] = "[]"
-        env["PSEUDONYMIZE_NAMES"] = "false"
+        env["AI_PSEUDONYMIZE_NAMES"] = "off"
         env["PYTHONUTF8"] = "1"
+        env["BRIEFDESK_REPLAY_ROOT"] = str(tmp_path.resolve())
+        env["BRIEFDESK_REPLAY_TOKEN"] = owned_token
 
         for idx, ds_file in enumerate(files):
             out_json = tmp_path / f"replay-out-{idx}.json"
@@ -496,8 +515,42 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     target_db = Path(args.db).resolve()
-    prod_db = Path(config.db_path).resolve()
-    if target_db == prod_db and os.environ.get("DB_PATH") != str(args.db):
+    raw_root = os.environ.get("BRIEFDESK_REPLAY_ROOT", "").strip()
+    token = os.environ.get("BRIEFDESK_REPLAY_TOKEN", "").strip()
+    if not raw_root or not token:
+        print(
+            "错误: replay worker 只能由隔离入口 run_replay_dataset_isolated 启动"
+            "（缺少独占临时目录授权上下文）",
+            file=sys.stderr,
+        )
+        return 2
+    root_dir = Path(raw_root).resolve()
+    marker_path = root_dir / ".replay_owned"
+    try:
+        marker_token = (
+            marker_path.read_text(encoding="utf-8").strip()
+            if marker_path.is_file()
+            else ""
+        )
+    except OSError:
+        marker_token = ""
+    if not marker_token or not hmac.compare_digest(marker_token, token):
+        print(
+            "错误: replay worker 临时目录所有权令牌校验失败，拒绝访问数据库",
+            file=sys.stderr,
+        )
+        return 2
+    if target_db == root_dir or not target_db.is_relative_to(root_dir):
+        print(
+            f"错误: --db ({target_db}) 必须位于受控隔离根目录 ({root_dir}) 内",
+            file=sys.stderr,
+        )
+        return 2
+    protected_dbs = {
+        Path(config.db_path).resolve(),
+        paths.database_path().resolve(),
+    }
+    if target_db in protected_dbs:
         print(
             f"错误: --db ({target_db}) 不得与默认生产库路径重合",
             file=sys.stderr,

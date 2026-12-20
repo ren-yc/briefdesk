@@ -478,14 +478,50 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = _parse_args(argv)
     if args.replay:
-        from briefdesk.plugins.benchmark.replay import run_replay_dataset_isolated
+        from briefdesk.plugins.benchmark.replay import (
+            _resolve_replay_files,
+            run_replay_dataset_isolated,
+        )
+        from briefdesk.plugins.benchmark.schema import (
+            load_replay_dataset_file,
+            parse_replay_cases,
+        )
 
+        if args.dry_run:
+            try:
+                files = _resolve_replay_files(args.replay)
+                total_cases = 0
+                total_msgs = 0
+                total_expected = 0
+                source_counts: dict[str, int] = {}
+                for ds_file in files:
+                    ds = load_replay_dataset_file(ds_file)
+                    parsed = parse_replay_cases(ds)
+                    total_cases += len(parsed)
+                    for case in parsed:
+                        total_msgs += len(case.messages)
+                        total_expected += len(case.expected_cards)
+                        sk = str(getattr(case, "source_kind", "unknown") or "unknown")
+                        source_counts[sk] = source_counts.get(sk, 0) + 1
+            except (DatasetError, FileNotFoundError, json.JSONDecodeError) as e:
+                print(f"错误: {e}", file=sys.stderr)
+                return 1
+            src_desc = ", ".join(
+                f"{k}={source_counts[k]}" for k in sorted(source_counts)
+            ) or "无"
+            print("== replay（dry-run 校验）==")
+            print(
+                f"  文件 {len(files)} 个，用例 {total_cases} 条，"
+                f"消息 {total_msgs} 条，期望卡 {total_expected} 张，"
+                f"source_kind: {src_desc}"
+            )
+            return 0
         try:
             out_dir = Path(args.out) if args.out else paths.benchmark_reports_dir()
             payload = run_replay_dataset_isolated(
                 args.replay,
                 ai_provider=args.ai_provider,
-                out_dir=None if args.dry_run else out_dir,
+                out_dir=out_dir,
             )
         except (DatasetError, FileNotFoundError, json.JSONDecodeError, RuntimeError) as e:
             print(f"错误: {e}", file=sys.stderr)

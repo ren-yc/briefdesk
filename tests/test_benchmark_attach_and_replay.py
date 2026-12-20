@@ -510,3 +510,228 @@ class TestReplayIsolationAndPipeline:
         )
         with pytest.raises(DatasetError):
             canonical_case_digest("unknown_feature", raw_case)
+
+    def test_replay_worker_rejects_unowned_or_external_db_and_forged_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from briefdesk.plugins.benchmark import replay as replay_mod
+
+        ds = tmp_path / "replay.json"
+        ds.write_text(json.dumps({"feature": "replay", "cases": []}), encoding="utf-8")
+        out_json = tmp_path / "out.json"
+        called: list[str] = []
+
+        async def _fake_run(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            called.append("ran")
+            return {}
+
+        monkeypatch.setattr(replay_mod, "run_replay_dataset_in_process", _fake_run)
+        monkeypatch.delenv("BRIEFDESK_REPLAY_ROOT", raising=False)
+        monkeypatch.delenv("BRIEFDESK_REPLAY_TOKEN", raising=False)
+
+        # 1) 无授权上下文直接调 worker → 拒绝
+        rc1 = replay_mod.main(
+            ["--dataset", str(ds), "--db", str(tmp_path / "ext.sqlite"), "--out-json", str(out_json)]
+        )
+        assert rc1 == 2
+        assert called == []
+
+        # 2) 伪造环境变量但令牌不匹配 → 拒绝
+        owned = tmp_path / "owned"
+        owned.mkdir()
+        (owned / ".replay_owned").write_text("real-token", encoding="utf-8")
+        monkeypatch.setenv("BRIEFDESK_REPLAY_ROOT", str(owned))
+        monkeypatch.setenv("BRIEFDESK_REPLAY_TOKEN", "wrong-token")
+        rc2 = replay_mod.main(
+            ["--dataset", str(ds), "--db", str(owned / "replay.sqlite"), "--out-json", str(out_json)]
+        )
+        assert rc2 == 2
+        assert called == []
+
+        # 3) 合法令牌但 --db 指向根目录之外（即使 DB_PATH 与 --db 相同）→ 拒绝
+        monkeypatch.setenv("BRIEFDESK_REPLAY_TOKEN", "real-token")
+        ext_db = tmp_path / "prod.sqlite"
+        monkeypatch.setenv("DB_PATH", str(ext_db))
+        rc3 = replay_mod.main(
+            ["--dataset", str(ds), "--db", str(ext_db), "--out-json", str(out_json)]
+        )
+        assert rc3 == 2
+        assert called == []
+
+    async def test_replay_clear_tables_propagates_sql_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from briefdesk.plugins.benchmark import replay as replay_mod
+
+        class _BrokenDb:
+            async def execute(self, sql: str) -> Any:
+                raise sqlite3.OperationalError(f"database is locked: {sql}")
+
+        async def _fake_get_db() -> Any:
+            return _BrokenDb()
+
+        monkeypatch.setattr(replay_mod, "get_db", _fake_get_db)
+        with pytest.raises(sqlite3.OperationalError):
+            await replay_mod._clear_replay_tables()
+
+    def test_replay_cli_dry_run_validates_without_running_worker_or_ai(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from briefdesk.plugins.benchmark import replay as replay_mod
+
+        replay_file = tmp_path / "replay.json"
+        replay_file.write_text(
+            json.dumps(
+                {
+                    "feature": "replay",
+                    "cases": [
+                        {
+                            "id": "rp-dry-1",
+                            "origin": "cards",
+                            "source_kind": "real",
+                            "messages": [
+                                {
+                                    "msg_id": "m1",
+                                    "content": "周五讲座",
+                                    "sender_id": "u1",
+                                    "sender_name": "甲",
+                                    "session_id": "s1",
+                                    "group_name": "群1",
+                                    "timestamp": 1770000100,
+                                    "source": "weflow",
+                                }
+                            ],
+                            "expected_cards": [],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        called: list[str] = []
+
+        def _forbidden_run(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            called.append("should-not-run")
+            return {}
+
+        monkeypatch.setattr(replay_mod, "run_replay_dataset_isolated", _forbidden_run)
+        rc = bench_cli.main(["--replay", str(replay_file), "--dry-run"])
+        assert rc == 0
+        assert called == []
+        out = capsys.readouterr().out
+        assert "dry-run" in out
+        assert "real=1" in out
+
+    def test_attach_layer1_retrieval_independent_of_layer2_judge_unknown(self) -> None:
+        from briefdesk.plugins.benchmark.metrics import AttachCaseEval, aggregate_attach
+
+        summary = aggregate_attach(
+            [
+                AttachCaseEval(
+                    case_id="a1",
+                    predicted=True,
+                    expected=True,
+                    retrieval_positive_tested=True,
+                    retrieval_positive_hit=True,
+                    retrieval_decision_tested=True,
+                    retrieval_decision_hit=True,
+                ),
+                AttachCaseEval(
+                    case_id="a2",
+                    predicted=False,
+                    expected=True,
+                    retrieval_positive_tested=True,
+                    retrieval_positive_hit=False,
+                    retrieval_decision_tested=True,
+                    retrieval_decision_hit=False,
+                    error="附着判官失败（未知判定结论）",
+                ),
+            ]
+        )
+        assert summary["error_cases"] == 1
+        assert summary["retrieval_positive_tested"] == 2
+        assert summary["retrieval_positive_hits"] == 1
+        assert summary["retrieval_positive_recall"] == pytest.approx(0.5)
+        assert summary["retrieval_decision_tested"] == 2
+        assert summary["retrieval_decision_hits"] == 1
+        assert summary["retrieval_decision_accuracy"] == pytest.approx(0.5)
+
+    def test_attach_retrieval_ignores_future_card_time_bonus(self) -> None:
+        from briefdesk.plugins.benchmark.schema import MessageIn
+
+        cand = MessageIn(
+            msg_id="c1",
+            content="补充说明",
+            sender_id="u1",
+            sender_name="甲",
+            session_id="s1",
+            timestamp=1770000100,
+            source="weflow",
+        )
+        past_card = MessageIn(
+            msg_id="h-past",
+            title="讲座通知",
+            content="本周讲座",
+            sender_id="u1",
+            sender_name="甲",
+            session_id="s1",
+            timestamp=1770000000,
+            source="weflow",
+        )
+        future_card = MessageIn(
+            msg_id="h-future",
+            title="讲座通知",
+            content="本周讲座",
+            sender_id="u1",
+            sender_name="甲",
+            session_id="s1",
+            timestamp=1770000110,
+            source="weflow",
+        )
+        retrieved = bench_engine._retrieve_attach_candidates(cand, [future_card, past_card], top_k=2)
+        assert retrieved == [("weflow", "h-past")]
+
+    async def test_merge_partial_explicit_meta_falls_back_independently(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from briefdesk.plugins.benchmark.schema import MergeCase
+
+        seen: list[tuple[bool | None, int | None]] = []
+
+        async def _fake_judge_merge(
+            *_args: Any,
+            same_sender: bool | None = None,
+            delta_seconds: int | None = None,
+            **_kwargs: Any,
+        ) -> bool:
+            seen.append((same_sender, delta_seconds))
+            return True
+
+        monkeypatch.setattr(bench_engine, "judge_merge", _fake_judge_merge)
+        case = MergeCase.model_validate(
+            {
+                "id": "mg-partial-1",
+                "head": {
+                    "msg_id": "h1",
+                    "content": "团购第一条",
+                    "sender_id": "u1",
+                    "sender_name": "甲",
+                    "session_id": "s1",
+                    "timestamp": 1770000000,
+                },
+                "tail": {
+                    "msg_id": "t1",
+                    "content": "团购第二条",
+                    "sender_id": "u1",
+                    "sender_name": "甲",
+                    "session_id": "s1",
+                    "timestamp": 1770000050,
+                },
+                "delta_seconds": 120,
+                "expected": {"merge": True},
+            }
+        )
+        ev = await bench_engine._run_merge(case)
+        assert ev.error is None
+        assert seen == [(True, 120)]

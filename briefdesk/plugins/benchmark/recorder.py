@@ -5,7 +5,7 @@
 看到"去重漏判"的共存对、merge=true 只能看到"未合并"的共存对——真实的
 正向判定（判重命中、合并命中）永远观察不到。
 
-本模块随 benchmark 插件注册为**阶段插件**（slot=post_insert，priority=1），
+本模块随 benchmark 插件注册为**阶段插件**（slot=post_insert，priority=100，附锁外 after_run），
 在真实管道处理时点采集 dedup/merge 阶段写入 BatchContext 的判定观察记录
 （briefdesk.types 的 DedupCheck/MergeCheck），累积在内存（记录开关默认关闭，
 经 /api/benchmark/record 打开），导出时逐功能合并写入

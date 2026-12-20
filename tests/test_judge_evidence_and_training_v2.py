@@ -1310,3 +1310,404 @@ class TestTrainingExportV2AndAntiLeakage:
         text = (out_j / "judge_training.jsonl").read_text(encoding="utf-8")
         assert "[TOKEN]" in text
         assert token[:10] not in text
+
+    async def test_burst_observation_all_members_scrub_tail_nickname_and_cross_midnight_day_buckets(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from scripts.export_training_common import TrainingSanitizer
+
+        monkeypatch.setattr(paths, "user_data_dir", lambda: tmp_path / "user-data")
+        db_path = tmp_path / "obs_burst.sqlite"
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            """
+            CREATE TABLE raw_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT, msg_id TEXT, session_id TEXT, group_name TEXT,
+                sender_id TEXT, sender_name TEXT, content TEXT, timestamp INTEGER
+            );
+            CREATE TABLE burst_members (
+                item_id TEXT, source TEXT, msg_id TEXT, member_idx INTEGER, burst_id TEXT
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO raw_messages (source, msg_id, session_id, group_name, sender_id, sender_name, content, timestamp) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("weflow", "m1", "room-midnight", "测试群", "u1", "虚构甲名", "第一段通知", 86399),
+        )
+        conn.execute(
+            "INSERT INTO raw_messages (source, msg_id, session_id, group_name, sender_id, sender_name, content, timestamp) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("weflow", "m2", "room-midnight", "测试群", "u1", "虚构乙名", "请找@虚构乙名核对材料", 86401),
+        )
+        conn.commit()
+        conn.close()
+
+        obs_dir = tmp_path / "obs"
+        obs_dir.mkdir()
+        (obs_dir / "classify_observations-20260410.jsonl").write_text(
+            json.dumps(
+                {
+                    "source": "weflow",
+                    "msg_id": "m1",
+                    "outcome": "include",
+                    "category": "活动通知",
+                    "key": "核对材料",
+                    "quote": "请找@虚构乙名核对材料",
+                    "case_id": bench_store.stable_case_id("classify", ["m1"]),
+                    "batch_fingerprint": "a1b2c3d4e5f60718",
+                    "burst_msg_ids": ["m1", "m2"],
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        sanitizer = TrainingSanitizer(registry_dir=tmp_path / "reg", pseudonymize_names=True)
+        obs_list, _files, _obs_skip = filter_export.load_observations([obs_dir])
+        skipped: dict[str, int] = {}
+        reader = filter_export.RawMessageReader(db_path)
+        try:
+            records, _trusted, _ids = await filter_export.build_observation_records(
+                obs_list, reader, sanitizer, skipped
+            )
+        finally:
+            reader.close()
+        assert len(records) == 1
+        rec = records[0]
+        assert "虚构乙名" not in rec["input"]["content"]
+        assert "虚构乙名" not in rec["label"]["quote"]
+        day1 = compute_session_cluster("weflow", "room-midnight", 86399)
+        day2 = compute_session_cluster("weflow", "room-midnight", 86401)
+        assert day1 != day2
+        assert day1 in rec["provenance"]["session_clusters"]
+        assert day2 in rec["provenance"]["session_clusters"]
+
+    async def test_observation_empty_main_session_with_context_fails_closed(
+        self, tmp_path: Path
+    ) -> None:
+        from scripts.export_training_common import TrainingSanitizer
+
+        db_path = tmp_path / "obs_empty_sid.sqlite"
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            """
+            CREATE TABLE raw_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source TEXT, msg_id TEXT, session_id TEXT, group_name TEXT,
+                sender_id TEXT, sender_name TEXT, content TEXT, timestamp INTEGER
+            );
+            CREATE TABLE burst_members (
+                item_id TEXT, source TEXT, msg_id TEXT, member_idx INTEGER, burst_id TEXT
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO raw_messages (source, msg_id, session_id, group_name, sender_id, sender_name, content, timestamp) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("weflow", "m1", "", "群A", "u1", "甲", "明晚截止", 1770000100),
+        )
+        conn.execute(
+            "INSERT INTO raw_messages (source, msg_id, session_id, group_name, sender_id, sender_name, content, timestamp) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("weflow", "c1", "another-room", "群B", "u2", "乙", "无关上下文", 1770000050),
+        )
+        conn.commit()
+        conn.close()
+
+        obs_dir = tmp_path / "obs"
+        obs_dir.mkdir()
+        (obs_dir / "classify_observations-20260410.jsonl").write_text(
+            json.dumps(
+                {
+                    "source": "weflow",
+                    "msg_id": "m1",
+                    "outcome": "include",
+                    "category": "活动通知",
+                    "key": "明晚截止",
+                    "quote": "明晚截止",
+                    "case_id": bench_store.stable_case_id("classify", ["m1"]),
+                    "batch_fingerprint": "a1b2c3d4e5f60718",
+                    "context_msg_ids": ["c1"],
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        sanitizer = TrainingSanitizer(registry_dir=tmp_path / "reg", pseudonymize_names=True)
+        obs_list, _files, _obs_skip = filter_export.load_observations([obs_dir])
+        skipped: dict[str, int] = {}
+        reader = filter_export.RawMessageReader(db_path)
+        try:
+            records, _trusted, _ids = await filter_export.build_observation_records(
+                obs_list, reader, sanitizer, skipped
+            )
+        finally:
+            reader.close()
+        assert records == []
+        assert skipped.get("invalid_context_members", 0) == 1
+
+    def test_single_pass_scrub_safe_case_id_replay_skip_and_incomplete_evidence(
+        self, tmp_path: Path
+    ) -> None:
+        from briefdesk.plugins.benchmark.schema import extract_case_evidence
+        from scripts.export_training_common import (
+            CaseSanitizeContext,
+            load_cases,
+            manual_case_id_is_safe,
+            scrub_text_with_context,
+        )
+
+        # 1) 单遍替换不破坏 [TOKEN]/[PERSON]，不触发链式二次替换
+        ctx = CaseSanitizeContext(
+            text_replacements=(("TOKEN", "别名甲"), ("别名甲", "误替换乙"))
+        )
+        secret = "ghp_" + "A" * 24
+        out = scrub_text_with_context(f"密钥 {secret} 联系 TOKEN 同学", ctx)
+        assert "[TOKEN]" in out
+        assert "别名甲" in out
+        assert "误替换乙" not in out
+
+        # 2) manual_case_id_is_safe 拒绝密钥前缀与高熵随机串
+        assert manual_case_id_is_safe("manual_classify_01") is True
+        assert manual_case_id_is_safe("AKIA" + "0" * 16) is False
+        assert manual_case_id_is_safe("ghp_" + "A" * 24) is False
+        assert manual_case_id_is_safe("sk-live1234567890") is False
+        assert manual_case_id_is_safe("aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zC9fG2") is False
+
+        # 3) load_cases 跳过 replay.candidates.json 不误报 bad_files
+        cdir = tmp_path / "cases"
+        cdir.mkdir()
+        (cdir / "replay.candidates.json").write_text(
+            json.dumps({"feature": "replay", "cases": []}), encoding="utf-8"
+        )
+        lib = load_cases([cdir], features=("classify",))
+        assert lib.bad_files == 0
+
+        # 4) 主消息缺 session_id、context 有 session_id → incomplete_evidence=True
+        ev = extract_case_evidence(
+            "classify",
+            {
+                "id": "c-missing-main-sid",
+                "messages": [{"msg_id": "m1", "content": "正文", "session_id": ""}],
+                "context": [{"msg_id": "ctx1", "content": "上文", "session_id": "s1"}],
+                "expected": [],
+            },
+        )
+        assert ev.incomplete_evidence is True
+
+    def test_eval_denominators_blocks_audit_rollback_and_corrupted_jsonl(
+        self, tmp_path: Path
+    ) -> None:
+        from briefdesk.plugins.benchmark.schema import canonical_case_digest
+
+        old_case = {
+            "id": "att-rb-1",
+            "origin": "manual",
+            "source_kind": "real",
+            "head": {"msg_id": "h1", "content": "头", "session_id": "s1", "timestamp": 1770000000},
+            "candidate": {"msg_id": "c1", "content": "补", "session_id": "s1", "timestamp": 1770000050},
+            "expected": {"attach": False},
+        }
+        new_case = {**old_case, "expected": {"attach": True}}
+        d_old = canonical_case_digest("attach", old_case)
+        d_new = canonical_case_digest("attach", new_case)
+        assert d_old != d_new
+
+        audit_log = tmp_path / "annotations.log"
+        audit_log.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "digest_version": 2,
+                            "features": ["attach"],
+                            "case_features": {"att-rb-1": "attach"},
+                            "content_digests": {"att-rb-1": d_old},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "digest_version": 2,
+                            "features": ["attach"],
+                            "case_features": {"att-rb-1": "attach"},
+                            "content_digests": {"att-rb-1": d_new},
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        kept_old, stats_old = eval_denom.acceptance_denominator_detailed(
+            [{**old_case, "feature": "attach"}],
+            audit_paths=[audit_log],
+            verify_audit=True,
+        )
+        assert kept_old == []
+        assert stats_old["audit_digest_mismatch"] == 1
+        kept_new, stats_new = eval_denom.acceptance_denominator_detailed(
+            [{**new_case, "feature": "attach"}],
+            audit_paths=[audit_log],
+            verify_audit=True,
+        )
+        assert len(kept_new) == 1
+        assert stats_new["audit_digest_mismatch"] == 0
+
+        bad_jsonl = tmp_path / "corrupt.jsonl"
+        bad_jsonl.write_text("{not valid json\n", encoding="utf-8")
+        with pytest.raises(ValueError):
+            eval_denom.load_training_jsonl(bad_jsonl)
+        cases_dir = tmp_path / "mcases"
+        cases_dir.mkdir()
+        (cases_dir / "attach.json").write_text(
+            json.dumps({"feature": "attach", "cases": [new_case]}), encoding="utf-8"
+        )
+        assert (
+            eval_denom.main(
+                [
+                    "--cases-dir",
+                    str(cases_dir),
+                    "--training-jsonl",
+                    str(bad_jsonl),
+                ]
+            )
+            == 2
+        )
+
+    def test_mark_manual_replay_inventory_rejection_categories_and_edits(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(paths, "user_data_dir", lambda: tmp_path / "user-data")
+        replay_cand = tmp_path / "replay.candidates.json"
+        manual_dir = tmp_path / "user-data" / "benchmark" / "manual-cases"
+        custom_cats = [{"name": "教务通知", "prompt": "课程与考试通知"}]
+        replay_cand.write_text(
+            json.dumps(
+                {
+                    "feature": "replay",
+                    "categories": custom_cats,
+                    "cases": [
+                        {
+                            "id": "rp-cat-1",
+                            "origin": "cards",
+                            "source_kind": "real",
+                            "messages": [
+                                {
+                                    "msg_id": "m1",
+                                    "content": "周五考试通知",
+                                    "sender_id": "u1",
+                                    "sender_name": "教务",
+                                    "session_id": "s1",
+                                    "group_name": "通知群",
+                                    "timestamp": 1770000100,
+                                    "source": "weflow",
+                                }
+                            ],
+                            "expected_cards": [],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        # 1) --replay-candidates 默认只读盘点不抛 KeyError
+        assert (
+            manual_tool.main(
+                ["--replay-candidates", str(replay_cand), "--manual-dir", str(manual_dir)]
+            )
+            == 0
+        )
+        # 2) 交互拒绝 replay 后，--list-rejections 不锁死且记录真实候选文件名
+        answers_rej = iter(["n", "61", "回放样本噪声", "q"])
+        monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers_rej))
+        assert (
+            manual_tool.main(
+                [
+                    "--replay-candidates",
+                    str(replay_cand),
+                    "--manual-dir",
+                    str(manual_dir),
+                    "--interactive",
+                ]
+            )
+            == 0
+        )
+        rejs = manual_tool.load_rejections(manual_dir)
+        assert len(rejs) == 1
+        assert rejs[0]["feature"] == "replay"
+        assert rejs[0]["source"] == "replay.candidates.json"
+        assert manual_tool.main(["--list-rejections", "--manual-dir", str(manual_dir)]) == 0
+
+        # 3) 批准 replay 保留自定义 categories
+        ids_file = tmp_path / "ids.txt"
+        ids_file.write_text("rp-cat-1\n", encoding="utf-8")
+        assert (
+            manual_tool.main(
+                [
+                    "--replay-candidates",
+                    str(replay_cand),
+                    "--manual-dir",
+                    str(manual_dir),
+                    "--approve",
+                    str(ids_file),
+                ]
+            )
+            == 0
+        )
+        saved_replay = json.loads((manual_dir / "replay.json").read_text(encoding="utf-8"))
+        assert saved_replay.get("categories") == custom_cats
+
+        # 4) 交互编辑覆盖 classify 删除指定项/times、title 精确标题、attach 单元素池换头
+        cls_case = {
+            "id": "cls-ed-1",
+            "origin": "cards",
+            "source_kind": "real",
+            "messages": [{"msg_id": "m1", "content": "活动通知"}, {"msg_id": "m2", "content": "闲聊"}],
+            "expected": [{"index": 0, "category": "活动通知"}, {"index": 1, "category": "交易"}],
+        }
+        ans_del = iter(["", "d", "1", ""])
+        monkeypatch.setattr("builtins.input", lambda _p="": next(ans_del))
+        edited_cls = manual_tool._prompt_edit_case("classify", cls_case)
+        assert edited_cls is not None
+        assert [e["index"] for e in edited_cls["expected"]] == [0]
+
+        ans_add_times = iter(["", "a", "0", "活动通知", "", "", "", "start=2026-04-15", ""])
+        monkeypatch.setattr("builtins.input", lambda _p="": next(ans_add_times))
+        edited_cls2 = manual_tool._prompt_edit_case("classify", edited_cls)
+        assert edited_cls2 is not None
+        assert edited_cls2["expected"][0]["times"] == [{"type": "start", "time": "2026-04-15"}]
+
+        title_case = {
+            "id": "ttl-ed-1",
+            "origin": "cards",
+            "source_kind": "real",
+            "message": {"msg_id": "m1", "content": "正文"},
+            "expected": {"title": "旧标题", "keywords": ["旧"]},
+        }
+        ans_title = iter(["新精确标题", "新词", ""])
+        monkeypatch.setattr("builtins.input", lambda _p="": next(ans_title))
+        edited_title = manual_tool._prompt_edit_case("title", title_case)
+        assert edited_title is not None
+        assert edited_title["expected"]["title"] == "新精确标题"
+        assert edited_title["expected"]["keywords"] == ["新词"]
+
+        att_case = {
+            "id": bench_store.stable_case_id("attach", ["h_old", "c1"]),
+            "origin": "cards",
+            "source_kind": "real",
+            "head": {"msg_id": "h_old", "content": "旧头卡"},
+            "candidate": {"msg_id": "c1", "content": "补充"},
+            "candidate_pool": [{"msg_id": "h_pool_only", "content": "池中唯一真头卡"}],
+            "expected": {"attach": False},
+        }
+        ans_att = iter(["0", "y", "", "", ""])
+        monkeypatch.setattr("builtins.input", lambda _p="": next(ans_att))
+        edited_att = manual_tool._prompt_edit_case("attach", att_case)
+        assert edited_att is not None
+        assert edited_att["head"]["msg_id"] == "h_pool_only"
+        assert edited_att["id"] == bench_store.stable_case_id("attach", ["h_pool_only", "c1"])
+        assert att_case["id"] in edited_att["parent_case_ids"]

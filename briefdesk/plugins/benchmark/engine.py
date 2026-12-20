@@ -388,18 +388,20 @@ async def _run_merge(case: MergeCase) -> BinaryCaseEval:
                         expected=case.expected.merge,
                         skipped=True,
                     )
-    if case.same_sender is not None or case.delta_seconds is not None:
-        same_sender = case.same_sender
-        delta_seconds = case.delta_seconds
-    else:
-        same_sender, delta_seconds = compute_pair_meta(
-            case.head.sender_id,
-            case.head.sender_name,
-            case.head.timestamp,
-            case.tail.sender_id,
-            case.tail.sender_name,
-            case.tail.timestamp,
-        )
+    derived_same, derived_delta = compute_pair_meta(
+        case.head.sender_id,
+        case.head.sender_name,
+        case.head.timestamp,
+        case.tail.sender_id,
+        case.tail.sender_name,
+        case.tail.timestamp,
+    )
+    same_sender = (
+        case.same_sender if case.same_sender is not None else derived_same
+    )
+    delta_seconds = (
+        case.delta_seconds if case.delta_seconds is not None else derived_delta
+    )
     merged = await judge_merge(
         head_title,
         head_content,
@@ -483,7 +485,13 @@ def _retrieve_attach_candidates(
             candidate.sender_name,
             candidate.timestamp,
         )
-        if same_sender is True and (delta is None or delta <= 3600):
+        # 仅对不晚于 candidate 的历史头卡给予时间邻近加分，避免未来时间戳卡片错获高分
+        is_future_card = (
+            card.timestamp > 0
+            and candidate.timestamp > 0
+            and card.timestamp > candidate.timestamp
+        )
+        if not is_future_card and same_sender is True and (delta is None or delta <= 3600):
             decay = 1.0 if delta is None else max(0.1, 1.0 - delta / 3600.0)
             score += 2.0 * decay
         card_title, card_content = card_fields(card)

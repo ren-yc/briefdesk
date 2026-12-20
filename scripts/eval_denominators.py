@@ -172,6 +172,9 @@ def load_audit_digests(
             text = resolved.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
+        # 同一份审计日志内按行序以最后一次 digest_version>=2 审批覆盖旧摘要，
+        # 防止已修正的黄金用例被回滚/篡改回废弃旧版仍通过校验；跨多份日志取并集。
+        latest_in_file: dict[tuple[str, str], str] = {}
         for line in text.split("\n"):
             stripped = line.strip()
             if not stripped:
@@ -207,7 +210,9 @@ def load_audit_digests(
                     else fallback_feat
                 )
                 if isinstance(feat, str) and feat:
-                    digests.setdefault((feat, cid), set()).add(digest)
+                    latest_in_file[(feat, cid)] = digest
+        for key, digest in latest_in_file.items():
+            digests.setdefault(key, set()).add(digest)
     return digests, legacy_rows
 
 
@@ -411,19 +416,25 @@ def load_training_manifest(path: Path) -> TrainingEvidence:
 def load_training_jsonl(path: Path) -> TrainingEvidence:
     """从训练导出 JSONL 读取每条记录 `provenance` 的全维度防泄漏证据。"""
     ev = TrainingEvidence()
-    for line in path.read_text(encoding="utf-8").split("\n"):
+    for lineno, line in enumerate(
+        path.read_text(encoding="utf-8").split("\n"), start=1
+    ):
         stripped = line.strip()
         if not stripped:
             continue
         try:
             record = json.loads(stripped)
-        except json.JSONDecodeError:
-            continue
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"训练 JSONL 第 {lineno} 行不是合法 JSON：{path}（{exc}）"
+            ) from exc
         if not isinstance(record, dict):
-            continue
+            raise TypeError(f"训练 JSONL 第 {lineno} 行不是 JSON 对象：{path}")
         prov = record.get("provenance")
         if not isinstance(prov, dict):
-            continue
+            raise TypeError(
+                f"训练 JSONL 第 {lineno} 行缺少合法 provenance 对象：{path}"
+            )
         cid = prov.get("case_id")
         if isinstance(cid, str) and cid.strip():
             ev.case_ids.add(cid.strip())
@@ -623,7 +634,7 @@ def main(argv: list[str] | None = None) -> int:
     for j_path in args.training_jsonl or ():
         try:
             training.merge(load_training_jsonl(Path(j_path)))
-        except (OSError, UnicodeDecodeError) as e:
+        except (OSError, UnicodeDecodeError, TypeError, ValueError, json.JSONDecodeError) as e:
             print(f"训练 JSONL 不可读：{j_path}（{e}）")
             return 2
 

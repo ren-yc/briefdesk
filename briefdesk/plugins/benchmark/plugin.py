@@ -1,7 +1,7 @@
 """基准测试插件（WebPlugin + StagePlugin 双能力）— 路由 + 前端 + 处理时点记录。
 
 - Web 插件：/api/benchmark/* 路由 + 前端（ui/）+ CLI 入口；
-- 阶段插件（slot=post_insert，priority=1，在合并阶段之后、锁内运行）：
+- 阶段插件（slot=post_insert，priority=100，在合并阶段之后、锁内运行；另含锁外 after_run 采集 attach_checks）：
   管道处理期间经 recorder 采集 dedup/merge 阶段写入 BatchContext 的判定
   观察记录（真实处理时点的事实，含判重/合并命中的正向用例——网页按卡片
   最终状态导出观察不到命中），累积内存（记录开关默认关闭，经
