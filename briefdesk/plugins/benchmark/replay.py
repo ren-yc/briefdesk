@@ -53,6 +53,7 @@ from briefdesk.plugins.benchmark.schema import (
     load_replay_dataset_file,
     parse_replay_cases,
 )
+from briefdesk.plugins.benchmark.supervisor import _child_env
 from briefdesk.sources_base import ConnectionStatus, SourceClient
 from briefdesk.types import InternalMessage
 
@@ -420,7 +421,9 @@ def run_replay_dataset_isolated(
         owned_token = uuid.uuid4().hex
         (tmp_path / ".replay_owned").write_text(owned_token, encoding="utf-8")
 
-        env = os.environ.copy()
+        # 与 supervisor._child_env() 同口径透传父进程当前生效的非密钥 AI/角色/阈值配置，
+        # 同时把数据/缓存/暂存设置文件全部指向隔离临时目录，防止设置页配置丢失或触碰真实目录。
+        env = _child_env()
         env.pop("DB_PATH", None)
         env["BRIEFDESK_DATA_DIR"] = str(isolated_data)
         env["BRIEFDESK_CACHE_DIR"] = str(isolated_cache)
@@ -514,7 +517,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-json", required=True, help="结果 JSON 写出路径")
     args = parser.parse_args(argv)
 
-    target_db = Path(args.db).resolve()
+    raw_db_path = Path(args.db)
+    if raw_db_path.is_symlink():
+        print(
+            f"错误: --db ({raw_db_path}) 不得为符号链接，拒绝访问数据库",
+            file=sys.stderr,
+        )
+        return 2
+    target_db = raw_db_path.resolve()
     raw_root = os.environ.get("BRIEFDESK_REPLAY_ROOT", "").strip()
     token = os.environ.get("BRIEFDESK_REPLAY_TOKEN", "").strip()
     if not raw_root or not token:
@@ -556,6 +566,31 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    # 文件实体级防撞：Path.resolve() 无法识别硬链接，须校验 st_nlink 与 samefile，
+    # 防止在授权根目录内通过硬链接别名指向生产库并执行清表。
+    if target_db.exists():
+        try:
+            st = os.stat(target_db)
+            if st.st_nlink > 1:
+                print(
+                    f"错误: --db ({target_db}) 存在多个硬链接（st_nlink={st.st_nlink}），"
+                    "拒绝访问非独占临时库",
+                    file=sys.stderr,
+                )
+                return 2
+            for protected in protected_dbs:
+                if protected.exists() and os.path.samefile(target_db, protected):
+                    print(
+                        f"错误: --db ({target_db}) 与生产库 ({protected}) 为同一文件实体",
+                        file=sys.stderr,
+                    )
+                    return 2
+        except OSError as exc:
+            print(
+                f"错误: 无法核验 --db ({target_db}) 文件实体安全性：{exc}",
+                file=sys.stderr,
+            )
+            return 2
 
     config.db_path = str(target_db)
 

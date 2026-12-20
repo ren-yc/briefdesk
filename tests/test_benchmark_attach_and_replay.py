@@ -514,6 +514,8 @@ class TestReplayIsolationAndPipeline:
     def test_replay_worker_rejects_unowned_or_external_db_and_forged_env(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        import os
+
         from briefdesk.plugins.benchmark import replay as replay_mod
 
         ds = tmp_path / "replay.json"
@@ -557,6 +559,55 @@ class TestReplayIsolationAndPipeline:
         )
         assert rc3 == 2
         assert called == []
+
+        # 4) 授权根目录内通过硬链接别名指向生产库 → 文件实体校验拒绝
+        prod_db = tmp_path / "production.sqlite"
+        prod_db.write_bytes(b"prod-sentinel")
+        hardlink_db = owned / "replay.sqlite"
+        os.link(prod_db, hardlink_db)
+        assert os.path.samefile(prod_db, hardlink_db)
+        monkeypatch.setattr(replay_mod.config, "db_path", str(prod_db))
+        monkeypatch.setattr(replay_mod.paths, "database_path", lambda: prod_db)
+        rc4 = replay_mod.main(
+            ["--dataset", str(ds), "--db", str(hardlink_db), "--out-json", str(out_json)]
+        )
+        assert rc4 == 2
+        assert called == []
+        assert prod_db.read_bytes() == b"prod-sentinel"
+
+    def test_replay_isolated_passes_parent_ai_config_while_isolating_dirs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import subprocess
+
+        from briefdesk.plugins.benchmark import replay as replay_mod
+        from briefdesk.plugins.benchmark import supervisor as bench_sup
+
+        ds = tmp_path / "replay.json"
+        ds.write_text(json.dumps({"feature": "replay", "cases": []}), encoding="utf-8")
+        captured_env: dict[str, str] = {}
+
+        def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            captured_env.update(kwargs.get("env") or {})
+            out_idx = cmd.index("--out-json") + 1
+            Path(cmd[out_idx]).write_text(
+                json.dumps({"cases": []}), encoding="utf-8"
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(bench_sup.config, "ai_model", "custom-eval-model")
+        monkeypatch.setattr(bench_sup.config, "ai_api_base", "http://127.0.0.1:11434/v1")
+        monkeypatch.setattr(replay_mod.subprocess, "run", _fake_run)
+
+        replay_mod.run_replay_dataset_isolated(ds, ai_provider="stub")
+        assert captured_env["AI_MODEL"] == "custom-eval-model"
+        assert captured_env["AI_API_BASE"] == "http://127.0.0.1:11434/v1"
+        assert captured_env["AI_PSEUDONYMIZE_NAMES"] == "off"
+        assert "DB_PATH" not in captured_env
+        assert captured_env["BRIEFDESK_CACHE_DIR"].startswith(captured_env["BRIEFDESK_REPLAY_ROOT"])
+        assert captured_env["BRIEFDESK_SETTINGS_FILE"].startswith(
+            captured_env["BRIEFDESK_REPLAY_ROOT"]
+        )
 
     async def test_replay_clear_tables_propagates_sql_error(
         self, monkeypatch: pytest.MonkeyPatch

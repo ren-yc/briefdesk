@@ -115,13 +115,27 @@ _EXTRA_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("aws-access-key", re.compile(r"(?<![A-Za-z0-9])(AKIA[0-9A-Z]{16})(?![A-Za-z0-9])")),
     ("github-token", re.compile(r"(?<![A-Za-z0-9])(ghp_[A-Za-z0-9]{20,})")),
     ("slack-token", re.compile(r"(?<![A-Za-z0-9])(xox[baprs]-[A-Za-z0-9-]{10,})")),
+    ("openai-style-key", re.compile(r"(?<![A-Za-z0-9])(sk-[A-Za-z0-9_-]{16,})")),
+    (
+        "jwt-token",
+        re.compile(
+            r"(?<![A-Za-z0-9])(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+)"
+        ),
+    ),
 )
 
 # 已知密钥前缀：自检的兜底形态。完整 token 可能被掩码切断成
 # `ghp_abc[PHONE]def`，此时上面的整 token 正则与高熵规则都匹配不到；只要最终
 # 记录里还出现这些前缀，就说明有残片漏出（前缀本身也是线索），按命中中止。
-_TOKEN_PREFIX_RE = re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ghp_|xox[baprs]-)")
-_SK_SECRET_RE = re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}")
+_TOKEN_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:AKIA|ghp_|xox[baprs]-|sk-(?=[^\s]{12,})|eyJ[A-Za-z0-9_-]*\[)"
+)
+_SK_SECRET_RE = re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}")
+_PLACEHOLDER_SPLIT_RE = re.compile(
+    "("
+    + "|".join(re.escape(p) for p in sorted(MASK_PLACEHOLDERS, key=len, reverse=True))
+    + ")"
+)
 
 # 标识与指纹的严格形状闸门（**保留原值，不生成/转换任何新
 # 值**）。训练记录里的 provenance 必须与来源评测用例文件逐字节相同，这样
@@ -158,6 +172,21 @@ def derived_case_id_is_safe(value: object) -> bool:
     return _LONG_DIGIT_RUN_RE.search(value) is None
 
 
+def _manual_id_has_high_entropy(value: str) -> bool:
+    """手写 ID 高熵判定：仅拦截无分隔符超长随机串或单个 ≥24 字符高熵段。
+
+    自然英文短语型手写 ID（如 `classify-multi-sender-burst-case-01`）由短词以
+    `-`/`_`/`.` 连接而成，整串香农熵常在 3.8-4.2，直接对整串跑 `_is_high_entropy`
+    会误杀合法手写用例；按分隔符拆段后，只有嵌入长随机密钥/哈希的 ID 才会命中。
+    """
+    if not any(sep in value for sep in "-_."):
+        return _is_high_entropy(value)
+    for seg in re.split(r"[-_.]+", value):
+        if len(seg) >= 24 and _shannon_entropy(seg) >= _HIGH_ENTROPY_MIN_BITS:
+            return True
+    return False
+
+
 def manual_case_id_is_safe(value: object) -> bool:
     """手写数据集 id 闸门：字母开头、≤64 位标识符字符、无长数字段与密钥/高熵形态。"""
     if not isinstance(value, str):
@@ -173,7 +202,7 @@ def manual_case_id_is_safe(value: object) -> bool:
     for _name, pattern in _EXTRA_SECRET_PATTERNS:
         if pattern.search(value) is not None:
             return False
-    return not _is_high_entropy(value)
+    return not _manual_id_has_high_entropy(value)
 
 
 def evidence_key_is_safe(value: object) -> bool:
@@ -643,20 +672,16 @@ def scrub_text_with_context(
             if raw_name
         }
         if rep_map:
-            # 单遍正则：官方占位符先原样透传，避免 TOKEN/PERSON/GROUP 等显示名
-            # 破坏已生成的 [TOKEN]/[PERSON]/[GROUP]，也杜绝前次替换结果被二次误替。
-            tokens = sorted(
-                (*MASK_PLACEHOLDERS, *rep_map.keys()),
-                key=lambda s: (-len(s), s),
-            )
+            # 先按官方占位符切段、仅在非占位符段内跑单遍名称正则替换：
+            # 彻底杜绝形如 `[TOKEN]X` 的昵称吞掉官方占位符，也防止前次替换结果被二次误替。
+            tokens = sorted(rep_map.keys(), key=lambda s: (-len(s), s))
             pattern = re.compile("|".join(re.escape(tok) for tok in tokens))
-            value = pattern.sub(
-                lambda m: (
-                    m.group(0)
-                    if m.group(0) in MASK_PLACEHOLDERS
-                    else rep_map[m.group(0)]
-                ),
-                value,
+            parts = _PLACEHOLDER_SPLIT_RE.split(value)
+            value = "".join(
+                part
+                if part in MASK_PLACEHOLDERS
+                else pattern.sub(lambda m: rep_map[m.group(0)], part)
+                for part in parts
             )
     value = mask_content(value)
     return _HIGH_ENTROPY_CANDIDATE_RE.sub(_high_entropy_replace, value)

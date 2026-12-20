@@ -2142,9 +2142,11 @@ def _run_interactive(
             if feature in candidate_features
         }
         previous_rejections = load_rejections(manual_dir)
-        if "classify" in candidate_features:
-            existing_categories = read_manual_categories(manual_dir, "classify")
-            incoming_categories = _declared_categories(sources.get("classify"))
+        for cat_feat in ("classify", "replay"):
+            if cat_feat not in candidate_features:
+                continue
+            existing_categories = read_manual_categories(manual_dir, cat_feat)
+            incoming_categories = _declared_categories(sources.get(cat_feat))
             if (
                 incoming_categories is not None
                 and existing_categories is not None
@@ -2153,7 +2155,7 @@ def _run_interactive(
                 raise SafetyError(
                     "候选导出的类别配置与既有人工核对集不一致，拒绝合并"
                     "（请人工核对后统一类别配置，或先备份并删除旧核对集）："
-                    f"{manual_path(manual_dir, 'classify')}"
+                    f"{manual_path(manual_dir, cat_feat)}"
                 )
             categories = (
                 incoming_categories
@@ -2163,12 +2165,12 @@ def _run_interactive(
             if categories is not None:
                 _validate_dataset_payload(
                     {
-                        "feature": "classify",
+                        "feature": cat_feat,
                         "description": _MANUAL_DESCRIPTION,
                         "categories": categories,
                         "cases": [],
                     },
-                    manual_path(manual_dir, "classify"),
+                    manual_path(manual_dir, cat_feat),
                 )
     except SafetyError as e:
         print(f"错误：{e}", file=sys.stderr)

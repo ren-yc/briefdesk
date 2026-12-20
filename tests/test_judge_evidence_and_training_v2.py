@@ -1462,20 +1462,40 @@ class TestTrainingExportV2AndAntiLeakage:
 
         # 1) 单遍替换不破坏 [TOKEN]/[PERSON]，不触发链式二次替换
         ctx = CaseSanitizeContext(
-            text_replacements=(("TOKEN", "别名甲"), ("别名甲", "误替换乙"))
+            text_replacements=(
+                ("TOKEN", "别名甲"),
+                ("别名甲", "误替换乙"),
+                ("live", "路人甲"),
+                ("[TOKEN]X", "恶意昵称"),
+            )
         )
         secret = "ghp_" + "A" * 24
-        out = scrub_text_with_context(f"密钥 {secret} 联系 TOKEN 同学", ctx)
+        sk_secret = "sk-" + "live" + "1234567890abcdef"
+        out = scrub_text_with_context(
+            f"密钥 {secret} 与 {sk_secret}X 联系 TOKEN 同学", ctx
+        )
         assert "[TOKEN]" in out
+        assert "sk-" not in out
+        assert "路人甲" not in out
+        assert "恶意昵称" not in out
         assert "别名甲" in out
         assert "误替换乙" not in out
+        # _pii_kinds 拦截被切碎的 sk- 密钥残片
+        from scripts.export_training_common import _pii_kinds
 
-        # 2) manual_case_id_is_safe 拒绝密钥前缀与高熵随机串
+        assert "token-residue" in _pii_kinds("key is sk-路人甲1234567890abcdef")
+
+        # 2) manual_case_id_is_safe 放行合法英文长手写 ID，拒绝密钥前缀与高熵随机串
         assert manual_case_id_is_safe("manual_classify_01") is True
+        assert manual_case_id_is_safe("classify-multi-sender-burst-case-01") is True
+        assert manual_case_id_is_safe("attach_reply_quote_deadline_update_01") is True
+        assert manual_case_id_is_safe("merge.same.sender.followup.notice.01") is True
+        assert manual_case_id_is_safe("sk-class-01") is True
         assert manual_case_id_is_safe("AKIA" + "0" * 16) is False
         assert manual_case_id_is_safe("ghp_" + "A" * 24) is False
-        assert manual_case_id_is_safe("sk-live1234567890") is False
+        assert manual_case_id_is_safe("sk-" + "live" + "1234567890abcd") is False
         assert manual_case_id_is_safe("aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0zC9fG2") is False
+        assert manual_case_id_is_safe("prefix_aB3dE6gH9jK2mN5pQ8rS1tU4") is False
 
         # 3) load_cases 跳过 replay.candidates.json 不误报 bad_files
         cdir = tmp_path / "cases"
@@ -1560,6 +1580,45 @@ class TestTrainingExportV2AndAntiLeakage:
         bad_jsonl.write_text("{not valid json\n", encoding="utf-8")
         with pytest.raises(ValueError):
             eval_denom.load_training_jsonl(bad_jsonl)
+        # provenance 字段类型损坏（如 evidence_keys 为字符串、case_id/列表元素为数字）必须报错
+        bad_prov_jsonl = tmp_path / "bad_prov.jsonl"
+        bad_prov_jsonl.write_text(
+            json.dumps(
+                {
+                    "provenance": {
+                        "case_id": 123,
+                        "evidence_keys": "mid-abcdefabcdefabcd",
+                        "session_keys": [17],
+                        "session_clusters": [17],
+                    }
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(TypeError):
+            eval_denom.load_training_jsonl(bad_prov_jsonl)
+        # 审计日志含截断损坏行时整份拒绝采信，不静默回退旧版摘要
+        corrupt_audit = tmp_path / "corrupt_annotations.log"
+        corrupt_audit.write_text(
+            json.dumps(
+                {
+                    "digest_version": 2,
+                    "features": ["attach"],
+                    "case_features": {"att-rb-1": "attach"},
+                    "content_digests": {"att-rb-1": d_old},
+                }
+            )
+            + "\n{truncated-line\n",
+            encoding="utf-8",
+        )
+        kept_corrupt, stats_corrupt = eval_denom.acceptance_denominator_detailed(
+            [{**old_case, "feature": "attach"}],
+            audit_paths=[corrupt_audit],
+            verify_audit=True,
+        )
+        assert kept_corrupt == []
+        assert stats_corrupt["corrupted_audit_rows"] == 1
         cases_dir = tmp_path / "mcases"
         cases_dir.mkdir()
         (cases_dir / "attach.json").write_text(
@@ -1572,6 +1631,17 @@ class TestTrainingExportV2AndAntiLeakage:
                     str(cases_dir),
                     "--training-jsonl",
                     str(bad_jsonl),
+                ]
+            )
+            == 2
+        )
+        assert (
+            eval_denom.main(
+                [
+                    "--cases-dir",
+                    str(cases_dir),
+                    "--training-jsonl",
+                    str(bad_prov_jsonl),
                 ]
             )
             == 2

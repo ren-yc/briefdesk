@@ -154,14 +154,16 @@ def summarize(
 
 def load_audit_digests(
     audit_paths: list[Path],
-) -> tuple[dict[tuple[str, str], set[str]], int]:
-    """读取 annotations.log，返回 `({(feature, id): {final_digest}}, legacy_rows)`。
+) -> tuple[dict[tuple[str, str], set[str]], int, int]:
+    """读取 annotations.log，返回 `({(feature, id): {final_digest}}, legacy_rows, corrupted_rows)`。
 
     仅认可 `digest_version >= 2` 的最终落盘规范摘要行；旧版候选摘要行计数记入
-    `legacy_rows` 而不放行（要求重新人工核对）。
+    `legacy_rows` 而不放行（要求重新人工核对）。若某份审计日志存在截断/损坏行，
+    整份文件视为不可信（不回退到损坏行之前的旧摘要），计数记入 `corrupted_rows`。
     """
     digests: dict[tuple[str, str], set[str]] = {}
     legacy_rows = 0
+    corrupted_rows = 0
     seen_paths: set[Path] = set()
     for path in audit_paths:
         resolved = path.resolve()
@@ -171,10 +173,12 @@ def load_audit_digests(
         try:
             text = resolved.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
+            corrupted_rows += 1
             continue
         # 同一份审计日志内按行序以最后一次 digest_version>=2 审批覆盖旧摘要，
         # 防止已修正的黄金用例被回滚/篡改回废弃旧版仍通过校验；跨多份日志取并集。
         latest_in_file: dict[tuple[str, str], str] = {}
+        file_corrupted = False
         for line in text.split("\n"):
             stripped = line.strip()
             if not stripped:
@@ -182,8 +186,12 @@ def load_audit_digests(
             try:
                 entry = json.loads(stripped)
             except json.JSONDecodeError:
+                corrupted_rows += 1
+                file_corrupted = True
                 continue
             if not isinstance(entry, dict):
+                corrupted_rows += 1
+                file_corrupted = True
                 continue
             version = entry.get("digest_version")
             if not isinstance(version, int) or isinstance(version, bool) or version < 2:
@@ -211,9 +219,10 @@ def load_audit_digests(
                 )
                 if isinstance(feat, str) and feat:
                     latest_in_file[(feat, cid)] = digest
-        for key, digest in latest_in_file.items():
-            digests.setdefault(key, set()).add(digest)
-    return digests, legacy_rows
+        if not file_corrupted:
+            for key, digest in latest_in_file.items():
+                digests.setdefault(key, set()).add(digest)
+    return digests, legacy_rows, corrupted_rows
 
 
 def acceptance_denominator_detailed(
@@ -229,6 +238,7 @@ def acceptance_denominator_detailed(
         "unaudited_manual": 0,
         "audit_digest_mismatch": 0,
         "legacy_audit_rows": 0,
+        "corrupted_audit_rows": 0,
     }
     audited: dict[tuple[str, str], set[str]] = {}
     if verify_audit:
@@ -240,8 +250,9 @@ def acceptance_denominator_detailed(
                 if c.get("_dir")
             }
             paths_to_read = [d / "annotations.log" for d in sorted(dirs)]
-        audited, legacy_rows = load_audit_digests(paths_to_read)
+        audited, legacy_rows, corrupted_rows = load_audit_digests(paths_to_read)
         stats["legacy_audit_rows"] = legacy_rows
+        stats["corrupted_audit_rows"] = corrupted_rows
 
     kept: list[dict[str, Any]] = []
     for case in cases:
@@ -413,6 +424,32 @@ def load_training_manifest(path: Path) -> TrainingEvidence:
     return ev
 
 
+def _read_provenance_str(
+    prov: dict[str, Any], field_name: str, lineno: int, path: Path
+) -> str | None:
+    if field_name not in prov or prov[field_name] is None:
+        return None
+    val = prov[field_name]
+    if not isinstance(val, str):
+        raise TypeError(
+            f"训练 JSONL 第 {lineno} 行 provenance.{field_name} 必须为字符串：{path}"
+        )
+    return val.strip()
+
+
+def _read_provenance_str_list(
+    prov: dict[str, Any], field_name: str, lineno: int, path: Path
+) -> list[str] | None:
+    if field_name not in prov or prov[field_name] is None:
+        return None
+    val = prov[field_name]
+    if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
+        raise TypeError(
+            f"训练 JSONL 第 {lineno} 行 provenance.{field_name} 必须为字符串列表：{path}"
+        )
+    return [item.strip() for item in val if item.strip()]
+
+
 def load_training_jsonl(path: Path) -> TrainingEvidence:
     """从训练导出 JSONL 读取每条记录 `provenance` 的全维度防泄漏证据。"""
     ev = TrainingEvidence()
@@ -435,39 +472,34 @@ def load_training_jsonl(path: Path) -> TrainingEvidence:
             raise TypeError(
                 f"训练 JSONL 第 {lineno} 行缺少合法 provenance 对象：{path}"
             )
-        cid = prov.get("case_id")
-        if isinstance(cid, str) and cid.strip():
-            ev.case_ids.add(cid.strip())
-        fp = prov.get("batch_fingerprint")
-        if isinstance(fp, str) and fp.strip():
-            ev.fingerprints.add(fp.strip())
-        for pid in prov.get("parent_case_ids") or ():
-            if isinstance(pid, str) and pid.strip():
-                ev.case_ids.add(pid.strip())
-        for pfp in prov.get("parent_fingerprints") or ():
-            if isinstance(pfp, str) and pfp.strip():
-                ev.fingerprints.add(pfp.strip())
-        for ek in prov.get("evidence_keys") or ():
-            if isinstance(ek, str) and ek.strip():
-                ev.message_keys.add(ek.strip())
+        cid = _read_provenance_str(prov, "case_id", lineno, path)
+        if cid:
+            ev.case_ids.add(cid)
+        fp = _read_provenance_str(prov, "batch_fingerprint", lineno, path)
+        if fp:
+            ev.fingerprints.add(fp)
+        for pid in _read_provenance_str_list(prov, "parent_case_ids", lineno, path) or ():
+            ev.case_ids.add(pid)
+        for pfp in _read_provenance_str_list(prov, "parent_fingerprints", lineno, path) or ():
+            ev.fingerprints.add(pfp)
+        for ek in _read_provenance_str_list(prov, "evidence_keys", lineno, path) or ():
+            ev.message_keys.add(ek)
 
-        if "session_keys" in prov and isinstance(prov["session_keys"], list):
-            for sk in prov["session_keys"]:
-                if isinstance(sk, str) and sk.strip():
-                    ev.session_keys.add(sk.strip())
+        s_keys = _read_provenance_str_list(prov, "session_keys", lineno, path)
+        if s_keys is not None:
+            ev.session_keys.update(s_keys)
         else:
             ev.legacy_jsonl_missing_session_keys += 1
 
         has_clusters = False
-        if "session_clusters" in prov and isinstance(prov["session_clusters"], list):
+        s_clusters = _read_provenance_str_list(prov, "session_clusters", lineno, path)
+        if s_clusters is not None:
             has_clusters = True
-            for sc in prov["session_clusters"]:
-                if isinstance(sc, str) and sc.strip():
-                    ev.session_clusters.add(sc.strip())
-        single_cluster = prov.get("session_cluster")
-        if isinstance(single_cluster, str) and single_cluster.strip():
+            ev.session_clusters.update(s_clusters)
+        single_cluster = _read_provenance_str(prov, "session_cluster", lineno, path)
+        if single_cluster:
             has_clusters = True
-            ev.session_clusters.add(single_cluster.strip())
+            ev.session_clusters.add(single_cluster)
         if not has_clusters:
             ev.legacy_jsonl_missing_session_clusters += 1
     return ev
@@ -675,6 +707,11 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"警告：剔除 {acc_stats['audit_digest_mismatch']} 条摘要不匹配的 manual 用例"
                 "（可能被手工篡改或仅含旧版候选摘要，需重新核对）"
+            )
+        if acc_stats["corrupted_audit_rows"]:
+            print(
+                f"警告：annotations.log 存在 {acc_stats['corrupted_audit_rows']} 行损坏记录，"
+                "已拒绝采信对应审计文件（防止损坏截断导致回退旧版摘要）"
             )
         if not cases:
             print(
