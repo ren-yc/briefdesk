@@ -2,10 +2,12 @@
 
 run（存储锁内，由骨架持有锁）：新卡（batch.inserted）与 DB 中同会话
 同类别、msg_time 窗口内的未核实卡经 AI 判官逐对判定，同一话题折入
-最早头卡（key_info/quote/图片并集去重；多时间点集合化合并）；晚卡
-delete_items(keep_raw_messages=True) 删除；重拟标题在生成通道未激活时
-于 run 内即时执行，激活时由 after_run 锁外补写（写 title 时短暂持
-storage_lock）；去重缓存同步走 ctx.dedup 服务端口（dedup 插件未启用时跳过）。
+最早头卡（key_info/quote/图片并集去重；多时间点集合化合并）；合并通过
+merge_absorbed_item 同事务更新存活卡、将吸收卡全部成员与单条头消息归属
+转移至存活卡并删除吸收卡（保留 raw_messages 与 enriched_messages）；
+重拟标题在生成通道未激活时于 run 内即时执行，激活时由 after_run 锁外补写
+（写 title 时短暂持 storage_lock）；去重缓存同步走 ctx.dedup 服务端口
+（dedup 插件未启用时跳过）。
 候选来自 DB 查询而非当前批次，实时批=1 与回填批都能跨批合并。
 """
 
