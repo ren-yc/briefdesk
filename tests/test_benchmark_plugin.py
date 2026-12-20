@@ -1282,5 +1282,128 @@ class TestTeardownStopsRun:
         await BenchmarkPlugin().teardown()  # 不得抛错
 
 
+class TestAutoRecordPersistence:
+    """BENCHMARK_AUTO_RECORD 启动初始化、teardown 保留缓冲与设置快照契约。"""
+
+    async def test_setup_applies_auto_record_true_and_false_and_teardown_keeps_buffer(
+        self, monkeypatch
+    ):
+        from briefdesk.plugin.manager import PluginManager
+        from briefdesk.plugins.benchmark import recorder as bench_recorder
+        from briefdesk.plugins.benchmark import supervisor
+
+        bench_recorder.reset()
+        supervisor._current = None
+        try:
+            # 1) BENCHMARK_AUTO_RECORD=true -> setup() 开启录制并在快照呈现启动采用值
+            monkeypatch.setenv("BENCHMARK_AUTO_RECORD", "true")
+            plugin = BenchmarkPlugin()
+            ctx = _bare_ctx()
+            await plugin.setup(ctx)
+            assert bench_recorder.is_enabled() is True
+            assert plugin.settings_snapshot().get("auto_record") is True
+
+            # 经 PluginManager 暴露：BENCHMARK_AUTO_RECORD 有 current=True/running=True，
+            # 其余动态运行字段（BENCHMARK_KEEP_RUNS）空闲仍无 current
+            manager = PluginManager()
+            manager.register(plugin)
+            manager._mark(plugin.name, "loaded")
+            manager._capture_settings(plugin.name, plugin)
+            items = {i["key"]: i for i in manager.settings_schema() if i.get("plugin") == "benchmark"}
+            assert items["BENCHMARK_AUTO_RECORD"]["applyWhen"] == "restart"
+            assert items["BENCHMARK_AUTO_RECORD"]["current"] is True
+            assert items["BENCHMARK_AUTO_RECORD"]["running"] is True
+            assert "current" not in items["BENCHMARK_KEEP_RUNS"]
+
+            # 写入一条内存缓冲，teardown 只关开关不丢缓冲，且撤销快照采用值
+            bench_recorder._add(
+                "title",
+                {
+                    "id": "t1",
+                    "old_title": "旧标题",
+                    "key_info": "关键信息",
+                    "quote": "原文",
+                    "expected_contains": ["关键信息"],
+                },
+            )
+            await plugin.teardown()
+            assert bench_recorder.is_enabled() is False
+            assert "auto_record" not in plugin.settings_snapshot()
+            assert bench_recorder.stats()["total"] == 1
+
+            # 2) BENCHMARK_AUTO_RECORD=false -> 即使此前手动开过，再次 setup 显式置 False
+            bench_recorder.set_enabled(True)
+            monkeypatch.setenv("BENCHMARK_AUTO_RECORD", "false")
+            plugin2 = BenchmarkPlugin()
+            await plugin2.setup(_bare_ctx())
+            assert bench_recorder.is_enabled() is False
+            assert plugin2.settings_snapshot().get("auto_record") is False
+            await plugin2.teardown()
+        finally:
+            bench_recorder.reset()
+
+    async def test_auto_record_default_false_and_settings_env_endpoint(
+        self, monkeypatch, tmp_path
+    ):
+        """未配置时默认 False；GET /api/settings/env 准确呈现已 setup 的 current/running 与 teardown 复位。"""
+        from fastapi.testclient import TestClient
+
+        from briefdesk import paths, settings_env
+        from briefdesk.plugin.manager import PluginManager
+        from briefdesk.plugins.benchmark import recorder as bench_recorder
+        from briefdesk.plugins.benchmark import supervisor
+        from briefdesk.server import app
+        from briefdesk.server import routes_settings_env as settings_routes
+
+        monkeypatch.delenv("BENCHMARK_AUTO_RECORD", raising=False)
+        monkeypatch.setenv("BRIEFDESK_SETTINGS_FILE", str(tmp_path / "settings.env"))
+        bench_recorder.reset()
+        supervisor._current = None
+        plugin = BenchmarkPlugin()
+        manager = PluginManager()
+        manager.register(plugin)
+        manager._mark(plugin.name, "loaded")
+        manager._capture_settings(plugin.name, plugin)
+        try:
+            with patch.object(
+                paths, "project_dotenv_path", return_value=tmp_path / ".env"
+            ), patch.object(
+                settings_env, "dotenv_layers", return_value=[]
+            ):
+                await plugin.setup(_bare_ctx())
+                assert bench_recorder.is_enabled() is False
+                with patch.object(
+                    settings_routes,
+                    "get_settings_schema",
+                    side_effect=manager.settings_schema,
+                ):
+                    client = TestClient(app, base_url="http://localhost:3000")
+                    resp = client.get("/api/settings/env")
+                    assert resp.status_code == 200
+                    items = {i["key"]: i for i in resp.json()["items"]}
+                item = items["BENCHMARK_AUTO_RECORD"]
+                assert item["applyWhen"] == "restart"
+                assert item["current"] is False
+                assert item["running"] is True
+                assert item["expected_value"] is False
+                assert "current" not in items["BENCHMARK_KEEP_RUNS"]
+
+                await plugin.teardown()
+                with patch.object(
+                    settings_routes,
+                    "get_settings_schema",
+                    side_effect=manager.settings_schema,
+                ):
+                    client = TestClient(app, base_url="http://localhost:3000")
+                    resp_after = client.get("/api/settings/env")
+                    assert resp_after.status_code == 200
+                    items_after = {i["key"]: i for i in resp_after.json()["items"]}
+                item_after = items_after["BENCHMARK_AUTO_RECORD"]
+                assert "current" not in item_after
+                assert item_after["running"] is False
+        finally:
+            bench_recorder.reset()
+
+
 if __name__ == "__main__":
     unittest.main()

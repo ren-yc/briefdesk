@@ -175,8 +175,13 @@ async def poll(
                 else:
                     cutoff = start_param
                     session_mode = "增量"
-            candidates: list[QqFlowMessage] = []
+            # 保留在倒序响应中的原始位置 orig_idx，作为同秒正序重排的最终 tie-breaker
+            candidates: list[tuple[int, QqFlowMessage]] = []
             seen_local_ids: set[str] = set()  # 翻页期间上游插入 → offset 漂移产生跨页重复
+            # 同会话全部原始消息的 serverId(seq) → str(localId) 映射：
+            # 覆盖被自消息/预滤/已处理跳过的消息；同一 seq 对应多个不同 localId 时置 None 标歧义
+            raw_seq_to_local: dict[str, str | None] = {}
+            raw_orig_seq = 0
             session_raw = 0
             session_old = 0
             session_self = 0
@@ -216,12 +221,23 @@ async def poll(
                         session_old += len(msgs) - idx
                         hit_old = True
                         break
+                    orig_idx = raw_orig_seq
+                    raw_orig_seq += 1
+                    msg_id = str(msg["localId"])
+                    raw_seq = msg.get("serverId")
+                    if raw_seq:
+                        seq_key = str(raw_seq).strip()
+                        if seq_key:
+                            prev_local = raw_seq_to_local.get(seq_key)
+                            if seq_key not in raw_seq_to_local:
+                                raw_seq_to_local[seq_key] = msg_id
+                            elif prev_local is not None and prev_local != msg_id:
+                                raw_seq_to_local[seq_key] = None
                     # IGNORE_SELF 预滤：自己发送的消息不进候选（不标记
                     # processed，关闭开关可恢复；后续轮次重滤成本可忽略）
                     if config.ignore_self and is_self_message(msg, client.self_uid):
                         session_self += 1
                         continue
-                    msg_id = str(msg["localId"])
                     if msg_id in seen_local_ids:
                         # 同一条消息跨页重复（offset 翻页期间上游插入导致漂移）：
                         # 只保留先到者，避免重复入管道触发唯一键冲突/重复分类
@@ -229,7 +245,7 @@ async def poll(
                         continue
                     seen_local_ids.add(msg_id)
                     if pre_filter_rest(msg):
-                        candidates.append(msg)
+                        candidates.append((orig_idx, msg))
                     else:
                         session_skipped += 1
                         total_skipped += 1
@@ -256,23 +272,37 @@ async def poll(
 
             session_new = session_processed = 0
             if candidates:
-                msg_ids = [str(m["localId"]) for m in candidates]
+                msg_ids = [str(m["localId"]) for _oi, m in candidates]
                 processed_set = await is_processed(msg_ids)
 
-                pending: list[QqFlowMessage] = []
-                for msg in candidates:
+                pending: list[tuple[int, QqFlowMessage]] = []
+                for orig_idx, msg in candidates:
                     if str(msg["localId"]) in processed_set:
                         session_processed += 1
                         continue
-                    pending.append(msg)
+                    pending.append((orig_idx, msg))
 
-                for msg in pending:
+                # 正序重排：按 (createTime, localId, -orig_idx) 数值升序输出，
+                # 禁止拿数字字符串 msg_id 做字典序排序。
+                pending.sort(
+                    key=lambda item: (
+                        _safe_int(item[1].get("createTime")),
+                        _safe_int(item[1].get("localId")),
+                        -item[0],
+                    )
+                )
+                unique_seq_map = {
+                    seq: lid for seq, lid in raw_seq_to_local.items() if lid is not None
+                }
+
+                for _orig_idx, msg in pending:
                     normalized = normalize_rest(
                         msg,
                         session_id,
                         label,
                         contacts,
                         self_uid=client.self_uid,
+                        seq_to_local_id=unique_seq_map,
                     )
                     result.messages.append(normalized)
                     session_new += 1
@@ -325,3 +355,12 @@ async def poll(
         summary = summary[:-1] + f", 503 跳过 {not_ready_skips} 会话)"
     logger.info(summary)
     return result
+
+
+def _safe_int(value: object) -> int:
+    """将排序字段安全收敛为 int（缺失/None/bool 归 0），避免测试桩或脏值抛错。"""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    return 0

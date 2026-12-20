@@ -19,6 +19,7 @@ from briefdesk.plugins._common.article_parser import (
     _is_appmsg_content,
     parse_appmsg_xml,
 )
+from briefdesk.plugins._common.short_filter import should_drop_text_noise
 from briefdesk.plugins.weflow_legacy.client import (
     WeFlowLegacyClient,
     WeFlowLegacyEvent,
@@ -71,6 +72,7 @@ async def normalize_sse(
     is_self 恒 False：WeFlow 推送端据 isSend=1 主动跳过自己发送的消息
     （messagePushService.ts: if (message.isSend === 1) continue），
     实时路径天然不含自消息，无需重复过滤。
+    weflow-legacy 上游 SSE 无标准引用字段契约，reply_to_msg_id / reply_quote 降级为空串。
     """
     is_group = event.get("sessionType") == "group"
     content = event.get("content", "")
@@ -172,11 +174,11 @@ def pre_filter_sse(event: WeFlowLegacyEvent) -> bool:
     # 图片消息放行，交由 normalize_sse 回查 REST 获取 mediaUrl 做 OCR
     if c.strip() == "[图片]":
         return True
-    if len(c.strip()) < 5:
-        logger.debug("丢弃 SSE rawid=%s: 内容过短", event.get("rawid"))
-        return False
     if _ATTACHMENT_RE.match(c.strip()):
         logger.debug("丢弃 SSE rawid=%s: 附件占位符", event.get("rawid"))
+        return False
+    if should_drop_text_noise(c):
+        logger.debug("丢弃 SSE rawid=%s: 空白/纯表情/纯寒暄短句", event.get("rawid"))
         return False
     return True
 
@@ -195,6 +197,7 @@ def normalize_rest(
 
     文章卡片解析失败（无 title）时返回空列表：REST 路径下 localType≠1
     的非常规消息不进入管道（丢弃语义）。
+    weflow-legacy 上游 REST 无标准引用字段契约，reply_to_msg_id / reply_quote 降级为空串。
     """
     wxid = msg.get("senderUsername") or ""
     # IGNORE_SELF 判定：微信 DB 的 isSend 原义 0=收到 / 1=自己发送
@@ -288,12 +291,12 @@ def pre_filter_rest(msg: WeFlowLegacyMessage) -> bool:
     if not content or content == "[消息]" or content.strip() == "":
         logger.debug("丢弃 REST msg_id=%s: 空内容/[消息]", msg.get("serverId"))
         return False
-    if len(content.strip()) < 5:
-        logger.debug("丢弃 REST msg_id=%s: 内容过短", msg.get("serverId"))
-        return False
     # 附件占位符过滤与 SSE 路径（pre_filter_sse）同口径：
     # REST 回填不再把 [文件]/[链接] 等占位符文本当卡片入库
     if _ATTACHMENT_RE.match(content.strip()):
         logger.debug("丢弃 REST msg_id=%s: 附件占位符", msg.get("serverId"))
+        return False
+    if should_drop_text_noise(content):
+        logger.debug("丢弃 REST msg_id=%s: 纯表情/纯寒暄短句", msg.get("serverId"))
         return False
     return True

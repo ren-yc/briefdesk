@@ -46,6 +46,15 @@ _PAGE_LIMIT = 500
 _MAX_PAGES = 2000
 
 
+def _safe_int(value: object) -> int:
+    """将排序字段安全收敛为 int（缺失/None/bool 归 0），避免测试桩或脏值抛错。"""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    return 0
+
+
 async def poll(
     client: WeFlowLegacyClient,
     enabled_sessions: list[SessionInfo],
@@ -262,13 +271,14 @@ async def poll(
                         msg_ids.extend(f"{m['serverId']}_{i}" for i in range(1, n + 1))
             processed_set = await is_processed(msg_ids)
 
-            candidates: list[WeFlowLegacyMessage] = []
+            # 保留在倒序响应中的原始位置 orig_idx，作为同秒正序重排的 tie-breaker
+            candidates: list[tuple[int, WeFlowLegacyMessage]] = []
             session_new = 0
             session_skipped = 0
             session_processed = 0
             session_self = 0
 
-            for msg in messages:
+            for orig_idx, msg in enumerate(messages):
                 if "isSend" in msg:
                     saw_is_send_field = True
                 if not pre_filter_rest(msg):
@@ -296,10 +306,17 @@ async def poll(
                     session_processed += 1
                     continue
 
-                candidates.append(msg)
+                candidates.append((orig_idx, msg))
+
+            # 正序重排：按 (createTime, -orig_idx) 升序输出（同秒旧在前、新在后），
+            # 禁止拿字符串 serverId 做字典序排序；文章拆条保持单条内 XML 文档序。
+            candidates.sort(
+                key=lambda item: (_safe_int(item[1].get("createTime")), -item[0])
+            )
+            ordered_candidates = [msg for _orig_idx, msg in candidates]
 
             group_members: dict[str, str] = {}
-            if candidates and session.is_group:
+            if ordered_candidates and session.is_group:
                 # 懒加载：仅有新候选时才查群成员；404（群不存在）由 client
                 # 降级为空映射，其他错误传播中止本轮，避免错误名永久入库
                 if session_id not in group_members_cache:
@@ -312,7 +329,7 @@ async def poll(
 
             # 第一段：占位符卡回查 XML（逐卡网络调用不可避免），收集全部拆条 id
             split_ids_by_msg: dict[str, list[str]] = {}
-            for msg in candidates:
+            for msg in ordered_candidates:
                 # media=True 回填时 WeFlow 会把文章卡片 XML 渲染成占位符
                 # （如 "[视频号] 标题"）；内容非 XML 时回查 media=False 的
                 # 原始消息再解析，拿不到则按占位符原文处理（解析失败丢弃）
@@ -351,7 +368,7 @@ async def poll(
             # 第二段：判定与归一化。占位符回查后的文章卡片拆条全部已处理 →
             # 计"已处理"并跳过（此时才拿到 XML、可知拆条数；部分处理仍走
             # normalize，由 pipeline 入口按拆条过滤）
-            for msg in candidates:
+            for msg in ordered_candidates:
                 ids = split_ids_by_msg.get(msg["serverId"])
                 if ids and all(pid in split_processed for pid in ids):
                     session_processed += 1

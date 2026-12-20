@@ -960,6 +960,11 @@ async def init_schema(db: aiosqlite.Connection) -> None:
     await db.execute(
         "CREATE INDEX IF NOT EXISTS idx_raw_messages_ts ON raw_messages(timestamp)"
     )
+    # 按源与会话读取近期正序消息窗口的关键联合索引（不改表列，不触碰 EXPECTED_SCHEMA）
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_raw_messages_session_ts "
+        "ON raw_messages(source, session_id, timestamp)"
+    )
     await db.execute("""
         CREATE TABLE IF NOT EXISTS item_embeddings (
             item_id    TEXT PRIMARY KEY,

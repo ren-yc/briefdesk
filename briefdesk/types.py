@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypedDict
 
-from briefdesk.masking import clean_display_name, mask_content
+from briefdesk.masking import clean_display_name, clean_quote_text, mask_content
 
 if TYPE_CHECKING:
     from briefdesk.sources_base import SourceClient
@@ -42,12 +42,18 @@ class InternalMessage:
     # 判定；pipeline 入口按 config.ignore_self 统一过滤）
     image_urls: list[str] = field(default_factory=list)
     article_url: str = ""  # 公众号/文章卡片的消息原文链接（独立于 content，供前端可点跳转）
+    reply_to_msg_id: str = ""  # 被回复消息的同源 msg_id（上游无契约或跨命名空间未命中时留空）
+    reply_quote: str = ""  # 被回复消息的正文摘录（构造即清洗控制字符/换行并脱敏）
 
     def __post_init__(self) -> None:
         """构造即脱敏/净化：保证隐私与脏数据在入库、AI、前端展示前已被处理。"""
         self.content = mask_content(self.content)
         self.sender_name = mask_content(clean_display_name(self.sender_name))
         self.group_name = mask_content(clean_display_name(self.group_name))
+        self.reply_to_msg_id = (
+            str(self.reply_to_msg_id).strip() if self.reply_to_msg_id else ""
+        )
+        self.reply_quote = mask_content(clean_quote_text(self.reply_quote))
         # bool 是 int 子类，isinstance(bool, int) 为真——显式归 0，防止
         # True/False 落库后经 JSON 序列化呈现为 true/false 这类非数字形态
         if isinstance(self.timestamp, bool) or not isinstance(self.timestamp, int):
@@ -323,6 +329,11 @@ class BatchContext:
     # classify 阶段的 per-instance 判定观察记录（观察型插件消费；classify
     # 阶段锁外写入、post_insert 锁内消费，批对象单线程传递无竞争，批结束
     # 即弃——与 dedup_checks/merge_checks 同生命周期）
+    classify_skipped_indexes: set[int] = field(default_factory=set)
+    # enrich 之后因仍为孤立短句而跳过 classify 的消息下标（相对完整 batch.messages）：
+    # 它们不消耗分类调用、不产出 exclude 观察，但在 _storage_lock 内经 _mark_skipped
+    # 写入 processed_messages 与 enriched_messages 防钉窗；recorder 构造批级用例时
+    # 据此排除未送审短句并重排 expected 下标。
     preembeddings: dict[tuple[str, str], list[float]] = field(default_factory=dict)
     # 锁外阶段（before_run）写入的本批预嵌入向量，存储相按 (source, msg_id)
     # 消费。挂批上下文而非引擎实例：BatchContext 每批新建、天然隔离——

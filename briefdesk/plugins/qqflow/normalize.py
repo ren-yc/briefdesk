@@ -16,6 +16,7 @@ import logging
 import re
 
 from briefdesk.masking import clean_display_name
+from briefdesk.plugins._common.short_filter import should_drop_text_noise
 from briefdesk.plugins.qqflow.client import QqFlowEvent, QqFlowMessage
 from briefdesk.types import InternalMessage
 
@@ -58,7 +59,11 @@ def is_self_message(msg: QqFlowMessage, self_uid: str) -> bool:
 
 
 def normalize_sse(event: QqFlowEvent) -> InternalMessage:
-    """SSE 事件 → InternalMessage（纯同步：无媒体回查、无 contacts 回查）。"""
+    """SSE 事件 → InternalMessage（纯同步：无媒体回查、无 contacts 回查）。
+
+    上游 SSE 事件暂缺引用字段，reply_to_msg_id / reply_quote 自动降级为空串；
+    sender_id 在 IGNORE_SELF 开启时由监听器复用 REST 回查顺带回填。
+    """
     is_group = event.get("sessionType") == "group"
     # 显示名净化必须发生在空值回退之前：sourceName/groupName 可能携带
     # 控制字符/纯空白脏数据，净化后为空才回退到会话 id / "未知"。
@@ -152,11 +157,11 @@ def pre_filter_sse(event: QqFlowEvent) -> bool:
             event.get("rawid"),
         )
         return False
-    if len(c.strip()) < 5:
-        logger.debug("丢弃 SSE rawid=%s: 内容过短", event.get("rawid"))
-        return False
     if _PLACEHOLDER_RE.match(c.strip()):
         logger.debug("丢弃 SSE rawid=%s: 附件占位符", event.get("rawid"))
+        return False
+    if should_drop_text_noise(c):
+        logger.debug("丢弃 SSE rawid=%s: 空白/纯表情/纯寒暄短句", event.get("rawid"))
         return False
     return True
 
@@ -170,12 +175,16 @@ def normalize_rest(
     group_name: str,
     contacts: dict[str, str] | None = None,
     self_uid: str = "",
+    seq_to_local_id: dict[str, str] | None = None,
 ) -> InternalMessage:
     """REST 消息 → InternalMessage。
 
     显示名取上游已解析的 senderName（本会话群名片 > 备注 > 最新消息昵称 >
     档案昵称 > UID，与 SSE sourceName 同值）；contacts 仅为无该字段的旧上游
     兜底。群名片是 per-conversation 的，全局 contacts 结构上表达不了。
+    replyToMessageId 在上游为目标消息的 serverId（seq），与本仓 msg_id（localId/rowid）
+    属不同命名空间：仅在 seq_to_local_id 唯一命中时翻译写入，未命中或未传映射时留空，
+    严禁把异命名空间 seq 原样写入 reply_to_msg_id。
     """
     uid = msg.get("senderUsername") or ""
     # IGNORE_SELF 判定：isSend 快速路径优先（上游自 40013 方向列归一化，
@@ -203,6 +212,20 @@ def normalize_rest(
     media_id = msg.get("mediaId")
     if msg.get("localType") == 3 and media_id:
         image_urls.append(media_id)
+    reply_to_msg_id = ""
+    raw_reply_seq = msg.get("replyToMessageId")
+    if raw_reply_seq:
+        reply_seq = str(raw_reply_seq).strip()
+        if reply_seq and seq_to_local_id:
+            mapped = seq_to_local_id.get(reply_seq, "")
+            if mapped:
+                reply_to_msg_id = mapped
+            else:
+                logger.debug(
+                    "REST msg_id=%s: replyToMessageId=%s 未在当前会话窗口映射命中，留空",
+                    msg.get("localId"),
+                    reply_seq,
+                )
     normalized = InternalMessage(
         # localId 为 rowid 数字，与 SSE rawid 同值 → 跨路径去重一致
         msg_id=str(msg["localId"]),
@@ -214,6 +237,7 @@ def normalize_rest(
         timestamp=msg.get("createTime", 0),
         image_urls=image_urls,
         is_self=is_self,
+        reply_to_msg_id=reply_to_msg_id,
     )
     logger.debug(
         "REST → msg_id=%s, sender=%s, len=%d, images=%d",
@@ -271,16 +295,16 @@ def pre_filter_rest(msg: QqFlowMessage) -> bool:
     # 图片消息：mediaId 存在 ⟺ 上游索引注册了可解析的本地缓存文件
     if local_type == 3 and msg.get("mediaId"):
         return True
-    if not c.strip() or len(c.strip()) < 5:
+    if _PLACEHOLDER_RE.match(c.strip()):
         logger.debug(
-            "丢弃 REST msg_id=%s: 空/过短内容 (localType=%s)",
+            "丢弃 REST msg_id=%s: 附件占位符 (localType=%s)",
             msg.get("localId"),
             local_type,
         )
         return False
-    if _PLACEHOLDER_RE.match(c.strip()):
+    if should_drop_text_noise(c):
         logger.debug(
-            "丢弃 REST msg_id=%s: 附件占位符 (localType=%s)",
+            "丢弃 REST msg_id=%s: 空白/纯表情/纯寒暄短句 (localType=%s)",
             msg.get("localId"),
             local_type,
         )

@@ -252,6 +252,9 @@ class SettingsSchemaTest(unittest.TestCase):
         self.assertEqual(
             benchmark["BENCHMARK_KEEP_RUNS"]["applyWhen"], "next_cleanup"
         )
+        self.assertEqual(
+            benchmark["BENCHMARK_AUTO_RECORD"]["applyWhen"], "restart"
+        )
 
     def test_source_api_base_carries_url_contract_hint(self) -> None:
         """三源 base_url 契约：设置页必须提示「根地址/反代子路径前缀、

@@ -13,15 +13,17 @@
   识别、解析失败按原文单条放行
 """
 
+import html
 import logging
 import re
 
-from briefdesk.masking import clean_display_name
+from briefdesk.masking import PLACEHOLDER_ONLY_RE, clean_display_name
 from briefdesk.plugins._common.article_parser import (
     _article_messages,
     _is_appmsg_content,
     parse_appmsg_xml,
 )
+from briefdesk.plugins._common.short_filter import should_drop_text_noise
 from briefdesk.plugins.weflow.client import WeFlowClient, WeFlowEvent, WeFlowMessage
 from briefdesk.types import InternalMessage
 
@@ -33,6 +35,172 @@ _MEDIA_URL_PREFIX = "/api/v1/media/"
 # 微信 type-49 链接卡片（公众号文章推送 / 聊天内转发的文章卡片）：
 # 0x500000031，rawContent 为 <msg><appmsg>… XML
 _APPMSG_LOCAL_TYPE = 21474836529
+
+# 微信 type-49 引用回复消息（appmsgSubtype=57, baseType=49）：
+# (57 << 32) | 49 = 244813135921；上游 REST 的 content 为占位符 "[链接/文件]"，
+# 用户回复正文位于 rawContent 剥离 <refermsg> 后的外层 <appmsg><title>。
+_QUOTE_LOCAL_TYPE = (57 << 32) | 49
+_MAX_QUOTE_XML_LEN = 1 << 20  # 1 MiB 长度上限守卫，防止畸形超大 XML 消耗 CPU
+
+
+def _is_quote_reply(msg: WeFlowMessage) -> bool:
+    """判定 REST 消息是否为微信 4.x 引用回复消息（subtype 57 / baseType 49）。"""
+    if msg.get("localType") == _QUOTE_LOCAL_TYPE:
+        return True
+    return msg.get("baseType") == 49 and msg.get("appmsgSubtype") == 57
+
+
+_XML_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.:-]*")
+
+
+def _parse_tag_at(xml: str, lt: int) -> tuple[str, str, int] | None:
+    """解析位于 xml[lt] 的开标签、自闭合标签或闭合标签（跳过属性值内 `>`）。
+
+    返回 (kind, tag_name, next_pos)，kind ∈ {"open", "self", "close"}；
+    遇到截断或非法标签形态返回 None。
+    """
+    n = len(xml)
+    pos = lt + 1
+    if pos >= n:
+        return None
+    is_close = xml[pos] == "/"
+    if is_close:
+        pos += 1
+    m = _XML_NAME_RE.match(xml, pos)
+    if m is None:
+        return None
+    name = m.group(0)
+    pos = m.end()
+    if is_close:
+        while pos < n and xml[pos] in " \t\r\n":
+            pos += 1
+        if pos >= n or xml[pos] != ">":
+            return None
+        return "close", name, pos + 1
+    if pos < n and xml[pos] not in (">", "/", " ", "\t", "\r", "\n"):
+        return None
+    # 扫描至标签闭合 `>`（跳过单/双引号属性值内部字符）
+    quote_ch = ""
+    while pos < n:
+        ch = xml[pos]
+        if quote_ch:
+            if ch == quote_ch:
+                quote_ch = ""
+        elif ch in ('"', "'"):
+            quote_ch = ch
+        elif ch == ">":
+            if quote_ch:
+                return None
+            self_closing = pos > lt + 1 and xml[pos - 1] == "/"
+            return ("self" if self_closing else "open"), name, pos + 1
+        pos += 1
+    return None
+
+
+def _extract_appmsg_own_title(xml: str) -> str:
+    """线性单遍提取 `<appmsg>` 自身 `<title>`，严格忽略 `<refermsg>` 子树与 CDATA 内伪标签。
+
+    不使用外部 XML 解析器（零 XXE 风险）与复杂回溯正则（O(N) 线性时间）；
+    支持带 `<?xml ...?>` 声明、`<msg><appmsg>...</appmsg></msg>` 与独立 `<appmsg>...</appmsg>`；
+    全程（含 `<title>` 内部）使用同一标签栈与 O(1) 祖先深度计数校验标签闭合与匹配
+    （兼容 `</tag >` 空白变体），遇超长、DOCTYPE、截断、未闭合、交叉嵌套或多余关闭
+    一律安全返回空串，绝不误抽 `<refermsg>` 子树内容。
+    """
+    if not xml or len(xml) > _MAX_QUOTE_XML_LEN:
+        return ""
+    n = len(xml)
+    pos = 0
+    stack: list[str] = []
+    appmsg_depth = 0
+    refermsg_depth = 0
+    saw_appmsg = False
+    found_title: str | None = None
+    capturing_title = False
+    title_depth = -1
+    title_parts: list[str] = []
+    while pos < n:
+        lt = xml.find("<", pos)
+        if lt < 0:
+            break
+        if capturing_title and refermsg_depth == 0 and lt > pos:
+            title_parts.append(xml[pos:lt])
+        if xml.startswith("<?", lt):
+            end_pi = xml.find("?>", lt + 2)
+            if end_pi < 0:
+                return ""
+            pos = end_pi + 2
+            continue
+        if xml.startswith("<![CDATA[", lt):
+            end_cdata = xml.find("]]>", lt + 9)
+            if end_cdata < 0:
+                return ""
+            if capturing_title and refermsg_depth == 0:
+                title_parts.append(xml[lt + 9 : end_cdata])
+            pos = end_cdata + 3
+            continue
+        if xml.startswith("<!--", lt):
+            end_comment = xml.find("-->", lt + 4)
+            if end_comment < 0:
+                return ""
+            pos = end_comment + 3
+            continue
+        if xml.startswith("<!", lt):
+            # 拒绝 DOCTYPE/ENTITY 等外部实体声明
+            return ""
+        tag_info = _parse_tag_at(xml, lt)
+        if tag_info is None:
+            return ""
+        kind, name, next_pos = tag_info
+        if kind == "open":
+            if name == "appmsg":
+                appmsg_depth += 1
+                saw_appmsg = True
+            elif name == "refermsg":
+                refermsg_depth += 1
+            elif (
+                not capturing_title
+                and found_title is None
+                and name == "title"
+                and appmsg_depth > 0
+                and refermsg_depth == 0
+            ):
+                capturing_title = True
+                title_depth = len(stack)
+            stack.append(name)
+            pos = next_pos
+            continue
+        if kind == "self":
+            pos = next_pos
+            continue
+        # kind == "close"：严格校验与栈顶一致，发现未闭合/交叉/多余关闭立即降级返回空串
+        if not stack or stack[-1] != name:
+            return ""
+        stack.pop()
+        if name == "appmsg":
+            appmsg_depth -= 1
+        elif name == "refermsg":
+            refermsg_depth -= 1
+        elif capturing_title and name == "title" and len(stack) == title_depth:
+            found_title = html.unescape("".join(title_parts)).strip()
+            capturing_title = False
+        pos = next_pos
+
+    if stack or not saw_appmsg:
+        return ""
+    return found_title or ""
+
+
+def _extract_quote_reply_text(msg: WeFlowMessage) -> str:
+    """从引用回复消息提取用户回复正文；缺失或损坏时回退非占位符 content，否则返回空串。"""
+    raw = msg.get("rawContent") or ""
+    # 区分「无 XML」与「存在 XML（含 <?xml ...?> / <msg> / <appmsg>）」：
+    # 只要 rawContent 为 XML 形态就只走安全扫描器，损坏/截断时直接返回空串，不误回退。
+    if raw.lstrip().startswith("<"):
+        return _extract_appmsg_own_title(raw)
+    content = (msg.get("content") or "").strip()
+    if not content or content == "[消息]" or PLACEHOLDER_ONLY_RE.match(content):
+        return ""
+    return content
 
 
 def _extract_media_path(media_url: str) -> str | None:
@@ -66,6 +234,7 @@ async def normalize_sse(
     同格式）；解析失败（无 title）时按原文单条放行，维持既有行为。
     is_self 恒 False：weflow-server 推送端据 isSend=1 主动跳过自己发送的
     消息，实时路径天然不含自消息，无需重复过滤。
+    上游 SSE EventNew 暂缺引用字段，reply_to_msg_id / reply_quote 自动降级为空串。
     """
     is_group = event.get("sessionType") == "group"
     content = event.get("content", "")
@@ -176,11 +345,11 @@ def pre_filter_sse(event: WeFlowEvent) -> bool:
     # 图片消息放行，交由 normalize_sse 回查 REST 获取媒体路径做 OCR
     if c.strip() == "[图片]":
         return True
-    if len(c.strip()) < 5:
-        logger.debug("丢弃 SSE rawid=%s: 内容过短", event.get("rawid"))
-        return False
     if _ATTACHMENT_RE.match(c.strip()):
         logger.debug("丢弃 SSE rawid=%s: 附件占位符", event.get("rawid"))
+        return False
+    if should_drop_text_noise(c):
+        logger.debug("丢弃 SSE rawid=%s: 空白/纯表情/纯寒暄短句", event.get("rawid"))
         return False
     return True
 
@@ -258,9 +427,32 @@ def normalize_rest(
         logger.debug("REST msg_id=%s: appmsg 解析失败，丢弃", server_id)
         return []
 
+    # 上游引用元数据（普通文本与引用回复共用）：replyToMessageId 优先，
+    # 缺失时回退 quote.platformMessageId；reply_quote 在 InternalMessage 构造时脱敏清洗。
+    raw_reply_to = msg.get("replyToMessageId")
+    quote_obj = msg.get("quote")
+    reply_to_msg_id = str(raw_reply_to).strip() if raw_reply_to else ""
+    reply_quote = ""
+    if isinstance(quote_obj, dict):
+        if not reply_to_msg_id:
+            quoted_id = quote_obj.get("platformMessageId")
+            if quoted_id:
+                reply_to_msg_id = str(quoted_id).strip()
+        quoted_content = quote_obj.get("content")
+        if isinstance(quoted_content, str):
+            reply_quote = quoted_content
+
+    if _is_quote_reply(msg):
+        content_text = _extract_quote_reply_text(msg)
+        if not content_text:
+            logger.debug("REST msg_id=%s: 引用回复正文为空或损坏，丢弃", server_id)
+            return []
+    else:
+        content_text = msg.get("content", "")
+
     normalized = InternalMessage(
         msg_id=server_id,
-        content=msg.get("content", ""),
+        content=content_text,
         sender_name=display_name,
         sender_id=wxid,
         session_id=session_id,
@@ -268,6 +460,8 @@ def normalize_rest(
         timestamp=timestamp,
         image_urls=image_urls,
         is_self=is_self,
+        reply_to_msg_id=reply_to_msg_id,
+        reply_quote=reply_quote,
     )
     logger.debug(
         "REST → msg_id=%s, sender=%s, len=%d, images=%d",
@@ -286,6 +480,19 @@ def pre_filter_rest(msg: WeFlowMessage) -> bool:
     local_type = msg.get("localType")
     # 文章卡片（公众号推送/转发文章）放行，交给 normalize_rest 拆条
     if local_type == _APPMSG_LOCAL_TYPE:
+        return True
+    # 引用回复消息（appmsgSubtype=57）：提取外层 <title> 后走文本分层预滤
+    if _is_quote_reply(msg):
+        reply_text = _extract_quote_reply_text(msg)
+        if not reply_text or _ATTACHMENT_RE.match(reply_text):
+            logger.debug("丢弃 REST msg_id=%s: 引用回复无有效正文", msg.get("serverId"))
+            return False
+        if should_drop_text_noise(reply_text):
+            logger.debug(
+                "丢弃 REST msg_id=%s: 引用回复为纯表情/纯寒暄短句",
+                msg.get("serverId"),
+            )
+            return False
         return True
     # 图片消息（localType=3）有 media.url 时放行，交给 OCR
     if local_type == 3:
@@ -308,7 +515,10 @@ def pre_filter_rest(msg: WeFlowMessage) -> bool:
     if not content or content == "[消息]" or content.strip() == "":
         logger.debug("丢弃 REST msg_id=%s: 空内容/[消息]", msg.get("serverId"))
         return False
-    if len(content.strip()) < 5:
-        logger.debug("丢弃 REST msg_id=%s: 内容过短", msg.get("serverId"))
+    if _ATTACHMENT_RE.match(content.strip()):
+        logger.debug("丢弃 REST msg_id=%s: 附件占位符", msg.get("serverId"))
+        return False
+    if should_drop_text_noise(content):
+        logger.debug("丢弃 REST msg_id=%s: 纯表情/纯寒暄短句", msg.get("serverId"))
         return False
     return True

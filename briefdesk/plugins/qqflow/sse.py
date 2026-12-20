@@ -84,7 +84,8 @@ class QqFlowSseClient(DrainableListenerMixin, RealtimeListener[QqFlowClient]):
         self._drain_task: asyncio.Task | None = None
         # IGNORE_SELF 回查判定缓存（rawid → (monotonic, 是否自消息)；
         # dict 插入序即新鲜序，容量淘汰从最旧弹出）
-        self._self_check_cache: dict[str, tuple[float, bool]] = {}
+        # 同步缓存顺带回填的 sender_id（空串表示未命中或上游缺失），重放时一并恢复
+        self._self_check_cache: dict[str, tuple[float, bool, str]] = {}
 
     def invalidate_session_cache(self) -> None:
         # 启用会话过滤已收敛到 pipeline 入口（每批实时查询），无缓存可失效；
@@ -222,8 +223,10 @@ class QqFlowSseClient(DrainableListenerMixin, RealtimeListener[QqFlowClient]):
             if cached is not None and now - cached[0] <= self._SELF_CHECK_TTL_SECONDS:
                 # 命中即刷新：重新插入保持容量淘汰的新鲜序
                 self._self_check_cache.pop(msg.msg_id)
-                self._self_check_cache[msg.msg_id] = (now, cached[1])
+                self._self_check_cache[msg.msg_id] = (now, cached[1], cached[2])
                 msg.is_self = cached[1]
+                if cached[2]:
+                    msg.sender_id = cached[2]
             else:
                 if cached is not None:
                     self._self_check_cache.pop(msg.msg_id)
@@ -238,12 +241,15 @@ class QqFlowSseClient(DrainableListenerMixin, RealtimeListener[QqFlowClient]):
                 else:
                     if raw is not None:
                         msg.is_self = is_self_message(raw, self._qqflow.self_uid)
+                        sender_uid = str(raw.get("senderUsername") or "").strip()
+                        if sender_uid:
+                            msg.sender_id = sender_uid
                     else:
                         logger.debug(
                             "SSE rawid=%s: 自消息回查未命中，按非自己放行", msg.msg_id
                         )
                     # 未命中也视为确定判定（非自己）一并缓存
-                    self._store_self_check(msg.msg_id, msg.is_self, now)
+                    self._store_self_check(msg.msg_id, msg.is_self, msg.sender_id, now)
         if msg.is_self:
             # 自己发送：监听器层直接丢弃（不标记 processed，关闭 IGNORE_SELF
             # 后经回填/重放可恢复），避免管道逐条 INFO 刷屏
@@ -252,10 +258,12 @@ class QqFlowSseClient(DrainableListenerMixin, RealtimeListener[QqFlowClient]):
             return
         self._batch_buffer.add(msg)
 
-    def _store_self_check(self, rawid: str, verdict: bool, now: float) -> None:
-        """登记回查判定（重新插入保持新鲜序；超容量从最旧弹出）。"""
+    def _store_self_check(
+        self, rawid: str, verdict: bool, sender_id: str, now: float
+    ) -> None:
+        """登记回查判定与 sender_id（重新插入保持新鲜序；超容量从最旧弹出）。"""
         self._self_check_cache.pop(rawid, None)
-        self._self_check_cache[rawid] = (now, verdict)
+        self._self_check_cache[rawid] = (now, verdict, sender_id)
         while len(self._self_check_cache) > self._SELF_CHECK_CACHE_MAX:
             oldest = next(iter(self._self_check_cache))
             self._self_check_cache.pop(oldest)

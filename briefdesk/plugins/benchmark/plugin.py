@@ -48,6 +48,8 @@ class BenchmarkPlugin(WebPlugin, StagePlugin):
     def __init__(self) -> None:
         # 在飞节律导出任务引用集（防 create_task 产物被 GC；见 run）
         self._export_tasks: set[asyncio.Task[Any]] = set()
+        # 启动期 setup() 采纳的 auto_record 值；None 表示尚未 setup 或已 teardown
+        self._auto_record_adopted: bool | None = None
 
 
     def settings_model(self) -> type[Any]:
@@ -63,7 +65,7 @@ class BenchmarkPlugin(WebPlugin, StagePlugin):
         return BenchmarkSettings
 
     def settings_snapshot(self) -> dict[str, Any]:
-        """当前活动运行的采用值快照（current/source 时点）；无活动运行返回 {}。
+        """合并活动运行采用值与启动期采纳的 auto_record；未装配且无活动运行返回 {}。
 
         只读 supervisor 内存（_Run 的字段副本），不调 _settings()、不读文件、
         不导入新的 supervisor——热路径（前端 3s 轮询）与设置页共用这一份。
@@ -71,7 +73,10 @@ class BenchmarkPlugin(WebPlugin, StagePlugin):
         from briefdesk.plugins.benchmark import supervisor
 
         snapshot = supervisor.runtime_settings_snapshot()
-        return {k: v for k, v in snapshot.items()}
+        out: dict[str, Any] = {k: v for k, v in snapshot.items()}
+        if self._auto_record_adopted is not None:
+            out["auto_record"] = self._auto_record_adopted
+        return out
 
     def settings_schema(
         self, instance: Any = None, *, running: bool = True
@@ -89,6 +94,7 @@ class BenchmarkPlugin(WebPlugin, StagePlugin):
                 "keep_runs": "保留的运行目录数",
                 "run_timeout_seconds": "总时长上限（秒，0 = 不限）",
                 "run_stall_seconds": "无进展阈值（秒）",
+                "auto_record": "启动时自动开启判定记录",
             },
             hints={
                 "keep_runs": (
@@ -99,6 +105,10 @@ class BenchmarkPlugin(WebPlugin, StagePlugin):
                     "子进程运行期以 progress.jsonl 的行数增长判进展（用例粒度），"
                     "并要求 ≥ 单个用例最坏耗时（分类 120s × 3 次重试 = 360s）；"
                     "父进程还会按 --progress-every 线性放大本值"
+                ),
+                "auto_record": (
+                    "开启后进程启动装配 benchmark 插件时自动打开处理时点判定记录"
+                    "（避免重启后静默关闭）；运行期仍可通过界面按钮手动切换"
                 ),
             },
             # 采用时点契约（config.py 的 BenchmarkSettings docstring 是字面依据）：
@@ -122,6 +132,14 @@ class BenchmarkPlugin(WebPlugin, StagePlugin):
         return Path(__file__).parent / "ui"
 
     async def setup(self, ctx: PluginContext) -> None:
+        from briefdesk.plugins.benchmark import recorder as bench_recorder
+        from briefdesk.plugins.benchmark.config import BenchmarkSettings
+
+        settings = BenchmarkSettings()
+        self._auto_record_adopted = settings.auto_record
+        # 无论 True/False 均按启动配置显式初始化录制开关（不清空内存缓冲），
+        # 避免重启或二次装配残留旧全局开关态。
+        bench_recorder.set_enabled(settings.auto_record)
         ctx.register_router(self.router())
         asset_dir = self.asset_dir()
         if asset_dir is not None:
@@ -170,8 +188,12 @@ class BenchmarkPlugin(WebPlugin, StagePlugin):
         已经关闭的连接（父进程侧还有暂停标志与公告要复位）；子进程也一样，收干净
         之后它才不会再往 run_dir 里写。
         """
+        from briefdesk.plugins.benchmark import recorder as bench_recorder
         from briefdesk.plugins.benchmark import supervisor
 
+        self._auto_record_adopted = None
+        # 关闭录制开关但保留已累积内存缓冲（与 set_enabled / clear 独立契约一致）
+        bench_recorder.set_enabled(False)
         await supervisor.stop_all()
 
 

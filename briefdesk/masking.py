@@ -165,6 +165,21 @@ def clean_display_name(raw: str | None) -> str:
     return _CONTROL_RE.sub("", raw).strip()
 
 
+# 引用文本内空白折叠：换行/制表收拢为单空格，便于单行存储与上下文展示
+_QUOTE_WS_RE = re.compile(r"[\r\n\t]+")
+
+
+def clean_quote_text(raw: str | None) -> str:
+    """净化引用正文：换行/制表折叠为单空格、剥除其余 C0/DEL 控制字符并去首尾空白。
+
+    幂等：重复调用结果不变；脱敏由调用方组合 mask_content 完成。
+    """
+    if not raw:
+        return ""
+    collapsed = _QUOTE_WS_RE.sub(" ", raw)
+    return _CONTROL_RE.sub("", collapsed).strip()
+
+
 # 主体名归一化：供主体时间线跨写法聚合。
 #  - NFKC：全角字母/数字 → 半角（ＡＣＭ→ACM）；全角空格 → 半角空格
 #    （摄　影社→摄 影社，单个空格保留）
