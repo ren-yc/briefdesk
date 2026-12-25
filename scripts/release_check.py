@@ -36,8 +36,8 @@ if str(REPO) not in sys.path:
     # 直跑时 sys.path[0] 是 scripts/：包路径需显式补，否则 scripts.* 导不到
     sys.path.insert(0, str(REPO))
 
-from scripts.runtime_manifest import expected_data_members  # noqa: E402
-from scripts.sdist_check import (  # noqa: E402
+from scripts.runtime_manifest import expected_data_members
+from scripts.sdist_check import (
     CheckFailure,
     assert_sdist_contents,
     wheel_data_members,
