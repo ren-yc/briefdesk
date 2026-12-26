@@ -31,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from briefdesk import ai_ports, paths, stages
+from briefdesk import ai_ports, ai_roles, paths, stages
 from briefdesk import db as core_db
 from briefdesk.config import config
 from briefdesk.db import (
@@ -432,6 +432,9 @@ async def _run_replay_worker(
         "feature": "replay",
         "dataset": str(dataset_path),
         "ai_provider": ai_provider,
+        "model": config.ai_model,
+        "reasoning_effort": config.ai_reasoning_effort,
+        "ai_roles": ai_roles.role_report_snapshot(config),
         "realtime_burst_debounce_seconds": config.realtime_burst_debounce_seconds,
         "elapsed_sec": elapsed,
         "summary": aggregate_replay(evals),
@@ -471,6 +474,8 @@ def run_replay_dataset_isolated(
     target: str | Path,
     *,
     ai_provider: str = "real",
+    model: str | None = None,
+    reasoning_effort: str | None = None,
     out_dir: str | Path | None = None,
     timeout: float = 600.0,
 ) -> dict[str, Any]:
@@ -478,6 +483,7 @@ def run_replay_dataset_isolated(
     files = _resolve_replay_files(target)
     all_case_dicts: list[dict[str, Any]] = []
     per_file_datasets: list[str] = []
+    ai_settings: dict[str, Any] = {}
     started = time.monotonic()
 
     debounce_seconds = config.realtime_burst_debounce_seconds
@@ -508,6 +514,11 @@ def run_replay_dataset_isolated(
         # 与 supervisor._child_env() 同口径透传父进程当前生效的非密钥 AI/角色/阈值配置，
         # 同时把数据/缓存/暂存设置文件全部指向隔离临时目录，防止设置页配置丢失或触碰真实目录。
         env = _child_env()
+        # 只覆盖子进程主通道。角色档案保留原始值，由 worker 在新主通道上解析继承关系。
+        if model is not None:
+            env["AI_MODEL"] = model
+        if reasoning_effort is not None:
+            env["AI_REASONING_EFFORT"] = reasoning_effort
         env.pop("DB_PATH", None)
         env["BRIEFDESK_DATA_DIR"] = str(isolated_data)
         env["BRIEFDESK_CACHE_DIR"] = str(isolated_cache)
@@ -554,6 +565,10 @@ def run_replay_dataset_isolated(
                     f"replay 隔离子进程失败（exit={proc.returncode}，数据集={ds_file}）:\n{detail}"
                 )
             sub_payload = json.loads(out_json.read_text(encoding="utf-8"))
+            snapshot = {key: sub_payload[key] for key in ("model", "reasoning_effort", "ai_roles")}
+            if ai_settings and ai_settings != snapshot:
+                raise RuntimeError("各回放数据集的生效 AI 配置不一致，无法合并报告")
+            ai_settings = snapshot
             per_file_datasets.append(str(ds_file))
             all_case_dicts.extend(sub_payload.get("cases") or [])
 
@@ -564,6 +579,7 @@ def run_replay_dataset_isolated(
         "feature": "replay",
         "dataset": per_file_datasets[0] if len(per_file_datasets) == 1 else per_file_datasets,
         "ai_provider": ai_provider,
+        **ai_settings,
         "realtime_burst_debounce_seconds": debounce_seconds,
         "pipeline_settings": pipeline_settings,
         "elapsed_sec": round(time.monotonic() - started, 3),

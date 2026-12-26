@@ -1083,10 +1083,18 @@ class TestImportCurrent:
             return bench_store.build_classify_cases_from_rows(rows)
 
         monkeypatch.setitem(bench_store.CASE_BUILDERS, "classify", build_classify)
-        result = await bench_router.import_current_list(category=None, verified="unverified", q=None, source_group=None, min_msg_time=None, hide_expired=False, filter_now=None)
-        assert set(result["paths"]) == {"classify", "dedup", "merge", "title"}
-        for feature, path in result["paths"].items():
-            payload = json.loads(Path(path).read_text(encoding="utf-8"))
+        with patch.object(config, "merge_window_minutes", 10):
+            result = await bench_router.import_current_list(
+                category=None, verified="unverified", q=None, source_group=None,
+                min_msg_time=None, hide_expired=False, filter_now=None,
+            )
+        features = ("classify", "dedup", "merge", "title")
+        assert set(result["paths"]) == set(features)
+        for feature in features:
+            path = self.cases_dir / f"{feature}.fromweb.json"
+            assert Path(result["paths"][feature]) == path
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            assert payload["feature"] == feature
             found = []
             for case in payload["cases"]:
                 assert case["source_kind"] == "real" and case["origin"] == "cards"

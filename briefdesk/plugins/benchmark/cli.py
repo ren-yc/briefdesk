@@ -524,6 +524,8 @@ def main(argv: list[str] | None = None) -> int:
             payload = run_replay_dataset_isolated(
                 args.replay,
                 ai_provider=args.ai_provider,
+                model=args.model,
+                reasoning_effort=args.reasoning_effort,
                 out_dir=out_dir,
             )
         except (DatasetError, FileNotFoundError, json.JSONDecodeError, RuntimeError) as e:

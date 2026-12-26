@@ -921,32 +921,50 @@ class TestReplayIsolationAndPipeline:
         assert called == []
         assert prod_db.read_bytes() == b"prod-sentinel"
 
-    def test_replay_isolated_passes_parent_ai_config_while_isolating_dirs(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(("overrides", "model", "effort"), [
+        ([], "custom-eval-model", "high"),
+        (["--model", "replay-model"], "replay-model", "high"),
+        (["--reasoning-effort", "low"], "custom-eval-model", "low"),
+        (["--model", "replay-model", "--reasoning-effort", "low"], "replay-model", "low"),
+    ])
+    def test_replay_cli_overrides_reach_isolated_worker_and_preserve_roles(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        overrides: list[str], model: str, effort: str,
     ) -> None:
         import subprocess
 
+        from briefdesk.config import Settings
         from briefdesk.plugins.benchmark import replay as replay_mod
         from briefdesk.plugins.benchmark import supervisor as bench_sup
 
+        # 空数据集走默认供应商的真实 worker 初始化，但不发起任何 AI 请求。
         ds = tmp_path / "replay.json"
         ds.write_text(json.dumps({"feature": "replay", "cases": []}), encoding="utf-8")
+        out = tmp_path / "reports"
+        monkeypatch.setenv("BRIEFDESK_KEYRING", "0")
+        monkeypatch.setenv("AI_API_KEY", "replay-key-sentinel")
+        monkeypatch.setenv("AI_JUDGE_API_KEY", "")
+        monkeypatch.setenv("AI_GEN_API_KEY", "")
+        parent = Settings(
+            _env_file=None, AI_MODEL="custom-eval-model", AI_REASONING_EFFORT="high",
+            AI_API_BASE="http://127.0.0.1:11434/v1", AI_JUDGE_MODEL="judge-model",
+            AI_JUDGE_REASONING_EFFORT="medium",
+        )
+        for module in (bench_cli, replay_mod, bench_sup):
+            monkeypatch.setattr(module, "config", parent)
         captured_env: dict[str, str] = {}
+        real_run = subprocess.run
 
-        def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-            captured_env.update(kwargs.get("env") or {})
-            out_idx = cmd.index("--out-json") + 1
-            Path(cmd[out_idx]).write_text(
-                json.dumps({"cases": []}), encoding="utf-8"
-            )
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        def capture_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            captured_env.update(kwargs["env"])
+            return real_run(cmd, **kwargs)
 
-        monkeypatch.setattr(bench_sup.config, "ai_model", "custom-eval-model")
-        monkeypatch.setattr(bench_sup.config, "ai_api_base", "http://127.0.0.1:11434/v1")
-        monkeypatch.setattr(replay_mod.subprocess, "run", _fake_run)
-
-        replay_mod.run_replay_dataset_isolated(ds, ai_provider="stub")
-        assert captured_env["AI_MODEL"] == "custom-eval-model"
+        monkeypatch.setattr(replay_mod.subprocess, "run", capture_run)
+        assert bench_cli.main(["--replay", str(ds), "--out", str(out), *overrides]) == 0
+        assert (parent.ai_model, parent.ai_reasoning_effort) == ("custom-eval-model", "high")
+        assert captured_env["AI_MODEL"] == model
+        assert captured_env["AI_REASONING_EFFORT"] == effort
+        assert captured_env["AI_GEN_MODEL"] == captured_env["AI_GEN_REASONING_EFFORT"] == ""
         assert captured_env["AI_API_BASE"] == "http://127.0.0.1:11434/v1"
         assert captured_env["AI_PSEUDONYMIZE_NAMES"] == "off"
         assert "DB_PATH" not in captured_env
@@ -955,6 +973,16 @@ class TestReplayIsolationAndPipeline:
             captured_env["BRIEFDESK_REPLAY_ROOT"]
         )
         assert "BRIEFDESK_BENCH_AI_PROFILE" in captured_env
+        (report_path,) = out.glob("replay-*.json")
+        raw = report_path.read_text(encoding="utf-8")
+        assert "replay-key-sentinel" not in raw and "api_key" not in raw.lower()
+        assert parent.ai_api_base not in raw
+        payload = json.loads(raw)
+        assert (payload["model"], payload["reasoning_effort"]) == (model, effort)
+        judge, gen = payload["ai_roles"]["judge"], payload["ai_roles"]["gen"]
+        assert (judge["model"], judge["reasoning_effort"]) == ("judge-model", "medium")
+        assert (gen["model"], gen["reasoning_effort"]) == (model, effort)
+        assert judge["active"] is True and gen["active"] is False
 
     async def test_replay_worker_applies_bench_ai_profile_before_provider(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_db: Any
