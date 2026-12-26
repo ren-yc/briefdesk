@@ -26,7 +26,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
-from briefdesk.db import get_item_member_msg_ids, get_items_page
+from briefdesk.db import get_item_member_msg_ids, get_items_page, storage_lock
 from briefdesk.plugins.benchmark import recorder as bench_recorder
 from briefdesk.plugins.benchmark import store as bench_store
 from briefdesk.plugins.benchmark import supervisor
@@ -125,23 +125,22 @@ async def import_current_list(
                 break  # 防死循环兜底
         return rows
 
-    # 当前视图卡片（未核实/备忘录等，正样本）+ 已忽略卡片（噪声样本：AI
-    # 误分类的闲聊，期望模型不分类）。忽略行恒被纳入，与当前视图无关。
-    view_rows = await _fetch_rows(verified)
-    kept_rows = [r for r in view_rows if not bench_store._is_noise(r)]
-    noise_rows = await _fetch_rows("ignored")
-    seen_ids = {r.get("id") for r in kept_rows}
-    noise_rows = [r for r in noise_rows if r.get("id") not in seen_ids]
-    classify_rows = kept_rows + noise_rows
+    # 单页查询不能阻止合并在翻页或补齐成员前转移归属。与生产写入共用锁，
+    # 只在锁内组装两个视图的快照，用例构造和文件写入均在锁外。
+    async with storage_lock:
+        view_rows = await _fetch_rows(verified)
+        kept_rows = [r for r in view_rows if not bench_store._is_noise(r)]
+        noise_rows = await _fetch_rows("ignored")
+        seen_ids = {r.get("id") for r in kept_rows}
+        noise_rows = [r for r in noise_rows if r.get("id") not in seen_ids]
+        classify_rows = kept_rows + noise_rows
 
-    # 批量补齐卡片底层全成员（连发 + 合并吸收），避免导出用例缺失非头成员防泄漏证据
-    all_item_ids = [str(r["id"]) for r in classify_rows if r.get("id")]
-    if all_item_ids:
-        member_map = await get_item_member_msg_ids(all_item_ids)
+        member_map = await get_item_member_msg_ids([str(r["id"]) for r in classify_rows])
         for r in classify_rows:
-            iid = str(r.get("id") or "")
-            if iid and iid in member_map:
-                r["member_msg_ids"] = list(member_map[iid])
+            members = member_map.get(str(r["id"]))
+            if not members:  # 单条卡也应有头消息，空集合不能当作单条卡导出。
+                raise HTTPException(409, "卡片成员信息缺失，未导出，请刷新列表后重试")
+            r["member_msg_ids"] = list(members)
 
     exported: dict[str, int] = {}
     paths: dict[str, str] = {}

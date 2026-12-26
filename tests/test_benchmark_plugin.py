@@ -1068,7 +1068,8 @@ class TestImportCurrent:
         await self.conn.close()
         store_patcher.stop()
         self._tmp.cleanup()
-    async def test_import_current_preserves_non_head_and_absorbed_members(self):
+
+    async def test_import_current_preserves_non_head_and_absorbed_members(self, monkeypatch):
         row = await briefdesk_db._fetchone(self.conn, "SELECT id FROM items WHERE source_msg_id='m5'")
         assert row is not None
         await self.conn.executemany(
@@ -1076,7 +1077,14 @@ class TestImportCurrent:
             [("fixture-burst", row["id"], "bench", mid, index, "2026-01-01") for index, mid in enumerate(("m5-tail", "absorbed-message"), 1)],
         )
         await self.conn.commit()
+
+        def build_classify(rows):
+            assert not briefdesk_db.storage_lock.locked()
+            return bench_store.build_classify_cases_from_rows(rows)
+
+        monkeypatch.setitem(bench_store.CASE_BUILDERS, "classify", build_classify)
         result = await bench_router.import_current_list(category=None, verified="unverified", q=None, source_group=None, min_msg_time=None, hide_expired=False, filter_now=None)
+        assert set(result["paths"]) == {"classify", "dedup", "merge", "title"}
         for feature, path in result["paths"].items():
             payload = json.loads(Path(path).read_text(encoding="utf-8"))
             found = []
@@ -1088,6 +1096,86 @@ class TestImportCurrent:
             for message in found:
                 assert set(message["member_msg_ids"]) == {"m5", "m5-tail", "absorbed-message"}
                 assert message["session_id"] == "s2" and message["source"] == "bench"
+
+    async def test_import_current_keeps_snapshot_during_absorption(self, monkeypatch):
+        common = {
+            "source": "bench", "session_id": "demo", "source_group": "示例群",
+            "category": "活动通知",
+        }
+        survivor = await insert_item({
+            **common, "source_msg_id": "original", "title": "读书会", "msg_time": 4000,
+            "source_quote": "读书会报名",
+        })
+        quote = "地点调整\n改在图书馆"
+        absorbed, inserted = await briefdesk_db.insert_item_with_burst_markers(
+            {**common, "source_msg_id": "head", "title": "地点调整", "msg_time": 4100,
+             "source_quote": quote},
+            [("bench", "head", "地点调整"), ("bench", "tail", "改在图书馆")],
+            burst_id="head",
+        )
+        assert inserted
+        lock = briefdesk_db.storage_lock
+        # 竞争会把全局锁绑定到当前测试的事件循环，结束时还原。
+        monkeypatch.setattr(lock, "_loop", None)
+        ready = asyncio.Event()
+
+        async def absorb():
+            # 持锁时让导出继续读；未持锁时先完成吸收，确定性复现旧正文配空成员。
+            if lock.locked():
+                ready.set()
+            async with lock:
+                await briefdesk_db.merge_absorbed_item(
+                    survivor, absorbed, absorb_source="bench", absorb_msg_id="head",
+                    title="读书会地点调整", key_info="", source_quote="读书会报名\n" + quote,
+                    subject="", start="", end="", msg_time=4100, image_urls="",
+                )
+            ready.set()
+
+        async def read_page(**kwargs):
+            kwargs["limit"] = 2  # 首页恰好读到两张待合并卡，后续仍须翻页并查询忽略视图。
+            page = await briefdesk_db.get_items_page(**kwargs)
+            if kwargs["verified"] == "unverified" and kwargs["offset"] == 0:
+                assert page["items"][0]["id"] == absorbed
+                writers.create_task(absorb())
+                await ready.wait()
+            return page
+
+        monkeypatch.setattr(bench_router, "get_items_page", read_page)
+        async with asyncio.TaskGroup() as writers:
+            result = await bench_router.import_current_list(
+                category=None, verified="unverified", q=None, source_group=None,
+                min_msg_time=None, hide_expired=False, filter_now=None,
+            )
+        members = await briefdesk_db.get_item_member_msg_ids([absorbed, survivor])
+        assert members[absorbed] == ()
+        assert set(members[survivor]) == {"original", "head", "tail"}
+        assert result["cards"] == 10 and result["noise"] == 1
+        titles = json.loads(Path(result["paths"]["title"]).read_text(encoding="utf-8"))
+        messages = {c["message"]["source_msg_id"]: c["message"] for c in titles["cases"]}
+        assert messages["head"]["content"] == quote
+        assert messages["head"]["member_msg_ids"] == ["head", "tail"]
+        assert messages["head"]["is_burst"] is True
+        assert messages["original"]["content"] == "读书会报名"
+        assert messages["original"]["member_msg_ids"] == ["original"]
+
+    async def test_import_current_rejects_vanished_card_before_export(self, monkeypatch):
+        from fastapi import HTTPException
+
+        # 模拟绕过应用锁的删除，真实查询仍会为已消失的忽略卡返回空元组。
+        async def delete_before_lookup(item_ids):
+            ignored = await briefdesk_db.get_items(verified="ignored")
+            assert await briefdesk_db.delete_items([ignored[0]["id"]]) == 1
+            return await briefdesk_db.get_item_member_msg_ids(item_ids)
+
+        monkeypatch.setattr(bench_router, "get_item_member_msg_ids", delete_before_lookup)
+        with pytest.raises(HTTPException) as exc:
+            await bench_router.import_current_list(
+                category=None, verified="unverified", q=None, source_group=None,
+                min_msg_time=None, hide_expired=False, filter_now=None,
+            )
+        assert exc.value.status_code == 409
+        assert not briefdesk_db.storage_lock.locked()
+        assert not list(self.cases_dir.iterdir())
 
     async def test_import_current_exports_four_features(self):
         # 直接调用 handler：Query 默认值需显式传 None（FastAPI 层会注入真实值）

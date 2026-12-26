@@ -400,7 +400,9 @@ Routes: `GET /api/items`, `POST /api/items/:id/verify`, `POST /api/items/:id/rec
 
 **逐消息证据**：取证逐消息检查自身底层 ID，不能由正常 context 或其他候选补足；显式连发至少需要两个去重成员，否则传播残缺标记。程序化 judge builder 默认使用无持久化中性名称，占位符为 `[PERSON]` 与 `[GROUP]`，调用者可显式注入隔离注册表的假名化策略。回归：`test_each_message_and_declared_burst_require_their_own_evidence`、`test_default_programmatic_judge_builders_use_nonpersistent_neutral_names`。
 
-**回放配置与结果类型**：回放专属环境冻结并下传生效的 `IGNORE_SELF`、`MERGE_WINDOW_MINUTES`、`MERGE_MAX_CANDIDATES` 及连发防抖值，汇总报告以 `pipeline_settings` 记录快照。报告标记为 `replay-report-v1`，目录枚举同时排除新标记和明确的旧报告结构，输出与输入同目录不会在下次运行混入报告。当前列表导出通过真实 handler 回归核对非头和吸收成员、会话与真实来源；处理记录提示并列分类、去重、合并、附着和标题计数。回归：`test_replay_freezes_self_and_merge_settings_and_skips_own_reports`、`test_replay_disabled_merge_matches_actual_pipeline_setting`、`test_import_current_preserves_non_head_and_absorbed_members`、`test_recorded_export_toast_includes_classification_count`。
+**回放配置与结果类型**：回放专属环境冻结并下传生效的 `IGNORE_SELF`、`MERGE_WINDOW_MINUTES`、`MERGE_MAX_CANDIDATES` 及连发防抖值，汇总报告以 `pipeline_settings` 记录快照。报告标记为 `replay-report-v1`，目录枚举同时排除新标记和明确的旧报告结构，输出与输入同目录不会在下次运行混入报告。处理记录提示并列分类、去重、合并、附着和标题计数。回归：`test_replay_freezes_self_and_merge_settings_and_skips_own_reports`、`test_replay_disabled_merge_matches_actual_pipeline_setting`、`test_recorded_export_toast_includes_classification_count`。
+
+**当前列表导出**：`import-current` 在生产写入共用的 `storage_lock` 内读完当前视图与忽略视图的所有分页，并为卡片补齐头消息、连发和吸收成员，避免并发合并后旧正文与新归属错配。成员缺失或为空时返回 HTTP 409，不写入任何用例；快照完整后才在锁外构造、校验并写入用例。回归：`test_import_current_preserves_non_head_and_absorbed_members`、`test_import_current_keeps_snapshot_during_absorption`、`test_import_current_rejects_vanished_card_before_export`。
 
 **判重测量的两条契约**（`engine._run_dedup` + `_ProbeDedupEngine`）：基准必须与生产同路径，否则量出来的不是同一件事——
 
