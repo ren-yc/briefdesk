@@ -7,8 +7,10 @@ from pathlib import Path
 
 import pytest
 
+from briefdesk.plugins.benchmark.schema import canonical_case_digest
 from scripts.eval_denominators import (
     acceptance_denominator,
+    acceptance_denominator_detailed,
     check_disjoint,
     collect_cases,
     comparison_denominator,
@@ -123,6 +125,85 @@ def test_acceptance_denominator_only_manual() -> None:
     ]
     kept = acceptance_denominator(cases)
     assert {c["id"] for c in kept} == {"m"}
+
+
+@pytest.mark.parametrize("damage", ["missing", "empty", "self"])
+def test_verified_changed_head_excludes_reapproved_parent_despite_damaged_mapping(
+    damage: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts.mark_benchmark_manual import build_manual_case, case_content_digest
+    from tests.test_judge_evidence_and_training_v2 import (
+        TestReviewReapprovalAndCompleteness,
+    )
+
+    _, manual, source, edited = TestReviewReapprovalAndCompleteness.approved_changed_head(
+        tmp_path, monkeypatch
+    )
+    log = manual / "annotations.log"
+    row = json.loads(log.read_bytes())
+    del row["original_ids"]
+    if damage != "missing":
+        row["original_ids"] = {} if damage == "empty" else {edited["id"]: edited["id"]}
+
+    # 模拟旧审批工具已经将变化后的源再次写入，两个落盘摘要都能通过核验。
+    source["note"] = "源候选再次变化"
+    parent = build_manual_case("attach", source)
+    target = json.loads((manual / "attach.json").read_bytes())["cases"][0]
+    _write_dataset(manual / "attach.json", "attach", [parent, target])
+    cid = source["id"]
+    second = {
+        "digest_version": 2, "ids": [cid], "case_features": {cid: "attach"},
+        "content_digests": {cid: canonical_case_digest("attach", parent)},
+        "source_digests": {cid: case_content_digest(source)}, "actions": {cid: "approve"},
+    }
+    log.write_text(json.dumps(row) + "\n" + json.dumps(second), encoding="utf-8")
+    cases, _, _ = collect_cases([manual])
+    kept, stats = acceptance_denominator_detailed(cases, verify_audit=True)
+    assert [c["id"] for c in kept] == [edited["id"]]
+    assert stats["superseded_parents"] == 1 and stats["audit_digest_mismatch"] == 0
+
+    # 最终摘要已失效的目标无权排除源；只含功能与摘要的历史行仍能核验。
+    target["note"] = "未经核定的修改"
+    _write_dataset(manual / "attach.json", "attach", [parent, target])
+    minimal = {key: second[key] for key in ("digest_version", "case_features", "content_digests")}
+    log.write_text(json.dumps(row) + "\n" + json.dumps(minimal), encoding="utf-8")
+    cases, _, _ = collect_cases([manual])
+    assert [c["id"] for c in acceptance_denominator(cases, verify_audit=True)] == [cid]
+
+
+def test_edited_attach_preserves_inherited_parent_with_different_candidate(tmp_path: Path) -> None:
+    parent: dict[str, object] = {
+        "id": "earlier", "origin": "manual", "source_kind": "real",
+        "head": {"msg_id": "head", "content": "虚构头卡"},
+        "candidate": {"msg_id": "first", "content": "第一条补充"},
+        "expected": {"attach": True},
+    }
+    edited: dict[str, object] = {
+        **parent, "id": "current", "parent_case_ids": ["earlier"],
+        "candidate": {"msg_id": "second", "content": "第二条补充"},
+    }
+    _write_dataset(tmp_path / "attach.json", "attach", [parent, edited])
+    audit = {
+        "digest_version": 2, "features": ["attach"],
+        "content_digests": {c["id"]: canonical_case_digest("attach", c) for c in (parent, edited)},
+        "actions": {"earlier": "approve", "current": "edit_approve"},
+    }
+    (tmp_path / "annotations.log").write_text(json.dumps(audit), encoding="utf-8")
+    cases, _, _ = collect_cases([tmp_path])
+    assert acceptance_denominator(cases, verify_audit=True) == cases
+
+
+@pytest.mark.parametrize("ids", ["case", {"case": True}, [["case"]], ["other"], ["case", "case"]])
+def test_latest_final_id_list_must_match_digests(tmp_path: Path, ids: object) -> None:
+    from scripts.eval_denominators import load_audit_digests
+
+    log = tmp_path / "annotations.log"
+    row = {"digest_version": 2, "case_features": {"case": "attach"}, "content_digests": {"case": "digest"}}
+    good, bad = json.dumps(row), json.dumps({**row, "ids": ids})
+    log.write_text(good + "\n" + bad, encoding="utf-8")
+    assert load_audit_digests([log]) == ({}, 0, 1)
+    log.write_text(bad + "\n" + good, encoding="utf-8")
+    assert load_audit_digests([log]) == ({("attach", "case"): {"digest"}}, 0, 0)
 
 
 def test_check_disjoint_flags_any_origin() -> None:

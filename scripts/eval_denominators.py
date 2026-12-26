@@ -158,14 +158,31 @@ def summarize(
     return sorted((k[0], k[1], k[2], n) for k, n in counts.items())
 
 
+def _matching_final_ids(row: dict[str, Any]) -> bool:
+    """旧行可只用最终摘要键声明 ID；显式 ids 必须逐一对应，不能重复。"""
+    if "ids" not in row:
+        return True
+    ids = row["ids"]
+    final_ids = row["content_digests"].keys()
+    return (
+        isinstance(ids, list)
+        and all(isinstance(cid, str) for cid in ids)
+        and len(ids) == len(final_ids)
+        and set(ids) == final_ids
+    )
+
+
 def load_audit_digests(
     audit_paths: list[Path],
+    *,
+    latest_rows: dict[tuple[str, str, str], dict[str, Any]] | None = None,
 ) -> tuple[dict[tuple[str, str], set[str]], int, int]:
     """读取 annotations.log，返回 `({(feature, id): {final_digest}}, legacy_rows, corrupted_rows)`。
 
     仅认可 `digest_version >= 2` 的最终落盘规范摘要行；旧版候选摘要行计数记入
     `legacy_rows` 而不放行（要求重新人工核对）。若某份审计日志存在截断/损坏行，
     整份文件视为不可信（不回退到损坏行之前的旧摘要），计数记入 `corrupted_rows`。
+    需要核对血缘时，按 (feature, id, digest) 同步返回对应最新行，避免二次读取漂移。
     """
     digests: dict[tuple[str, str], set[str]] = {}
     legacy_rows = 0
@@ -183,7 +200,7 @@ def load_audit_digests(
             continue
         # 同一份审计日志内按行序以最后一次 digest_version>=2 审批覆盖旧摘要，
         # 防止已修正的黄金用例被回滚/篡改回废弃旧版仍通过校验；跨多份日志取并集。
-        latest_in_file: dict[tuple[str, str], str] = {}
+        latest_in_file: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
         file_corrupted = False
         for line in text.split("\n"):
             stripped = line.strip()
@@ -231,7 +248,8 @@ def load_audit_digests(
             for cid, digest in content_digests.items():
                 if (
                     not isinstance(cid, str)
-                    or not cid.strip()
+                    or not cid
+                    or cid != cid.strip()
                     or not isinstance(digest, str)
                     or not digest.strip()
                 ):
@@ -247,11 +265,28 @@ def load_audit_digests(
                     corrupted_rows += 1
                     file_corrupted = True
                     break
-                latest_in_file[(feat, cid)] = digest
+                # 重新插入，保留各最终 ID 最后一次核定的行序。
+                latest_in_file.pop((feat, cid), None)
+                latest_in_file[(feat, cid)] = (digest, entry)
+        # 同一批有多个目标时只核验一次，已被全部替代的旧行不参与身份判断。
+        latest_batches = {id(row): row for _, row in latest_in_file.values()}
+        for row in latest_batches.values():
+            if not _matching_final_ids(row):
+                corrupted_rows += 1
+                file_corrupted = True
         if not file_corrupted:
-            for key, digest in latest_in_file.items():
+            for key, (digest, entry) in latest_in_file.items():
                 digests.setdefault(key, set()).add(digest)
+                if latest_rows is not None:
+                    latest_rows[(*key, digest)] = entry
     return digests, legacy_rows, corrupted_rows
+
+
+def _attach_lineage_key(case: Mapping[str, Any], case_id: str) -> tuple[str, str, str]:
+    """换头不改变附着候选消息；不把继承的其他消息血缘误判为重复核定。"""
+    raw = case.get("_raw_case")
+    candidate = (raw if isinstance(raw, Mapping) else case)["candidate"]
+    return case_id, candidate.get("source", "bench"), candidate["msg_id"]
 
 
 def acceptance_denominator_detailed(
@@ -266,10 +301,13 @@ def acceptance_denominator_detailed(
         "rejected_source_kind": 0,
         "unaudited_manual": 0,
         "audit_digest_mismatch": 0,
+        "superseded_parents": 0,
         "legacy_audit_rows": 0,
         "corrupted_audit_rows": 0,
     }
     audited: dict[tuple[str, str], set[str]] = {}
+    latest_rows: dict[tuple[str, str, str], dict[str, Any]] = {}
+    superseded: set[tuple[str, str, str]] = set()
     if verify_audit:
         paths_to_read: list[Path] = list(audit_paths or [])
         if not paths_to_read:
@@ -279,7 +317,7 @@ def acceptance_denominator_detailed(
                 if c.get("_dir")
             }
             paths_to_read = [d / "annotations.log" for d in sorted(dirs)]
-        audited, legacy_rows, corrupted_rows = load_audit_digests(paths_to_read)
+        audited, legacy_rows, corrupted_rows = load_audit_digests(paths_to_read, latest_rows=latest_rows)
         stats["legacy_audit_rows"] = legacy_rows
         stats["corrupted_audit_rows"] = corrupted_rows
 
@@ -308,7 +346,25 @@ def acceptance_denominator_detailed(
             if actual_digest not in expected_digests:
                 stats["audit_digest_mismatch"] += 1
                 continue
+            # 旧工具可能已把换头前的源再次批准。只有通过最终摘要校验的编辑目标
+            # 能排除同一候选消息的父记录；映射损坏时不从父列表猜选一个原始 ID。
+            row = latest_rows[feature, cid, actual_digest]
+            actions = row.get("actions")
+            if feature == "attach" and isinstance(actions, dict) and actions.get(cid) == "edit_approve":
+                parents = payload.get("parent_case_ids", [])
+                originals = row.get("original_ids")
+                original = originals.get(cid) if isinstance(originals, dict) else None
+                if isinstance(original, str) and original != cid and original in parents:
+                    parents = [original]
+                superseded.update(_attach_lineage_key(case, parent) for parent in parents if parent != cid)
         kept.append(case)
+    if superseded:
+        filtered = [
+            case for case in kept
+            if case.get("feature") != "attach" or _attach_lineage_key(case, case["id"]) not in superseded
+        ]
+        stats["superseded_parents"] = len(kept) - len(filtered)
+        kept = filtered
     return kept, stats
 
 
@@ -762,6 +818,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"警告：剔除 {acc_stats['audit_digest_mismatch']} 条摘要不匹配的 manual 用例"
                 "（可能被手工篡改或仅含旧版候选摘要，需重新核对）"
             )
+        if acc_stats["superseded_parents"]:
+            print(f"警告：剔除 {acc_stats['superseded_parents']} 条与已核定附着目标重复的父用例")
         if acc_stats["corrupted_audit_rows"]:
             print(
                 f"警告：annotations.log 存在 {acc_stats['corrupted_audit_rows']} 行损坏记录，"

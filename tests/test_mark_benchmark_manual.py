@@ -22,6 +22,7 @@ import pytest
 from briefdesk.plugins.benchmark.schema import canonical_case_digest
 from scripts.eval_denominators import acceptance_denominator, collect_cases
 from scripts.mark_benchmark_manual import (
+    _approve_entries,
     build_review_sheet,
     case_content_digest,
     load_candidates,
@@ -2098,6 +2099,126 @@ def test_interactive_feature_filter_and_limit(
     payload = _manual_payload(manual_dir, "dedup")
     assert [case["id"] for case in payload["cases"]] == ["case-dd"]
     assert not (manual_dir / "classify.json").exists()
+
+
+@pytest.mark.parametrize("damage", ["missing", "empty", "self"])
+@pytest.mark.parametrize("route", ["interactive", "batch"])
+def test_changed_head_requires_original_mapping_before_reapproval(
+    damage: str, route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_judge_evidence_and_training_v2 import (
+        TestReviewReapprovalAndCompleteness as Reviews,
+    )
+    from tests.test_judge_evidence_and_training_v2 import (
+        TestTrainingExportBoundaryRepairs as Samples,
+    )
+
+    cases, manual, source, edited = Reviews.approved_changed_head(tmp_path, monkeypatch)
+    audit_path = manual / "annotations.log"
+    row = json.loads(audit_path.read_bytes())
+    assert row.pop("original_ids") == {edited["id"]: source["id"]}
+    if damage != "missing":
+        row["original_ids"] = {} if damage == "empty" else {edited["id"]: edited["id"]}
+    audit_path.write_text(json.dumps(row), encoding="utf-8")
+    source["note"] = "源候选再次变化"
+    Samples.write_cases(cases, "attach.candidates.json", "attach", [source])
+    if route == "batch":
+        # 有同名候选也不足以证明未改 ID，它的摘要不是审计中的源摘要。
+        _write_fromweb(cases, "attach", [edited])
+        _write_fromweb(cases, "dedup", [_dedup_case("unrelated")])
+        args = _approve_argv(cases, manual, _ids_file(tmp_path, ["unrelated", source["id"]]))
+    else:
+        _feed_input(monkeypatch, ["y"])
+        args = ["--cases-dir", str(cases), "--manual-dir", str(manual), "--interactive"]
+
+    before = Reviews.snapshot(manual)
+    assert main(args) == 2
+    assert Reviews.snapshot(manual) == before
+    collected, _, _ = collect_cases([manual])
+    assert [case["id"] for case in acceptance_denominator(collected, verify_audit=True)] == [edited["id"]]
+
+
+@pytest.mark.parametrize("bad_id", ["", " \t", " leading", "trailing "])
+@pytest.mark.parametrize("route", ["interactive", "batch", "original", "final"])
+def test_approval_refuses_untrimmed_ids(
+    bad_id: str, route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    manual = tmp_path / "data" / "manual"
+    original = "valid" if route == "final" else bad_id
+    source = _classify_case(original)
+    _write_fromweb(cases, "classify", [source])
+    if route == "interactive":
+        _feed_input(monkeypatch, ["y"])
+        assert main(["--cases-dir", str(cases), "--manual-dir", str(manual), "--interactive"]) == 2
+    elif route == "batch":
+        if original.strip():
+            # 不应把选中的非法 ID 悄悄裁成另一个合法候选。
+            _write_fromweb(cases, "classify", [source, _classify_case(original.strip())])
+        assert main(_approve_argv(cases, manual, _ids_file(tmp_path, [original]))) != 0
+    else:
+        edited = _classify_case(bad_id if route == "final" else "valid")
+        edited["parent_case_ids"] = [original]
+        assert _approve_entries(
+            [(original, None)], candidates={original: ("classify", source)}, sources={},
+            ambiguous={}, cases_dir=cases, manual_dir=manual, dry_run=False,
+            edited_cases={original: edited},
+        ) == 1
+    assert not manual.exists()
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+def test_unchanged_id_can_be_reapproved_without_mapping_or_ids(
+    inherited: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_judge_evidence_and_training_v2 import (
+        TestTrainingExportBoundaryRepairs,
+    )
+
+    cases = tmp_path / "cases"
+    manual = tmp_path / "data" / "manual"
+    source = TestTrainingExportBoundaryRepairs.case("attach", id="unchanged")
+    if inherited:
+        source["parent_case_ids"] = ["earlier"]
+    _write_fromweb(cases, "attach", [source])
+    args = ["--cases-dir", str(cases), "--manual-dir", str(manual), "--interactive"]
+    _feed_input(monkeypatch, ["e", "y", "", "", "", "", "y"])
+    assert main(args) == 0
+    log = manual / "annotations.log"
+    row = json.loads(log.read_bytes())
+    assert "original_ids" not in row and row.pop("ids") == ["unchanged"]
+    log.write_text(json.dumps(row), encoding="utf-8")
+    _feed_input(monkeypatch, ["y"])
+    assert main([*args, "--include-approved"]) == 0
+    assert len(log.read_text(encoding="utf-8").splitlines()) == 2
+    assert _manual_payload(manual, "attach")["cases"][0]["expected"]["attach"] is True
+
+
+@pytest.mark.parametrize("overrides", [
+    None, {"original_ids": {"other": "source"}},
+    {"ids": None}, {"ids": "case"}, {"ids": {"case": True}}, {"ids": [None]},
+    {"ids": []}, {"ids": ["case", "case"]}, {"ids": ["other"]}, {"ids": ["case", "extra"]},
+])
+def test_latest_audit_invalid_final_ids_or_missing_source_refuses_review(
+    overrides: dict[str, Any] | None, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    cases = tmp_path / "cases"
+    manual = tmp_path / "data" / "manual"
+    _write_fromweb(cases, "classify", [_classify_case("case")])
+    args = _approve_argv(cases, manual, _ids_file(tmp_path, ["case"]))
+    assert main(args) == 0
+    log = manual / "annotations.log"
+    row = json.loads(log.read_bytes())
+    del row["ids"]
+    if overrides is None:
+        row = {key: row[key] for key in ("digest_version", "case_features", "content_digests")}
+    else:
+        row.update(overrides)
+    log.write_text(json.dumps(row), encoding="utf-8")
+    before = {p: p.read_bytes() for p in manual.iterdir()}
+    assert main(args) == 2
+    assert "审计" in capsys.readouterr().err
+    assert {p: p.read_bytes() for p in manual.iterdir()} == before
 
 
 def test_interactive_skips_approved_by_default_and_rechecks_stale(

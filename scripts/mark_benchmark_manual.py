@@ -66,7 +66,7 @@ import tempfile
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 # 使脚本可直接运行（python scripts/mark_benchmark_manual.py）
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -337,6 +337,10 @@ def case_content_digest(case: dict[str, Any]) -> str:
     return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
 
 
+def _valid_case_id(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and bool(value) and value == value.strip()
+
+
 def _candidate_label(feature: str, case: dict[str, Any]) -> str:
     """候选来源标识：功能 + origin，歧义 id 的报错里能说清是哪一条。"""
     origin = case.get("origin")
@@ -407,8 +411,8 @@ def load_candidates(
             if not isinstance(entry, dict):
                 continue
             case_id = entry.get("id")
-            if not isinstance(case_id, str) or not case_id:
-                warnings.append(f"{path.name} 里有缺 id 的用例，已跳过")
+            if not _valid_case_id(case_id):
+                warnings.append(f"{path.name} 里有 id 缺失、为空或带首尾空白的用例，已跳过")
                 continue
             if case_id in candidates:
                 if case_id not in ambiguous:
@@ -875,6 +879,8 @@ def parse_ids_file(
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
+        if line != raw_line:
+            raise SafetyError("ids 文件中的用例行带首尾空白，不能自动裁剪后批准其它 ID")
         case_id = line
         digest: str | None = None
         if known_ids is None or line not in known_ids:
@@ -902,13 +908,14 @@ def build_manual_case(feature: str, source_case: dict[str, Any]) -> dict[str, An
 
     if "feature" in source_case and source_case["feature"] != feature:
         raise DatasetError("候选显式 feature 与审批入口冲突")
+    if not _valid_case_id(source_case.get("id")):
+        raise DatasetError("用例 ID 必须是非空且无首尾空白的字符串")
     sk = _source_kind_of(source_case)
     if sk != "real":
         raise DatasetError(
             f"拒绝写入人工核对集：source_kind={sk!r}（仅允许 source_kind='real' 进入验收分母）"
         )
     validated = validate_case(feature, source_case)
-    validated["id"] = str(source_case["id"])
     validated["origin"] = "manual"
     validated["source_kind"] = "real"
     return validated
@@ -936,7 +943,7 @@ def _validate_existing_cases(
                 f"既有手工核对集第 {index} 条不是对象，拒绝合并覆盖：{path}"
             )
         case_id = case.get("id")
-        if not isinstance(case_id, str) or not case_id:
+        if not _valid_case_id(case_id):
             raise SafetyError(
                 f"既有手工核对集第 {index} 条缺合法 id，拒绝合并覆盖：{path}"
             )
@@ -1036,59 +1043,70 @@ def _declared_categories(meta: dict[str, Any] | None) -> list[Any] | None:
     return categories if isinstance(categories, list) and categories else None
 
 
-def _load_source_reviews(manual_dir: Path) -> dict[tuple[str, str], tuple[str, str, str]]:
+def _load_source_reviews(
+    manual_dir: Path,
+    candidates: dict[str, tuple[str, dict[str, Any]]] | None = None,
+    ambiguous: dict[str, list[str]] | None = None,
+) -> dict[tuple[str, str], tuple[str, str, str]]:
     """只采信有效最新规范审计，返回源 ID 到最终 ID、源摘要与最终摘要。"""
+    from briefdesk.plugins.benchmark.schema import canonical_case_digest
     from scripts.eval_denominators import load_audit_digests
 
     path = manual_dir / _AUDIT_LOG_NAME
     if not path.exists():
         return {}
-    audited, _legacy, corrupted = load_audit_digests([path])
+    latest: dict[tuple[str, str, str], dict[str, Any]] = {}
+    _, _legacy, corrupted = load_audit_digests([path], latest_rows=latest)
     if corrupted:
-        raise SafetyError("人工审计日志损坏，不能判定最新源血缘，请修复后重审")
+        raise SafetyError("人工审计日志损坏，请检查最终 ID 集合与内容摘要是否一致，修复后重审")
     result: dict[tuple[str, str], tuple[str, str, str]] = {}
-    latest: dict[tuple[str, str], tuple[int, dict[str, Any], str]] = {}
     existing: dict[str, dict[str, dict[str, Any]]] = {}
     active_claims: dict[tuple[str, str], tuple[str, bool]] = {}
-    try:
-        for index, line in enumerate(path.read_text(encoding="utf-8").split("\n")):
-            if not line.strip():
-                continue
-            row = json.loads(line)
-            if row.get("digest_version", 0) < 2:
-                continue
-            for fid, digest in row.get("content_digests", {}).items():
-                feature = row.get("case_features", {}).get(fid)
-                if feature is None and len(row.get("features", [])) == 1:
-                    feature = row["features"][0]
-                if digest not in audited.get((feature, fid), set()):
-                    continue
-                latest[(feature, fid)] = (index, row, digest)
-        from briefdesk.plugins.benchmark.schema import canonical_case_digest
-
-        for (feature, fid), (_index, row, digest) in sorted(latest.items(), key=lambda entry: entry[1][0]):
+    previous_row = None
+    for (feature, fid, digest), row in latest.items():
+        if row is not previous_row:
             originals = row.get("original_ids", {})
-            if not isinstance(originals, dict) or not set(originals).issubset(set(row["ids"])):
+            if not isinstance(originals, dict) or not originals.keys() <= row["content_digests"].keys():
                 raise SafetyError("最新人工审计的原始 ID 映射键不属于本行最终集合")
-            source_digest = row.get("source_digests", {}).get(fid)
-            original = originals.get(fid, fid)
-            if not isinstance(original, str) or not original.strip() or original != original.strip() or not isinstance(source_digest, str) or not re.fullmatch(r"[0-9a-f]{16}", source_digest):
-                raise SafetyError("最新人工审计缺少合法源摘要或原始 ID，不能确认最终目标归属")
-            if feature not in existing:
-                existing[feature] = {str(case["id"]): case for case in read_manual_cases(manual_dir, feature)}
-            current = existing[feature].get(fid)
-            if current is not None and original != fid and original not in current.get("parent_case_ids", []):
+            previous_row = row
+        sources = row.get("source_digests")
+        source_digest = sources.get(fid) if isinstance(sources, dict) else None
+        if not isinstance(source_digest, str) or not re.fullmatch(r"[0-9a-f]{16}", source_digest):
+            raise SafetyError("最新人工审计缺少合法源摘要，不能确认最终目标归属")
+        if feature not in existing:
+            existing[feature] = {case["id"]: case for case in read_manual_cases(manual_dir, feature)}
+        current = existing[feature].get(fid)
+        parents = current.get("parent_case_ids", []) if current is not None else []
+        if fid in originals:
+            original = originals[fid]
+            if not _valid_case_id(original) or original == fid:
+                raise SafetyError("最新人工审计的原始 ID 非法或指向自身，不能确认最终目标归属")
+            if current is not None and original not in parents:
                 raise SafetyError("最新人工审计的原始 ID 与已核定父血缘不一致")
-            active = current is not None and canonical_case_digest(feature, current) == digest
-            key = (feature, original)
-            previous_claim = active_claims.get(key)
-            if previous_claim and previous_claim[0] != fid and previous_claim[1] and active:
-                raise SafetyError("同一源存在多份有效最终核定记录，拒绝自动选取或覆盖")
-            if previous_claim is None or active or not previous_claim[1]:
-                result[key] = (fid, source_digest, digest)
-                active_claims[key] = (fid, active)
-    except (OSError, ValueError, TypeError, AttributeError) as exc:
-        raise SafetyError("无法读取人工审计源血缘") from exc
+        else:
+            # 父血缘可能由候选继承。编辑后若有父记录，只有唯一同 ID 候选的
+            # 原始摘要仍吻合，才能证明没有改派生；不能把某个父 ID 猜作源。
+            actions = row.get("actions")
+            action = actions.get(fid) if isinstance(actions, dict) else None
+            if parents and action != "approve":
+                candidate = candidates.get(fid) if candidates else None
+                if (
+                    not candidate
+                    or (ambiguous and fid in ambiguous)
+                    or candidate[0] != feature
+                    or candidate[1].get("id") != fid
+                    or case_content_digest(candidate[1]) != source_digest
+                ):
+                    raise SafetyError("最新人工审计缺少原始 ID 映射，无法确认带父血缘的编辑目标归属")
+            original = fid
+        active = current is not None and canonical_case_digest(feature, current) == digest
+        key = (feature, original)
+        previous_claim = active_claims.get(key)
+        if previous_claim and previous_claim[0] != fid and previous_claim[1] and active:
+            raise SafetyError("同一源存在多份有效最终核定记录，拒绝自动选取或覆盖")
+        if previous_claim is None or active or not previous_claim[1]:
+            result[key] = (fid, source_digest, digest)
+            active_claims[key] = (fid, active)
     return result
 
 
@@ -1600,6 +1618,9 @@ def _approve_entries(
         print("错误：没有要标注的用例", file=sys.stderr)
         return 2
 
+    if not all(_valid_case_id(case_id) for case_id in ids):
+        print("错误：原始 ID 必须是非空且无首尾空白的字符串，整批拒绝", file=sys.stderr)
+        return 1
     unknown = [case_id for case_id in ids if case_id not in candidates]
     if unknown:
         print(
@@ -1680,6 +1701,9 @@ def _approve_entries(
     seen_final_ids: dict[str, str] = {}
     for case_id in ids:
         feature, source_case = candidates[case_id]
+        if source_case.get("id") != case_id:
+            invalid.append(f"{case_id}: 原始 ID 与候选自身 ID 不一致")
+            continue
         working = edited_map.get(case_id, source_case)
         is_edited = case_id in edited_map
         try:
@@ -1687,7 +1711,10 @@ def _approve_entries(
         except DatasetError as e:
             invalid.append(f"{case_id}: {e}")
             continue
-        final_id = str(manual_case["id"])
+        final_id = manual_case["id"]
+        if final_id != case_id and case_id not in manual_case["parent_case_ids"]:
+            invalid.append(f"{case_id}: 重新派生的目标缺少原始 ID 父血缘")
+            continue
         if final_id in seen_final_ids:
             invalid.append(
                 f"{case_id}: 修正后派生 id {final_id!r} 与本批另一条 {seen_final_ids[final_id]!r} 冲突"
@@ -1726,7 +1753,7 @@ def _approve_entries(
             for feat in ("classify", "replay")
             if feat in features
         }
-        source_reviews = _load_source_reviews(manual_dir)
+        source_reviews = _load_source_reviews(manual_dir, candidates, ambiguous)
     except SafetyError as e:
         print(f"错误：{e}", file=sys.stderr)
         return 2
@@ -2267,7 +2294,7 @@ def _run_interactive(
             if feature in candidate_features
         }
         previous_rejections = load_rejections(manual_dir)
-        source_reviews = _load_source_reviews(manual_dir)
+        source_reviews = _load_source_reviews(manual_dir, candidates, ambiguous)
     except SafetyError as e:
         print(f"错误：{e}", file=sys.stderr)
         return 2
