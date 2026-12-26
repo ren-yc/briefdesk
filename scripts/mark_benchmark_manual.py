@@ -1707,6 +1707,9 @@ def _approve_entries(
         working = edited_map.get(case_id, source_case)
         is_edited = case_id in edited_map
         try:
+            if is_edited and feature == "classify":
+                # 原始内容摘要只证明候选未变，不能让修正稿掩盖非法的源下标。
+                build_manual_case(feature, source_case)
             manual_case = build_manual_case(feature, working)
         except DatasetError as e:
             invalid.append(f"{case_id}: {e}")
@@ -2109,6 +2112,16 @@ def _parse_times_spec(raw: str) -> list[dict[str, str]]:
     return out
 
 
+def _parse_classify_index(raw: str, message_count: int) -> int:
+    try:
+        index = int(raw)
+    except ValueError as exc:
+        raise ValueError("消息 index 必须是整数") from exc
+    if not 0 <= index < message_count:
+        raise ValueError(f"消息 index 越界：{index}（须满足 0 <= index < {message_count}）")
+    return index
+
+
 def _prompt_edit_case(
     feature: str, case: dict[str, Any]
 ) -> dict[str, Any] | None:
@@ -2120,6 +2133,9 @@ def _prompt_edit_case(
     original_id = str(edited.get("id") or "")
     try:
         if feature == "classify":
+            # 先拒绝重复下标，避免添加/覆盖或删除把多条矛盾期望悄悄合成一条。
+            build_manual_case(feature, edited)
+            message_count = len(edited["messages"])
             mode_in = input(
                 f"切片 mode（当前 {edited.get('mode') or '未设'}；"
                 "可选 standalone/burst/ctx_rescue/ctx_distractor；回车保留）："
@@ -2132,7 +2148,7 @@ def _prompt_edit_case(
             if act == "c":
                 edited["expected"] = []
             elif act == "d":
-                del_idx = int(input("要删除的正例消息 index：").strip())
+                del_idx = _parse_classify_index(input("要删除的正例消息 index：").strip(), message_count)
                 edited["expected"] = [
                     e
                     for e in (edited.get("expected") or [])
@@ -2140,7 +2156,7 @@ def _prompt_edit_case(
                 ]
             elif act == "a":
                 idx_str = input("正例消息 index（默认 0）：").strip() or "0"
-                idx = int(idx_str)
+                idx = _parse_classify_index(idx_str, message_count)
                 cat = input("期望类别 category（必填）：").strip()
                 subj = input("期望主体 subject（可选，回车跳过）：").strip()
                 start_val = input("期望开始时间 start（可选，回车跳过）：").strip()

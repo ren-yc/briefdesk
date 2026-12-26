@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
 from briefdesk.masking import PLACEHOLDER_ONLY_RE
 from briefdesk.types import InternalMessage
@@ -192,10 +193,10 @@ class MergeExpected(BaseModel):
     merge: bool
 
 
-class ClassifyExpected(BaseModel):
+class ClassifyExpected(BaseModel, revalidate_instances="always"):
     """单条消息的分类期望。index 为该消息在 messages 数组中的下标。"""
 
-    index: int = Field(ge=0)
+    index: int = Field(strict=True, ge=0)
     category: str
     subject: str = ""
     start: str = ""  # 期望开始时间 "YYYY-MM-DD[ HH:MM]"，无则空
@@ -248,7 +249,7 @@ class BaseCase(BaseModel):
         return value
 
 
-class ClassifyCase(BaseCase):
+class ClassifyCase(BaseCase, revalidate_instances="always"):
     """分类基准：一批 InternalMessage + 每条"应被分类"消息的期望。
 
     expected 之外的 index 视为闲聊/噪声（模型不应输出分类结果）。
@@ -265,6 +266,28 @@ class ClassifyCase(BaseCase):
     九成以上命中）也不代表上限（oov 部分不到一半），验收时无从取信。留空时
     回退解析 note 里的历史写法（外部脚本转换的数据集只有 note），旧数据集零迁移。
     """
+
+    @model_validator(mode="after")
+    def _validate_expected_indexes(self) -> ClassifyCase:
+        seen: set[int] = set()
+        out_of_range: list[int] = []
+        for item in self.expected:
+            if item.index in seen:
+                raise PydanticCustomError(
+                    "duplicate_expected_index",
+                    "期望 index 重复：{index}（同一消息只允许一条期望）",
+                    {"index": item.index},
+                )
+            seen.add(item.index)
+            if item.index >= len(self.messages):
+                out_of_range.append(item.index)
+        if out_of_range:
+            raise PydanticCustomError(
+                "expected_index_out_of_range",
+                "期望 index 越界：{indexes}（须满足 0 <= index < {limit}）",
+                {"indexes": out_of_range, "limit": len(self.messages), "count": len(out_of_range)},
+            )
+        return self
 
     def resolved_mode(self) -> str:
         """显式字段 > note 的 `mode=<值>` > note 里独立的 `real` 标记 > unspecified。"""
@@ -471,7 +494,11 @@ def canonical_case_digest(feature: str, case: Mapping[str, Any] | BaseCase) -> s
     """
     model = get_case_model(feature)
     try:
-        parsed = case if isinstance(case, model) else model.model_validate(case)
+        # 分类实例及其嵌套期望都可在构造后被修改，不能凭实例类型直接签发摘要。
+        if isinstance(case, model) and model is not ClassifyCase:
+            parsed = case
+        else:
+            parsed = model.model_validate(case)
     except ValidationError as exc:
         raise DatasetError(f"计算规范摘要时用例校验失败（{feature}）:\n{exc}") from exc
     normalized = parsed.model_dump(exclude_none=True)
@@ -879,7 +906,6 @@ def parse_cases(dataset: DatasetFile) -> list[BaseCase]:
 
     额外规则：
     - 用例 id 必须唯一；
-    - classify 期望中的 index 不得重复（同一消息只允许一条期望）；
     - dedup 的 items 不得出现「同 `(source, msg_id)` 键、不同卡片」的复用
       （items 唯一键撞车会让判重的缓存作用域指向别人的卡片；同键同卡允许）。
     """
@@ -898,15 +924,6 @@ def parse_cases(dataset: DatasetFile) -> list[BaseCase]:
             errors.append(f"cases[{i}] id 重复: {case.id!r}")
         seen_ids.add(case.id)
         cases.append(case)
-    if dataset.feature == "classify":
-        for case in cases:
-            assert isinstance(case, ClassifyCase)
-            indexes = [e.index for e in case.expected]
-            if len(indexes) != len(set(indexes)):
-                dup = sorted({i for i in indexes if indexes.count(i) > 1})
-                errors.append(
-                    f"用例 {case.id}: 期望 index 重复 {dup}（同一消息只允许一条期望）"
-                )
     if dataset.feature == "dedup":
         errors += dedup_item_key_conflicts(cases)
     if errors:

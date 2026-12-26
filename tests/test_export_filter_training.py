@@ -724,6 +724,19 @@ class TestCaseSource:
         assert [record["provenance"]["case_id"] for record in records] == [good_id]
         assert _read_manifest(out)["skipped"]["duplicate_expected_index"] == 1
 
+    def test_out_of_range_expected_indexes_reject_case_and_count_each(self, tmp_path: Path) -> None:
+        case = {
+            "id": _classify_id(["only"]), "origin": "cards",
+            "messages": [{"msg_id": "only", "content": "活动"}],
+            "expected": [{"index": i, "category": "活动通知"} for i in (0, 1, 2)],
+        }
+        (tmp_path / "classify.json").write_text(
+            json.dumps({"feature": "classify", "cases": [case]}), encoding="utf-8"
+        )
+        library = filter_export.load_cases([tmp_path], features=("classify",))
+        assert library.total == 0
+        assert library.skipped["expected_index_out_of_range"] == 2
+
 
 class TestObservationSource:
     """观察落盘 join 原文库：uncertain/error 排除、缺失计数、脱敏。"""

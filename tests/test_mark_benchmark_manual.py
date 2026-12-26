@@ -20,9 +20,14 @@ from typing import Any
 import pytest
 
 from briefdesk.plugins.benchmark.schema import canonical_case_digest
-from scripts.eval_denominators import acceptance_denominator, collect_cases
+from scripts.eval_denominators import (
+    acceptance_denominator,
+    acceptance_denominator_detailed,
+    collect_cases,
+)
 from scripts.mark_benchmark_manual import (
     _approve_entries,
+    _prompt_edit_case,
     build_review_sheet,
     case_content_digest,
     load_candidates,
@@ -1828,6 +1833,112 @@ def _feed_input(monkeypatch: pytest.MonkeyPatch, answers: list[str]) -> None:
             raise EOFError from exc
 
     monkeypatch.setattr("builtins.input", fake_input)
+
+
+@pytest.mark.parametrize("action,index,reason", [
+    ("a", "1", "index 越界"), ("a", "-1", "index 越界"),
+    ("d", "1", "index 越界"), ("a", "true", "index 必须是整数"),
+])
+def test_interactive_classify_invalid_index_stops_before_confirmation(
+    action: str, index: str, reason: str, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    cases = tmp_path / "cases"
+    manual = tmp_path / "data" / "manual"
+    source = _classify_case("sample")
+    source["messages"] = [{"msg_id": "only", "content": "活动通知"}]
+    path = _write_fromweb(cases, "classify", [source])
+    assert main(_approve_argv(cases, manual, _ids_file(tmp_path, ["sample"]))) == 0
+    capsys.readouterr()
+    before = {p: p.read_bytes() for p in (path, *manual.iterdir())}
+
+    # 输入下标后就应停止，不能再询问类别、备注或批准。
+    _feed_input(monkeypatch, ["e", "", action, index])
+    args = ["--cases-dir", str(cases), "--manual-dir", str(manual), "--interactive"]
+    assert main([*args, "--include-approved"]) == 0
+    captured = capsys.readouterr()
+    assert reason in captured.err and "通过 0" in captured.out
+    assert "修正后完整详情" not in captured.out
+    assert {p: p.read_bytes() for p in (path, *manual.iterdir())} == before
+
+
+@pytest.mark.parametrize("indexes,reason", [([1], "index 越界"), ([0, 0], "index 重复")])
+@pytest.mark.parametrize("route", ["interactive", "prompt", "batch", "edited", "source"])
+def test_invalid_classify_indexes_cannot_be_approved(
+    indexes: list[int], reason: str, route: str, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    cases = tmp_path / "cases"
+    manual = tmp_path / "data" / "manual"
+    _write_fromweb(cases, "classify", [_classify_case("prior")])
+    assert main(_approve_argv(cases, manual, _ids_file(tmp_path, ["prior"]))) == 0
+    capsys.readouterr()
+    valid = _classify_case("sample")
+    valid["messages"] = [{"msg_id": "only", "content": "活动通知"}]
+    bad = {**valid, "expected": [{"index": i, "category": "学术"} for i in indexes]}
+    source = valid if route == "edited" else bad
+    candidates = [_classify_case("other"), source] if route == "batch" else [source]
+    path = _write_fromweb(cases, "classify", candidates)
+    before = {p: p.read_bytes() for p in (path, *manual.iterdir())}
+    digest = f"sha256:{case_content_digest(source)}"
+    if route == "interactive":
+        _feed_input(monkeypatch, ["y"])
+        assert main(["--cases-dir", str(cases), "--manual-dir", str(manual), "--interactive"]) == 0
+    elif route == "prompt":
+        _feed_input(monkeypatch, [])
+        assert _prompt_edit_case("classify", source) is None
+    elif route == "batch":
+        ids = _ids_file(tmp_path, ["other", f"sample {digest}"])
+        assert main(_approve_argv(cases, manual, ids)) == 1
+    else:
+        assert _approve_entries(
+            [("sample", digest)], candidates={"sample": ("classify", source)}, sources={},
+            ambiguous={}, cases_dir=cases, manual_dir=manual, dry_run=False,
+            edited_cases={"sample": bad if route == "edited" else valid},
+        ) == 1
+    assert reason in capsys.readouterr().err
+    assert {p: p.read_bytes() for p in (path, *manual.iterdir())} == before
+    collected, _, _ = collect_cases([manual])
+    assert [case["id"] for case in acceptance_denominator(collected, verify_audit=True)] == ["prior"]
+
+
+@pytest.mark.parametrize("indexes", [[2], [0, 0]])
+def test_invalid_classify_indexes_excluded_despite_matching_old_digest(
+    indexes: list[int], tmp_path: Path,
+) -> None:
+    from scripts.mark_benchmark_manual import build_manual_case
+
+    # 模拟旧工具给已补齐默认值、但下标非法的用例签发了与内容完全匹配的摘要。
+    case = build_manual_case("classify", _classify_case("sample"))
+    assert case_content_digest(case) == canonical_case_digest("classify", case)
+    case["expected"] = [{**case["expected"][0], "index": i} for i in indexes]
+    row = {
+        "digest_version": 2, "case_features": {"sample": "classify"},
+        "content_digests": {"sample": case_content_digest(case)},
+    }
+    audit = tmp_path / "annotations.log"
+    audit.write_text(json.dumps(row), encoding="utf-8")
+    kept, stats = acceptance_denominator_detailed(
+        [{**case, "feature": "classify"}], audit_paths=[audit], verify_audit=True,
+    )
+    assert not kept and stats["audit_digest_mismatch"] == 1
+
+
+@pytest.mark.parametrize("indexes", [[], [0], [1], [1, 0]])
+def test_valid_classify_indexes_are_approved_and_audited(
+    indexes: list[int], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cases = tmp_path / "cases"
+    manual = tmp_path / "data" / "manual"
+    source = _classify_case("sample")
+    source["expected"] = [{"index": i, "category": "活动通知"} for i in indexes]
+    _write_fromweb(cases, "classify", [source])
+    _feed_input(monkeypatch, ["e", "", "", "", "y"])
+    assert main(["--cases-dir", str(cases), "--manual-dir", str(manual), "--interactive"]) == 0
+    collected, _, _ = collect_cases([manual])
+    accepted = acceptance_denominator(collected, verify_audit=True)
+    assert len(accepted) == 1
+    assert [entry["index"] for entry in accepted[0]["expected"]] == indexes
 
 
 def test_interactive_approves_and_rejects_with_digest_and_full_detail(

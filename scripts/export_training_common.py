@@ -1354,6 +1354,13 @@ def load_cases(
                     models.append(model.model_validate(entry))
                 except ValidationError as error:
                     file_errors += 1
+                    # 分类期望在模型层即被拒绝：重复按用例计，越界仍按消息下标计。
+                    if feature == "classify":
+                        for detail in error.errors(include_input=False):
+                            reason = detail["type"]
+                            if reason in ("duplicate_expected_index", "expected_index_out_of_range"):
+                                count = detail.get("ctx", {}).get("count", 1)
+                                library.skipped[reason] = library.skipped.get(reason, 0) + count
                     library.error_lines.append(
                         _case_validation_error_line(path.name, index, error)
                     )

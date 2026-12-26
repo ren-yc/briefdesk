@@ -19,7 +19,7 @@ from pydantic import ValidationError
 
 from briefdesk import telemetry
 from briefdesk.config import config
-from briefdesk.plugins.benchmark import cli, engine
+from briefdesk.plugins.benchmark import cli, engine, store
 from briefdesk.plugins.benchmark.metrics import (
     BinaryCaseEval,
     ClassifyCaseEval,
@@ -42,6 +42,7 @@ from briefdesk.plugins.benchmark.schema import (
     TimePoint,
     TitleCase,
     TitleExpected,
+    canonical_case_digest,
     card_fields,
     load_dataset_file,
     parse_cases,
@@ -185,6 +186,46 @@ class ParseCasesTest(unittest.TestCase):
         )
         with pytest.raises(DatasetError):
             parse_cases(ds)
+
+
+@pytest.mark.parametrize("indexes", [[-1], [2], [0, 0], [False], [True], [0.0], ["0"]])
+async def test_invalid_classify_indexes_block_validation_digest_and_export(
+    indexes: list[object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(store, "user_cases_dir", lambda: tmp_path)
+    valid = {
+        "id": "valid",
+        "messages": [{"msg_id": "first", "content": "活动"}, {"msg_id": "last", "content": "讲座"}],
+        "context": [{"msg_id": "context", "content": "上文"}],
+        "expected": [{"index": 0, "category": "活动通知"}],
+    }
+    invalid = {**valid, "id": "bad", "expected": [{"index": i, "category": "学术"} for i in indexes]}
+    with pytest.raises(ValidationError, match="index"):
+        ClassifyCase.model_validate(invalid)
+    with pytest.raises(DatasetError, match="index"):
+        store.validate_case("classify", invalid)
+    with pytest.raises(DatasetError, match="index"):
+        canonical_case_digest("classify", invalid)
+
+    target = await store.export_fromweb("classify", [valid])
+    before = target.read_bytes()
+    with pytest.raises(DatasetError, match="index"):
+        await store.export_fromweb("classify", [{**valid, "id": "other"}, invalid])
+    assert list(tmp_path.iterdir()) == [target]
+    assert target.read_bytes() == before
+
+
+@pytest.mark.parametrize("indexes", [[1], [False], [0, 0]])
+def test_classify_digest_revalidates_mutated_expectations(indexes: list[int]) -> None:
+    expected = ClassifyExpected(index=0, category="活动通知")
+    case = ClassifyCase(
+        id="sample", messages=[MessageIn(msg_id="first", content="活动")],
+        expected=[expected],
+    )
+    assert canonical_case_digest("classify", case) == canonical_case_digest("classify", case.model_dump())
+    case.expected = [expected.model_copy(update={"index": i}) for i in indexes]
+    with pytest.raises(DatasetError, match="index"):
+        canonical_case_digest("classify", case)
 
 
 class DatasetFileTest(unittest.TestCase):
