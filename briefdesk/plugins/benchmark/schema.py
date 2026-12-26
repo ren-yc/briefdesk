@@ -432,6 +432,7 @@ class TitleCase(BaseCase):
     """标题重拟基准：合并后的卡片内容 + 期望标题。"""
 
     message: MessageIn
+    evidence_messages: list[MessageIn] = Field(default_factory=list)
     old_title: str | None = None  # 缺省取 message.title 或 content 前 50 字
     key_info: str = ""  # 缺省取 message.key_info
     expected: TitleExpected
@@ -560,6 +561,9 @@ def _iter_case_messages(feature: str, data: Mapping[str, Any]) -> list[Mapping[s
         m = data.get("message")
         if isinstance(m, Mapping):
             msgs.append(m)
+        originals = data.get("evidence_messages")
+        if isinstance(originals, list):
+            msgs.extend(m for m in originals if isinstance(m, Mapping))
     elif feature == "replay":
         items = data.get("messages")
         if isinstance(items, list):
@@ -587,6 +591,12 @@ def extract_case_evidence(
     data: Mapping[str, Any] = (
         case.model_dump(exclude_none=True) if isinstance(case, BaseCase) else case
     )
+    if not isinstance(case, BaseCase):
+        try:
+            data = get_case_model(feature).model_validate(case).model_dump(exclude_none=True)
+        except (ValidationError, DatasetError):
+            # 残缺旧记录仍需提取已有证据，缺省 source 与显式空值不能合并。
+            data = case
     case_ids: set[str] = set()
     cid = str(data.get("id") or "").strip()
     if cid:
@@ -613,7 +623,7 @@ def extract_case_evidence(
     incomplete = False
     msgs = _iter_case_messages(feature, data)
     for msg in msgs:
-        src = str(msg.get("source") or "").strip()
+        src = str(msg.get("source", "bench") or "").strip()
         sid = str(msg.get("session_id") or "").strip()
         ts = _parse_ts_int(msg.get("timestamp"))
         if sid:

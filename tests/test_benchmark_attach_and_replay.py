@@ -334,7 +334,294 @@ class TestAttachThreeLayerMetricsAndCompat:
         assert "写回正确率" in text
 
 
+class TestAttachFailureLayersAndReport:
+    @pytest.mark.parametrize("failure", ["unknown", "judge", "writeback"])
+    async def test_actual_attach_preserves_completed_layers_and_serializes_unknown(
+        self, failure: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import dataclasses
+
+        case = AttachCase.model_validate({
+            "id": "layers", "head": {"msg_id": "head", "content": "校园讲座通知"},
+            "candidate": {"msg_id": "tail", "content": "周五五点集合", "reply_to_msg_id": "head"},
+            "candidate_pool": [{"msg_id": "head", "content": "校园讲座通知"}],
+            "expected": {"attach": True, "expected_candidate_recalled": True},
+        })
+
+        async def judge(*_args: Any, **_kwargs: Any) -> bool | None:
+            if failure == "judge":
+                raise RuntimeError("虚构判官异常")
+            return None if failure == "unknown" else True
+
+        def writeback(*_args: Any) -> dict[str, Any]:
+            raise RuntimeError("虚构写回异常")
+
+        monkeypatch.setattr(bench_engine, "judge_attach", judge)
+        monkeypatch.setattr(bench_engine, "_simulate_attach_writeback", writeback)
+        evs = await bench_engine._run_feature("attach", [case], 1)
+        ev = evs[0]
+        assert ev.error
+        assert ev.retrieval_positive_tested and ev.retrieval_positive_hit
+        assert ev.retrieval_decision_tested and ev.retrieval_decision_hit
+        assert ev.predicted is (True if failure == "writeback" else None)
+        summary = aggregate_attach(evs)
+        assert summary["error_cases"] == 1
+        assert summary["retrieval_positive_recall"] == 1.0
+        assert summary["retrieval_decision_accuracy"] == 1.0
+        if failure == "writeback":
+            assert summary["tp"] == 1
+            assert summary["writeback_tested"] == 1
+            assert summary["writeback_accuracy"] == 0.0
+        else:
+            assert summary["tp"] == 0
+        serialized = json.dumps(dataclasses.asdict(ev))
+        html = html_report._case_rows("attach", [dataclasses.asdict(ev)])
+        if failure != "writeback":
+            assert '"predicted": null' in serialized
+            assert "<td>-</td>" in html
+            assert "False" not in html
+
+    def test_feature_lists_and_both_retrieval_bars_with_missing_values(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from scripts import mark_benchmark_manual
+
+        assert html_report.FEATURES is FEATURES
+        assert mark_benchmark_manual._FEATURES is FEATURES
+        captured: list[tuple[str, float]] = []
+
+        def chart(_title: str, items: list[Any], **_kwargs: Any) -> str:
+            captured.extend((item[0], item[1]) for item in items)
+            return "bars"
+
+        monkeypatch.setattr(html_report, "bar_chart_svg", chart)
+        html_report._feature_charts("attach", {"retrieval_positive_recall": 0.5, "retrieval_decision_accuracy": 0.75})
+        assert ("候选正例召回", 0.5) in captured
+        assert ("候选决策准确率", 0.75) in captured
+        captured.clear()
+        html_report._feature_charts("attach", {"retrieval_positive_recall": None})
+        assert captured == []
+        legacy = {"features": {feature: {"summary": {"cases": 1}, "cases": []} for feature in ("classify", "dedup", "merge", "title")}}
+        html = html_report.build_html_report(legacy)
+        assert "附着判定" not in html
+        assert all(html_report._FEATURE_TITLES[feature] in html for feature in legacy["features"])
+
+
 class TestReplayIsolationAndPipeline:
+    async def test_live_singleton_is_untouched_and_worker_direct_call_is_rejected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from briefdesk.plugins.benchmark import replay
+
+        prod = tmp_path / "production.sqlite"
+        conn = await core_db._init_connection(str(prod), validate_schema_flag=True)
+        monkeypatch.setattr(core_db, "_db", conn)
+        monkeypatch.setattr(core_db, "_db_closed", False)
+        monkeypatch.setattr(config, "db_path", str(prod))
+        await conn.execute(
+            "INSERT INTO items (id,category,title,source_quote,source_group,source_msg_id,created_at) "
+            "VALUES ('seed','活动通知','虚构标题','虚构正文','虚构群','seed-msg','2026-01-01')"
+        )
+        await conn.execute(
+            "INSERT INTO sessions (source,session_id,name,is_group,enabled) VALUES ('bench','seed-session','虚构群',1,1)"
+        )
+        await conn.commit()
+
+        async def snapshot() -> dict[str, list[tuple[Any, ...]]]:
+            tables = await core_db._fetchall(conn, "SELECT name FROM sqlite_master WHERE type='table'")
+            return {
+                str(row[0]): [tuple(r) for r in await core_db._fetchall(conn, f'SELECT * FROM "{row[0]}" ORDER BY rowid')]
+                for row in tables
+            }
+
+        ds = tmp_path / "replay.json"
+        ds.write_text(json.dumps({"feature": "replay", "cases": [
+            {"id": "live-flow", "messages": [{"msg_id": "m1", "content": "校园摄影社招新报名通知", "session_id": "flow", "timestamp": 1770000000}],
+             "expected_cards": [{"category": "活动通知", "required_msg_ids": ["m1"]}]},
+            {"id": "live-filtered", "messages": [{"msg_id": "m2", "content": "收到", "session_id": "flow", "timestamp": 1770000010}]},
+        ]}), encoding="utf-8")
+        try:
+            before = await snapshot()
+            monkeypatch.delenv("BRIEFDESK_REPLAY_ROOT", raising=False)
+            with pytest.raises(RuntimeError, match="授权上下文"):
+                await replay._run_replay_worker(ds, ai_provider="stub")
+            assert await snapshot() == before
+            # 合法临时授权和配置也不能把已存活生产单例伪装成 scratch 连接。
+            owned = tmp_path / "owned"
+            owned.mkdir()
+            (owned / ".replay_owned").write_text("owned-token", encoding="utf-8")
+            for key, value in {
+                "BRIEFDESK_REPLAY_ROOT": str(owned), "BRIEFDESK_REPLAY_TOKEN": "owned-token",
+                "BRIEFDESK_DATA_DIR": str(owned / "data"), "BRIEFDESK_CACHE_DIR": str(owned / "cache"),
+                "BRIEFDESK_SETTINGS_FILE": str(owned / "settings.env"), "PLUGINS": "[]",
+                "PLUGINS_REQUIRED": "[]", "AI_PSEUDONYMIZE_NAMES": "off",
+            }.items():
+                monkeypatch.setenv(key, value)
+            monkeypatch.setattr(config, "db_path", str(owned / "scratch.sqlite"))
+            with pytest.raises(RuntimeError, match="非隔离数据库连接"):
+                await replay._run_replay_worker(ds, ai_provider="stub")
+            assert await snapshot() == before
+            monkeypatch.setattr(config, "db_path", str(prod))
+            result = replay.run_replay_dataset_isolated(ds, ai_provider="stub")
+            assert result["summary"]["cases"] == 2
+            assert result["summary"]["matched_cards"] == 1
+            assert result["summary"]["error_cases"] == 0
+            assert await snapshot() == before
+            assert await core_db.get_db() is conn
+        finally:
+            await conn.close()
+
+    def test_directory_categories_and_large_burst_window_are_independent(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from briefdesk.plugins.benchmark import replay
+
+        directory = tmp_path / "datasets"
+        directory.mkdir()
+        for filename, category, custom in (("a.json", "虚构类别", True), ("b.json", "活动通知", False)):
+            data: dict[str, Any] = {"feature": "replay", "cases": [{
+                "id": filename, "messages": [
+                    {"msg_id": "one", "content": "校园摄影社招新报名通知", "sender_id": "person", "session_id": "flow", "timestamp": 1770000000},
+                    {"msg_id": "two", "content": "五点集合", "sender_id": "person", "session_id": "flow", "timestamp": 1770000150},
+                ], "expected_cards": [{"category": category, "required_msg_ids": ["one", "two"]}],
+            }]}
+            if custom:
+                data["categories"] = [{"name": category}]
+            (directory / filename).write_text(json.dumps(data), encoding="utf-8")
+        monkeypatch.setattr(config, "realtime_burst_debounce_seconds", 180)
+        together = replay.run_replay_dataset_isolated(directory, ai_provider="stub")
+        alone = replay.run_replay_dataset_isolated(directory / "b.json", ai_provider="stub")
+        assert together["summary"]["matched_cards"] == 2
+        assert together["cases"][1] == alone["cases"][0]
+        assert together["realtime_burst_debounce_seconds"] == 180
+        assert together["summary"]["burst_integrity_rate"] == 1.0
+
+    async def test_pipeline_failure_is_error_but_filtering_is_success(
+        self, monkeypatch: pytest.MonkeyPatch, memory_db: Any
+    ) -> None:
+        from briefdesk.plugins.benchmark import replay
+        from briefdesk.plugins.benchmark.schema import ReplayDatasetFile
+
+        async def get_db() -> Any:
+            return memory_db
+
+        monkeypatch.setattr(core_db, "get_db", get_db)
+        monkeypatch.setattr(replay, "get_db", get_db)
+        case = ReplaySessionCase.model_validate({"id": "failure", "messages": [
+            {"msg_id": "m", "content": "校园摄影社招新报名通知", "session_id": "flow", "timestamp": 1770000000}
+        ]})
+
+        async def failed(*_args: Any, **_kwargs: Any) -> bool:
+            return False
+
+        monkeypatch.setattr(replay, "process_all_batches", failed)
+        with pytest.raises(RuntimeError, match="明确返回失败"):
+            await replay._run_single_replay_case(case, ReplayDatasetFile())
+        case.messages[0].content = "收到"
+        ev = await replay._run_single_replay_case(case, ReplayDatasetFile())
+        assert ev.error is None
+        assert ev.actual_cards == 0
+
+    async def test_actual_pipeline_classification_failure_and_disabled_session_contrast(
+        self, monkeypatch: pytest.MonkeyPatch, memory_db: Any
+    ) -> None:
+        from briefdesk import ai_ports
+        from briefdesk.plugins.benchmark import replay
+        from briefdesk.plugins.benchmark.runner import _StubProvider
+        from briefdesk.plugins.benchmark.schema import ReplayDatasetFile
+        from briefdesk.plugins.classify import engine as classify_engine
+        from briefdesk.types import ClassifyOutcome
+
+        async def get_db() -> Any:
+            return memory_db
+
+        monkeypatch.setattr(core_db, "get_db", get_db)
+        monkeypatch.setattr(replay, "get_db", get_db)
+        ai_ports.set_ai(_StubProvider())
+        case = ReplaySessionCase.model_validate({"id": "pipeline", "messages": [
+            {"msg_id": "message", "content": "校园摄影社招新报名通知", "session_id": "flow", "timestamp": 1770000000}
+        ], "expected_cards": [{"category": "活动通知", "required_msg_ids": ["message"]}]})
+        successful = await replay._run_single_replay_case(case, ReplayDatasetFile())
+        assert successful.matched_cards == 1 and successful.error is None
+
+        async def all_failed(messages: list[Any], **_kwargs: Any) -> ClassifyOutcome:
+            return ClassifyOutcome(results=[], failed=list(range(len(messages))))
+
+        monkeypatch.setattr(classify_engine, "classify_batch", all_failed)
+        with pytest.raises(RuntimeError, match="明确返回失败"):
+            await replay._run_single_replay_case(case, ReplayDatasetFile())
+
+        original_seed = replay._seed_replay_sessions
+
+        async def disabled(messages: list[Any]) -> None:
+            await original_seed(messages)
+            await memory_db.execute("UPDATE sessions SET enabled=0")
+            await memory_db.commit()
+
+        monkeypatch.setattr(replay, "_seed_replay_sessions", disabled)
+        filtered = await replay._run_single_replay_case(case, ReplayDatasetFile())
+        assert filtered.actual_cards == 0 and filtered.error is None
+
+    @pytest.mark.parametrize("failure", ["timeout", "interrupt", "exit"])
+    def test_owned_worker_is_reaped_and_temp_directory_removed(
+        self, failure: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import subprocess
+
+        from briefdesk.plugins.benchmark import replay
+
+        ds = tmp_path / "empty.json"
+        ds.write_text('{"feature":"replay","cases":[]}', encoding="utf-8")
+        if failure == "exit":
+            ds.write_text("invalid replay dataset", encoding="utf-8")
+        real_run = subprocess.run
+        real_popen = subprocess.Popen
+        children: list[Any] = []
+        roots: list[Path] = []
+
+        def track(*args: Any, **kwargs: Any) -> Any:
+            child = real_popen(*args, **kwargs)
+            children.append(child)
+            return child
+
+        def run(cmd: list[str], **kwargs: Any) -> Any:
+            roots.append(Path(kwargs["env"]["BRIEFDESK_REPLAY_ROOT"]))
+            if failure == "exit":
+                return real_run(cmd, **kwargs)
+            kwargs["timeout"] = 0.01
+            if failure == "interrupt":
+                original = subprocess.Popen.communicate
+
+                def interrupted(child: Any, *args: Any, **kw: Any) -> Any:
+                    monkeypatch.setattr(subprocess.Popen, "communicate", original)
+                    raise KeyboardInterrupt
+
+                monkeypatch.setattr(subprocess.Popen, "communicate", interrupted)
+            return real_run(cmd, **kwargs)
+
+        # 保留真实 Popen 类型，只包装构造以便检查拥有的句柄终态。
+        monkeypatch.setattr(replay.subprocess, "run", run)
+        if failure == "interrupt":
+            original_enter = real_popen.__enter__
+
+            def entered(child: Any) -> Any:
+                children.append(child)
+                return original_enter(child)
+
+            monkeypatch.setattr(real_popen, "__enter__", entered)
+        else:
+            monkeypatch.setattr(subprocess, "Popen", track)
+        expected = {"timeout": subprocess.TimeoutExpired, "interrupt": KeyboardInterrupt, "exit": RuntimeError}[failure]
+        with pytest.raises(expected):
+            replay.run_replay_dataset_isolated(ds, ai_provider="stub")
+        assert children and all(child.poll() is not None for child in children)
+        assert roots and all(not root.exists() for root in roots)
+
+    def test_non_replay_stub_never_reaches_provider(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        async def forbidden(*_args: Any, **_kwargs: Any) -> None:
+            pytest.fail("真实 Provider 不应被触达")
+
+        monkeypatch.setattr(bench_cli, "run_benchmark", forbidden)
+        assert bench_cli.main(["--feature", "attach", "--ai-provider", "stub"]) == 2
+
     def test_replay_schema_rejects_out_of_order_and_overlap(self) -> None:
         with pytest.raises(ValidationError):
             ReplaySessionCase.model_validate(
@@ -361,7 +648,7 @@ class TestReplayIsolationAndPipeline:
                 }
             )
 
-    def test_replay_isolated_subprocess_with_live_prod_db_and_multi_source(
+    def test_replay_isolated_subprocess_with_prod_file_and_multi_source(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # 模拟父进程已存在并写入生产库：replay 经独立子进程跑至少两条会话与混合 source，
@@ -527,7 +814,7 @@ class TestReplayIsolationAndPipeline:
             called.append("ran")
             return {}
 
-        monkeypatch.setattr(replay_mod, "run_replay_dataset_in_process", _fake_run)
+        monkeypatch.setattr(replay_mod, "_run_replay_worker", _fake_run)
         monkeypatch.delenv("BRIEFDESK_REPLAY_ROOT", raising=False)
         monkeypatch.delenv("BRIEFDESK_REPLAY_TOKEN", raising=False)
 
@@ -610,8 +897,8 @@ class TestReplayIsolationAndPipeline:
         )
         assert "BRIEFDESK_BENCH_AI_PROFILE" in captured_env
 
-    async def test_replay_in_process_applies_bench_ai_profile_before_provider(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    async def test_replay_worker_applies_bench_ai_profile_before_provider(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_db: Any
     ) -> None:
         from briefdesk import ai_roles
         from briefdesk.config import Settings
@@ -647,10 +934,40 @@ class TestReplayIsolationAndPipeline:
             orig_apply()
 
         monkeypatch.setattr(replay_mod, "_apply_ai_profile", _tracked_apply)
-        await replay_mod.run_replay_dataset_in_process(ds, ai_provider="stub")
+        monkeypatch.setattr(replay_mod, "_validate_worker_paths", lambda _p: tmp_path / "scratch.sqlite")
+        monkeypatch.setattr(replay_mod.config, "ai_pseudonymize_names", "off")
+        monkeypatch.setattr(replay_mod.config, "plugins", [])
+        monkeypatch.setattr(replay_mod.config, "plugins_required", [])
+
+        async def _get_db() -> Any:
+            return memory_db
+
+        async def _assert_path(*_args: Any) -> None:
+            return None
+
+        monkeypatch.setattr(replay_mod, "get_db", _get_db)
+        monkeypatch.setattr(replay_mod, "_assert_connection_path", _assert_path)
+        await replay_mod._run_replay_worker(ds, ai_provider="stub")
         assert applied_calls == ["applied"]
         assert ai_roles.resolve_role(child_cfg, "judge").active is False
         assert ai_roles.resolve_role(child_cfg, "gen").active is False
+
+    async def test_worker_rejects_actual_config_drift_before_opening_db(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from briefdesk.plugins.benchmark import replay
+
+        monkeypatch.setattr(replay, "_validate_worker_paths", lambda _path: tmp_path / "scratch.sqlite")
+        monkeypatch.setattr(core_db, "_db", None)
+        monkeypatch.setattr(core_db, "_embed_db", None)
+        monkeypatch.setattr(config, "ai_pseudonymize_names", "on")
+
+        async def forbidden() -> Any:
+            pytest.fail("实际配置未隔离时不得打开数据库")
+
+        monkeypatch.setattr(replay, "get_db", forbidden)
+        with pytest.raises(RuntimeError, match="实际配置"):
+            await replay._run_replay_worker(tmp_path / "unused.json", ai_provider="stub")
 
     async def test_replay_clear_tables_propagates_sql_error(
         self, monkeypatch: pytest.MonkeyPatch

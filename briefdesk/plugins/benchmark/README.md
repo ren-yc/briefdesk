@@ -56,14 +56,16 @@ python -m briefdesk.plugins.benchmark.cli --model deepseek-v4-flash --concurrenc
 - 文件数据集缺省查两个目录：**用户用例目录优先**（手写 `<feature>.json` 与网页导出的 `<feature>.fromweb.json`），未命中再回落**包内示例目录**（`<feature>.example.json`，复制后手动编辑；结构与 schema 校验见下）。单目录内查找顺序不变：`<feature>.json` → `<feature>.fromweb.json` → `<feature>.example.json`；显式 `--cases-dir` 只查该目录、不回落包内示例；
 - 运行中每完成 5 条用例输出一次进度（如 `  classify 5/20 · 42.3s`，失败用例带 `（失败 N）`；最后一条恒输出），`--dry-run` 不评估、无进度；
 - 结果导出到用户数据目录 `benchmark/reports/`：`run-<时间戳>.json`（指标 + 逐用例明细）与 `run-<时间戳>.html`（`--charts` 时，自包含 SVG 图表报告）。
+- `--ai-provider stub` 仅允许与 `--replay` 一起使用；普通功能 CLI 显式传入会报参数错误，不会静默调用真实供应商。
 
-## 四个功能与评估口径
+## 五个功能与评估口径
 
-四个功能各有独立的用例形状与主指标，验收按功能与 mode 切片读数。
+五个功能各有独立的用例形状与主指标，验收按功能与 mode 切片读数。
 
 - 功能：classify — 引擎入口（与生产同路径）：`classify_batch(messages)`；测试集输入：一批 InternalMessage；期望标注：每条应分类消息的 `index`/`category`，可选 `start`/`end`/`times`；可选 `mode` 切片维度；主要指标：类别准确率/精确率/召回率/F1（不含纯占位符用例，按 mode 切片另列）、时间点完全一致率、时间点召回率（含回声 / 剔回声）、失败率
 - 功能：dedup — 引擎入口（与生产同路径）：`DedupEngine.check_dedup`；测试集输入：`items`（历史卡片）+ `query`（新消息）；期望标注：`same: true/false`；主要指标：准确率/精确率/召回率/F1、未触发判官数、经判官裁决用例数与占比、判定通道分布
 - 功能：merge — 引擎入口（与生产同路径）：`judge_merge`；测试集输入：`head` + `tail` 两张卡；期望标注：`merge: true/false`；主要指标：准确率/精确率/召回率/F1
+- 功能：attach — 引擎入口：共享附着判官；输入：`head`、`candidate` 与可选 `candidate_pool`；三层指标分别为候选正例召回与决策准确率、附着判定质量、幂等写回与旧时间保留。未知判定显示 `-`，不伪装成 `false`；后层失败保留已完成的前层结果。
 - 功能：title — 引擎入口（与生产同路径）：`summarize_title`；测试集输入：一张卡 + `old_title`/`key_info`；期望标注：`title` 精确 与/或 `keywords` 包含；主要指标：关键词命中率、字符相似度均值/中位数、平均长度、超长数、回退数
 
 ## 测试集格式（手动添加 / 网页导出共用）
@@ -79,7 +81,7 @@ python -m briefdesk.plugins.benchmark.cli --model deepseek-v4-flash --concurrenc
 }
 ```
 
-### 消息输入（InternalMessage 形状，四个功能通用）
+### 消息输入（InternalMessage 形状，五个功能通用）
 
 字段与 `briefdesk.types.InternalMessage` 对齐：`msg_id`、`content`、`sender_name`、`sender_id`、`session_id`、`group_name`、`timestamp`、`source`、`is_self`、`image_urls`、`article_url`。必填仅 `msg_id` + `content`，其余可省略。
 
@@ -136,6 +138,22 @@ python -m briefdesk.plugins.benchmark.cli --model deepseek-v4-flash --concurrenc
 - **失败率** = `outcome.failed` 条数 / 消息总数（解析失败、未知类别、网络错误等本轮无法入库的消息；生产中这些消息会在回填窗口重试）。
 - **dedup/merge**：以 true 为正类，accuracy/precision/recall/F1 + TP/FP/TN/FN；dedup 额外统计**未触发判官的用例数**、**经判官裁决的用例数与占比**（`ai_judged_cases`/ `ai_judged_rate`——是"用例数"而不是 API 调用数，一例可对多个候选各调一次判官）与 **逐例判定通道**（`exact` 图片/原文哈希短路、`cosine` 余弦候选、`overlap` 字符重叠候选、`cosine_no_candidate` 余弦跑通但零候选、`none` 无任何候选）。通道必须逐例记录：候选门阈值属于判定行为，配置写了嵌入也不代表这轮真走了余弦。另注意 dedup 的"未触发判官"含三种成因——精确短路（正确的零 AI 判定）、判官负缓存命中（同上）、候选门拒绝（没比成）；靠通道列区分，别把总数当漏判数。merge 的同名计数只有余弦预筛门一种成因。
 - **title**：关键词命中率（有 `keywords` 期望的用例，硬判定）、平均输出长度、超长（>30 字，与 `TITLE_PROMPT` 约束一致）数与回退原标题数；另给**字符相似度**均值/中位数（输出与期望标题的序列比对分，0~1）。精确匹配率已撤除：标题是开放生成，逐字相等衡量的是抄写而不是质量。只有 `title` 期望、没有 `keywords` 的用例按字符相似 ≥0.70 给**软通过**（明细中标「软」），该线只是描述线，不作门槛——能作门槛的只有关键词。
+
+## 回放与人工核对
+
+回放只通过独立隔离子进程执行，人工核对只批准来源为 `real` 且功能声明匹配的候选。
+
+- `--replay <file_or_dir>` 为每份数据集分配独立临时库，每例重播默认或声明的类别和启用会话；采用当前生效的 `REALTIME_BURST_DEBOUNCE_SECONDS` 并写入报告。管道明确失败计错误，正常过滤仍为空卡成功；退出后回收 worker 与临时目录。
+- `scripts/mark_benchmark_manual.py --interactive` 展示完整附着真值、头卡原时间和回放终态卡片要求；`e` 可修正独立召回期望，修正后须再次确认。已经纠偏、源候选与最终审计摘要均未变的记录默认跳过，换头派生的最终 ID 不会令原候选反复入队。
+- 审批和拒绝记录绑定实际源文件；所选来源类别冲突或修正目标已存在不同核定记录时拒绝合并。所有候选文件实体均受输出别名保护，包括未显式选中的 replay 候选。
+
+## 训练与验收互斥
+
+待人工核定的 `*.candidates.json` 与黄金 `manual` 记录永不进入默认训练导出。
+
+- 两导出器在去重前拒绝待审候选并计数，合法 `cards`、`recorder` 与 `synthetic` 用例仍可导出；观察通道兼容原生无来源行，但显式 `manual` 或矛盾来源不会被重标。
+- 判官导出从同例全部候选收集姓名和群名，先净化完整正文再生成缺省标题；显式会话簇、父 ID 或父指纹不合法时整例拒导。
+- 会话证据键统一为 `sess-<16hex>`。新 manifest 携带完整父血缘，`--training-manifest` 单独使用也校验父冲突；损坏证据维度报错，旧清单和缺失证据明确降级，不宣称完整认证。
 
 ## 常见问题
 

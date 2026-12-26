@@ -224,6 +224,17 @@ def safe_case_id_for_provenance(value: object) -> bool:
     return derived_case_id_is_safe(value) or manual_case_id_is_safe(value)
 
 
+def provenance_validation_reason(case: BaseCase) -> str | None:
+    """显式溯源值必须通过形状与内容闸门，不合法时整例拒导而非仅取消豁免。"""
+    if case.session_cluster and not session_cluster_is_safe(case.session_cluster):
+        return "unsafe_session_cluster"
+    if any(not safe_case_id_for_provenance(value) for value in case.parent_case_ids):
+        return "unsafe_parent_case_id"
+    if any(not fingerprint_is_safe(value) for value in case.parent_fingerprints):
+        return "unsafe_parent_fingerprint"
+    return None
+
+
 # 无前缀高熵长串：token 形态的候选（含大小写、数字、少量 URL-safe 符号）。
 # 是否替换由 `_is_high_entropy` 的长度 + 香农熵判定——纯小写随机串
 # （base32/hex 密钥）同样命中；自然语言长串字符重复度高、熵低，很少误伤。
@@ -1196,6 +1207,7 @@ class CaseLibrary:
     bad_files: int = 0
     case_errors: int = 0
     duplicates: int = 0
+    skipped: dict[str, int] = field(default_factory=dict)
     error_lines: list[str] = field(default_factory=list)
 
     @property
@@ -1319,6 +1331,11 @@ def load_cases(
                 continue
             if feature not in wanted:
                 continue
+            if path.name.endswith(".candidates.json"):
+                library.skipped["pending_candidate_forbidden"] = (
+                    library.skipped.get("pending_candidate_forbidden", 0) + len(payload["cases"])
+                )
+                continue
             raw_cases = [entry for entry in payload["cases"] if isinstance(entry, dict)]
             non_object = len(payload["cases"]) - len(raw_cases)
             # 逐条校验走公开 schema.get_case_model，与 store 同源且不耦合私有映射；
@@ -1355,6 +1372,11 @@ def load_cases(
             )
             library.files.append(case_file)
             for case in valid:
+                if case.origin == "manual":
+                    library.skipped["acceptance_case_forbidden"] = (
+                        library.skipped.get("acceptance_case_forbidden", 0) + 1
+                    )
+                    continue
                 key = (feature, case.id)
                 if key in seen_cases:
                     library.duplicates += 1
@@ -1373,6 +1395,8 @@ def report_case_library(library: CaseLibrary, *, scope: str) -> None:
         f"（文件 {len(library.files)} 个，坏文件 {library.bad_files} 个，"
         f"非法用例 {library.case_errors} 条，重复 {library.duplicates} 条）"
     )
+    if library.skipped:
+        print("  跳过：" + "、".join(f"{key} {value}" for key, value in sorted(library.skipped.items())))
     if library.error_lines:  # pragma: no cover — 由 CLI 冒烟覆盖打印路径
         for line in library.error_lines[:20]:
             print(f"  - {line}")

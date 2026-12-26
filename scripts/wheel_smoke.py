@@ -814,8 +814,9 @@ def assert_writes(base: str, port: int, python: Path, env: dict[str, str], data_
     if not (run_dir / "report.json").exists():
         raise SmokeFailure(f"基准 runner 未产出报告: {sorted(p.name for p in run_dir.iterdir())}")
     report_data = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
-    if "attach" not in (report_data.get("features") or {}):
-        raise SmokeFailure("基准 runner 报告缺少 attach 功能结果")
+    attach = (report_data.get("features") or {}).get("attach")
+    if not attach or not attach.get("summary", {}).get("cases") or attach.get("summary", {}).get("error_cases") != 0:
+        raise SmokeFailure("基准 runner 报告缺少非空且零错误的 attach 功能结果")
 
     # 3b) 安装态顺序会话流回放（stub）与 recorder 导出冒烟（验证包内证据哈希零 scripts 依赖）
     replay_fixture = tmp / "smoke-replay.json"
@@ -862,8 +863,15 @@ def assert_writes(base: str, port: int, python: Path, env: dict[str, str], data_
         timeout=300,
         cwd=tmp,
     )
-    if not list(replay_out.glob("replay-*.json")):
+    replay_reports = list(replay_out.glob("replay-*.json"))
+    if len(replay_reports) != 1:
         raise SmokeFailure("安装态 replay CLI 未产出报告 JSON")
+    replay_summary = json.loads(replay_reports[0].read_text(encoding="utf-8"))["summary"]
+    if any(replay_summary.get(key) != expected for key, expected in (
+        ("cases", 1), ("expected_cards", 1), ("matched_cards", 1),
+        ("error_cases", 0), ("noise_leak_count", 0),
+    )):
+        raise SmokeFailure(f"安装态 replay 未完成预期匹配或存在错误/噪声: {replay_summary}")
 
     rec_code = (
         INSTALLED_GUARD

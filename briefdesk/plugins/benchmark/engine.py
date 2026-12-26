@@ -591,56 +591,47 @@ async def _run_attach(case: AttachCase) -> AttachCaseEval:
         bool(case.candidate.reply_to_msg_id)
         and case.candidate.reply_to_msg_id == case.head.msg_id
     )
-    attached = await judge_attach(
-        head_title,
-        head_desc,
-        case.candidate.content,
-        same_sender=same_sender,
-        delta_seconds=delta_seconds,
-        is_reply_to_head=is_reply,
-        source=_TELEMETRY_SOURCE,
+    ev = AttachCaseEval(
+        case_id=case.id, predicted=None, expected=case.expected.attach,
+        retrieval_positive_tested=ret_pos_tested, retrieval_positive_hit=ret_pos_hit,
+        retrieval_decision_tested=ret_dec_tested, retrieval_decision_hit=ret_dec_hit,
     )
-    if attached is None:
-        return AttachCaseEval(
-            case_id=case.id,
-            predicted=False,
-            expected=case.expected.attach,
-            retrieval_positive_tested=ret_pos_tested,
-            retrieval_positive_hit=ret_pos_hit,
-            retrieval_decision_tested=ret_dec_tested,
-            retrieval_decision_hit=ret_dec_hit,
-            error="附着判官失败（无判定结论）",
+    try:
+        attached = await judge_attach(
+            head_title, head_desc, case.candidate.content,
+            same_sender=same_sender, delta_seconds=delta_seconds,
+            is_reply_to_head=is_reply, source=_TELEMETRY_SOURCE,
         )
+    except Exception as exc:  # noqa: BLE001 — 保留已完成的检索层
+        ev.judgment_error = f"附着判官失败：{type(exc).__name__}: {exc}"
+        ev.error = ev.judgment_error
+        return ev
+    if attached is None:
+        ev.judgment_error = "附着判官失败（无判定结论）"
+        ev.error = ev.judgment_error
+        return ev
+    ev.predicted = attached
 
     # Layer 3：模拟写回正确性（幂等 + 旧时间保留 + 预期引文/新增时间点命中）
-    wb_tested = False
-    wb_ok: bool | None = None
     if attached and (
         case.expected.attach
         or bool(case.expected.expected_append_quote.strip())
         or bool(case.expected.expected_times)
     ):
-        wb_tested = True
-        wb = _simulate_attach_writeback(case.head, case.candidate)
-        ok = bool(wb["idempotent"]) and bool(wb["old_times_preserved"])
-        if case.expected.expected_append_quote.strip():
-            ok = ok and (case.expected.expected_append_quote.strip() in wb["quote"])
-        if case.expected.expected_times:
-            exp_set = {(tp.type, tp.time) for tp in case.expected.expected_times}
-            ok = ok and exp_set.issubset(wb["merged_times"])
-        wb_ok = ok
-
-    return AttachCaseEval(
-        case_id=case.id,
-        predicted=attached,
-        expected=case.expected.attach,
-        retrieval_positive_tested=ret_pos_tested,
-        retrieval_positive_hit=ret_pos_hit,
-        retrieval_decision_tested=ret_dec_tested,
-        retrieval_decision_hit=ret_dec_hit,
-        writeback_tested=wb_tested,
-        writeback_ok=wb_ok,
-    )
+        ev.writeback_tested = True
+        try:
+            wb = _simulate_attach_writeback(case.head, case.candidate)
+            ok = bool(wb["idempotent"]) and bool(wb["old_times_preserved"])
+            if case.expected.expected_append_quote.strip():
+                ok = ok and (case.expected.expected_append_quote.strip() in wb["quote"])
+            if case.expected.expected_times:
+                exp_set = {(tp.type, tp.time) for tp in case.expected.expected_times}
+                ok = ok and exp_set.issubset(wb["merged_times"])
+            ev.writeback_ok = ok
+        except Exception as exc:  # noqa: BLE001 — 判定与检索结果独立于写回失败
+            ev.writeback_error = f"附着写回失败：{type(exc).__name__}: {exc}"
+            ev.error = ev.writeback_error
+    return ev
 
 
 _RUNNERS: dict[str, Any] = {
@@ -667,7 +658,7 @@ def _error_eval(feature: str, case: BaseCase, err: Exception) -> Any:
         assert isinstance(case, AttachCase)
         return AttachCaseEval(
             case_id=case.id,
-            predicted=False,
+            predicted=None,
             expected=case.expected.attach,
             error=message,
         )
@@ -707,8 +698,9 @@ async def _run_feature(
                 ev = await worker(case)
             except Exception as e:  # noqa: BLE001 — 单条失败不拖垮整轮
                 logger.warning("用例 %s 运行失败: %s", case.id, e)
-                failed += 1
                 ev = _error_eval(feature, case, e)
+            if ev.error is not None:
+                failed += 1
         # 计数与回调间无 await 点，事件循环内原子，done 严格递增
         done += 1
         if progress is not None:

@@ -89,6 +89,7 @@ from scripts.export_training_common import (
     fingerprint_is_safe,
     load_cases,
     manual_case_id_is_safe,
+    provenance_validation_reason,
     report_case_library,
     resolve_output_path,
     scrub_text_with_context,
@@ -208,6 +209,8 @@ async def build_case_records(
     records: list[dict[str, Any]] = []
     identities: list[tuple[str, str, str]] = []
     trusted = TrustedIdentifiers()
+    for key, count in library.skipped.items():
+        skipped[key] = skipped.get(key, 0) + count
     for item in library.for_feature("classify"):
         case = item.case
         assert isinstance(case, ClassifyCase)
@@ -216,6 +219,9 @@ async def build_case_records(
             skipped["acceptance_case_forbidden"] = (
                 skipped.get("acceptance_case_forbidden", 0) + 1
             )
+            continue
+        if reason := provenance_validation_reason(case):
+            skipped[reason] = skipped.get(reason, 0) + 1
             continue
         raw_case_dict = case.model_dump(exclude_none=True)
         expected_id = stable_case_id(
@@ -420,6 +426,9 @@ def load_observations(
                 if not isinstance(raw, dict):
                     file_invalid += 1
                     continue
+                if reason := _observation_source_reason(raw):
+                    stats[reason] = stats.get(reason, 0) + 1
+                    continue
                 if not raw.get("source") or not raw.get("msg_id"):
                     file_invalid += 1
                     continue
@@ -454,6 +463,17 @@ def load_observations(
                 }
             )
     return observations, files, stats
+
+
+def _observation_source_reason(observation: dict[str, Any]) -> str | None:
+    """原生无来源观察兼容 recorder/real；显式矛盾来源在 join/去重前拒绝。"""
+    if observation.get("origin") == "manual":
+        return "acceptance_case_forbidden"
+    if "origin" in observation and observation["origin"] != "recorder":
+        return "invalid_observation_source"
+    if "source_kind" in observation and observation["source_kind"] != "real":
+        return "invalid_observation_source"
+    return None
 
 
 def _database_path(explicit: str | None) -> Path:
@@ -601,6 +621,9 @@ async def build_observation_records(
     trusted = TrustedIdentifiers()
     seen_keys: set[tuple[str, str, str]] = set()
     for observation in observations:
+        if reason := _observation_source_reason(observation):
+            skipped[reason] = skipped.get(reason, 0) + 1
+            continue
         outcome = str(observation.get("outcome") or "")
         if outcome in _TRAINING_OUTCOME_COUNT:
             skipped[outcome] = skipped.get(outcome, 0) + 1
@@ -1003,6 +1026,9 @@ def main(argv: list[str] | None = None) -> int:
             skipped["missing_fingerprint"] = obs_stats["missing_fingerprint"]
         if obs_stats["unsafe_fingerprint"]:
             skipped["unsafe_fingerprint"] = obs_stats["unsafe_fingerprint"]
+        for key in ("acceptance_case_forbidden", "invalid_observation_source"):
+            if obs_stats.get(key):
+                skipped[key] = skipped.get(key, 0) + obs_stats[key]
 
     if not library.total and not observations:
         print(
@@ -1084,6 +1110,7 @@ def main(argv: list[str] | None = None) -> int:
             bad_files=library.bad_files,
             case_errors=library.case_errors,
             extra={
+                "evidence_version": 2,
                 "filter_record_schema": FILTER_RECORD_SCHEMA_VERSION,
                 "missing_key": int(skipped.get("missing_key", 0)),
                 "missing_quote": int(skipped.get("missing_quote", 0)),
@@ -1092,6 +1119,8 @@ def main(argv: list[str] | None = None) -> int:
                 "evidence_keys": sorted(trusted.evidence_keys),
                 "session_keys": sorted(trusted.session_keys),
                 "session_clusters": sorted(trusted.session_clusters),
+                "parent_case_ids": sorted(trusted.parent_case_ids),
+                "parent_fingerprints": sorted(trusted.parent_fingerprints),
             },
         )
         _data_written, manifest_written = write_export_pair(

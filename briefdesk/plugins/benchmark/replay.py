@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from briefdesk import ai_ports, paths, stages
+from briefdesk import db as core_db
 from briefdesk.config import config
 from briefdesk.db import (
     _fetchall,
@@ -43,7 +44,6 @@ from briefdesk.pipeline import process_all_batches, set_processing_paused
 from briefdesk.plugin.base import PluginContext
 from briefdesk.plugins._common.short_filter import should_drop_text_noise
 from briefdesk.plugins.benchmark.metrics import ReplayCaseEval, aggregate_replay
-from briefdesk.plugins.benchmark.providers import prepare_scratch
 from briefdesk.plugins.benchmark.runner import _apply_ai_profile, _StubProvider
 from briefdesk.plugins.benchmark.schema import (
     DatasetError,
@@ -67,6 +67,7 @@ _REPLAY_TABLES_TO_CLEAR: tuple[str, ...] = (
     "processed_messages",
     "raw_messages",
     "sessions",
+    "categories",
 )
 
 
@@ -262,8 +263,14 @@ async def _run_single_replay_case(
     from briefdesk.plugins.dedup.plugin import DedupPlugin
     from briefdesk.plugins.merge.plugin import MergePlugin
 
-    await prepare_scratch(dataset.categories)
     await _clear_replay_tables()
+    conn = await get_db()
+    if dataset.categories:
+        from briefdesk.plugins.benchmark.providers import _replace_categories
+
+        await _replace_categories(conn, dataset.categories)
+    else:
+        await core_db._seed_default_categories(conn)
     internal_msgs = [m.to_internal() for m in case.messages]
     await _seed_replay_sessions(internal_msgs)
 
@@ -312,24 +319,86 @@ async def _run_single_replay_case(
         ]
         for src, chunk in _split_contiguous_by_source(kept):
             client = _ReplaySourceClient(src)
-            await process_all_batches(
+            succeeded = await process_all_batches(
                 chunk,
                 client,
                 batch_size=max(len(chunk), 50),
                 origin="replay",
             )
+            if not succeeded:
+                raise RuntimeError("生产管道明确返回失败，不能作为正常空卡结果")
         actual_cards = await _collect_actual_cards()
         return evaluate_replay_case(case, actual_cards)
     finally:
         stages.reset()
 
 
-async def run_replay_dataset_in_process(
+def _validate_worker_paths(raw_db_path: Path) -> Path:
+    """在访问连接或修改配置前核验独占 worker 授权与全部写入目录。"""
+    raw_root = os.environ.get("BRIEFDESK_REPLAY_ROOT", "").strip()
+    token = os.environ.get("BRIEFDESK_REPLAY_TOKEN", "").strip()
+    if not raw_root or not token:
+        raise RuntimeError("replay worker 只能由隔离入口启动（缺少临时目录授权上下文）")
+    root = Path(raw_root)
+    marker = root / ".replay_owned"
+    if root.is_symlink() or marker.is_symlink():
+        raise RuntimeError("replay 授权目录或令牌不得为符号链接")
+    root = root.resolve()
+    if not marker.is_file() or marker.stat().st_nlink != 1:
+        raise RuntimeError("replay 临时目录缺少独占所有权令牌")
+    if not hmac.compare_digest(marker.read_text(encoding="utf-8").strip(), token):
+        raise RuntimeError("replay worker 临时目录所有权令牌校验失败")
+    if raw_db_path.is_symlink():
+        raise RuntimeError("replay 数据库不得为符号链接")
+    target = raw_db_path.resolve()
+    if target == root or not target.is_relative_to(root):
+        raise RuntimeError("replay 数据库必须位于受控隔离根目录内")
+    if target.exists() and target.stat().st_nlink != 1:
+        raise RuntimeError("replay 数据库不是独占文件（存在多个硬链接）")
+    for key, name in (
+        ("BRIEFDESK_DATA_DIR", "data"),
+        ("BRIEFDESK_CACHE_DIR", "cache"),
+        ("BRIEFDESK_SETTINGS_FILE", "settings.env"),
+    ):
+        value = os.environ.get(key, "")
+        if not value or Path(value).is_symlink() or Path(value).resolve() != root / name:
+            raise RuntimeError(f"replay {key} 不属于受控隔离目录")
+    if os.environ.get("PLUGINS") != "[]" or os.environ.get("PLUGINS_REQUIRED") != "[]":
+        raise RuntimeError("replay worker 必须禁用可选插件")
+    if os.environ.get("AI_PSEUDONYMIZE_NAMES") != "off":
+        raise RuntimeError("replay worker 必须禁用真实名称注册表")
+    return target
+
+
+async def _assert_connection_path(conn: Any, target: Path) -> None:
+    """配置值不能证明单例归属；以 SQLite 实际打开的 main 文件为准。"""
+    rows = await _fetchall(conn, "PRAGMA database_list")
+    main_files = [str(row[2]) for row in rows if row[1] == "main"]
+    if len(main_files) != 1 or not main_files[0] or Path(main_files[0]).resolve() != target:
+        raise RuntimeError("replay 拒绝复用非隔离数据库连接")
+    if not target.is_file() or target.stat().st_nlink != 1:
+        raise RuntimeError("replay 实际数据库不是独占临时文件")
+
+
+def _validate_worker_config() -> None:
+    """环境授权不能替代已导入配置；拒绝会访问真实注册表或可选插件的内存配置。"""
+    if config.ai_pseudonymize_names != "off" or config.plugins or config.plugins_required:
+        raise RuntimeError("replay 实际配置未禁用名称注册表或可选插件")
+
+
+async def _run_replay_worker(
     dataset_path: str | Path,
     *,
     ai_provider: str = "real",
 ) -> dict[str, Any]:
     """在已隔离的 worker 进程内执行整个 replay 数据集（单 DB 生命周期，例间清表）。"""
+    target = _validate_worker_paths(Path(config.db_path))
+    for existing in (core_db._db, core_db._embed_db):
+        if existing is not None:
+            await _assert_connection_path(existing, target)
+    _validate_worker_config()
+    conn = await get_db()
+    await _assert_connection_path(conn, target)
     # 与 runner._run 同口径：先应用父进程经 BRIEFDESK_BENCH_AI_PROFILE 下传的角色档案，
     # 防止仅靠非密钥 env 显式化默认并发值导致未启用的 judge/gen 角色漂移为 active=True。
     _apply_ai_profile()
@@ -363,6 +432,7 @@ async def run_replay_dataset_in_process(
         "feature": "replay",
         "dataset": str(dataset_path),
         "ai_provider": ai_provider,
+        "realtime_burst_debounce_seconds": config.realtime_burst_debounce_seconds,
         "elapsed_sec": elapsed,
         "summary": aggregate_replay(evals),
         "cases": [dataclasses.asdict(e) for e in evals],
@@ -406,6 +476,7 @@ def run_replay_dataset_isolated(
     per_file_datasets: list[str] = []
     started = time.monotonic()
 
+    debounce_seconds = config.realtime_burst_debounce_seconds
     with tempfile.TemporaryDirectory(prefix="bench-replay-") as tmp:
         tmp_path = Path(tmp)
         isolated_data = tmp_path / "data"
@@ -414,7 +485,7 @@ def run_replay_dataset_isolated(
         isolated_data.mkdir(parents=True, exist_ok=True)
         isolated_cache.mkdir(parents=True, exist_ok=True)
         isolated_settings.write_text("", encoding="utf-8")
-        isolated_db = tmp_path / "replay.sqlite"
+        isolated_db = tmp_path / "replay-0.sqlite"
         resolved_isolated = isolated_db.resolve()
         if resolved_isolated in {
             Path(config.db_path).resolve(),
@@ -437,8 +508,10 @@ def run_replay_dataset_isolated(
         env["PYTHONUTF8"] = "1"
         env["BRIEFDESK_REPLAY_ROOT"] = str(tmp_path.resolve())
         env["BRIEFDESK_REPLAY_TOKEN"] = owned_token
+        env["REALTIME_BURST_DEBOUNCE_SECONDS"] = str(debounce_seconds)
 
         for idx, ds_file in enumerate(files):
+            isolated_db = tmp_path / f"replay-{idx}.sqlite"
             out_json = tmp_path / f"replay-out-{idx}.json"
             cmd = [
                 sys.executable,
@@ -478,6 +551,7 @@ def run_replay_dataset_isolated(
         "feature": "replay",
         "dataset": per_file_datasets[0] if len(per_file_datasets) == 1 else per_file_datasets,
         "ai_provider": ai_provider,
+        "realtime_burst_debounce_seconds": debounce_seconds,
         "elapsed_sec": round(time.monotonic() - started, 3),
         "summary": aggregate_replay(eval_objs),
         "cases": all_case_dicts,
@@ -595,11 +669,15 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
 
-    config.db_path = str(target_db)
-
     async def _run_and_close() -> dict[str, Any]:
+        target = _validate_worker_paths(raw_db_path)
+        for existing in (core_db._db, core_db._embed_db):
+            if existing is not None:
+                await _assert_connection_path(existing, target)
+        _validate_worker_config()
+        config.db_path = str(target)
         try:
-            return await run_replay_dataset_in_process(
+            return await _run_replay_worker(
                 args.dataset, ai_provider=args.ai_provider
             )
         finally:

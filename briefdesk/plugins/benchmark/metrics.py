@@ -398,7 +398,7 @@ class AttachCaseEval:
     """单条活跃头卡附着用例的三层评估记录。"""
 
     case_id: str
-    predicted: bool
+    predicted: bool | None
     expected: bool
     # Layer 1 候选检索：正例召回与判定准确率分开统计，避免负向不召回抬高召回率
     retrieval_positive_tested: bool = False
@@ -409,12 +409,14 @@ class AttachCaseEval:
     writeback_tested: bool = False
     writeback_ok: bool | None = None
     error: str | None = None
+    judgment_error: str | None = None
+    writeback_error: str | None = None
 
 
 def aggregate_attach(evals: list[AttachCaseEval]) -> dict[str, Any]:
     """聚合 attach 三层指标：检索召回/准确率 + 二元判官质量 + 写回正确性。"""
     tp = fp = tn = fn = 0
-    valid = [e for e in evals if e.error is None]
+    valid = [e for e in evals if e.predicted is not None and (e.error is None or e.writeback_error is not None)]
     for e in valid:
         if e.predicted and e.expected:
             tp += 1
@@ -435,12 +437,12 @@ def aggregate_attach(evals: list[AttachCaseEval]) -> dict[str, Any]:
     pos_hits = sum(1 for e in pos_tested if e.retrieval_positive_hit is True)
     dec_tested = [e for e in evals if e.retrieval_decision_tested]
     dec_hits = sum(1 for e in dec_tested if e.retrieval_decision_hit is True)
-    wb_tested = [e for e in valid if e.writeback_tested]
+    wb_tested = [e for e in evals if e.writeback_tested]
     wb_ok = sum(1 for e in wb_tested if e.writeback_ok is True)
 
     return {
         "cases": len(evals),
-        "error_cases": len(evals) - len(valid),
+        "error_cases": sum(e.error is not None or e.predicted is None for e in evals),
         "accuracy": _safe_div(tp + tn, total),
         "precision": precision,
         "recall": recall,

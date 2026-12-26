@@ -53,6 +53,7 @@ class TrainingEvidence:
     session_clusters: set[str] = field(default_factory=set)
     legacy_jsonl_missing_session_keys: int = 0
     legacy_jsonl_missing_session_clusters: int = 0
+    incomplete_manifests: int = 0
 
     def is_empty(self) -> bool:
         return not (
@@ -75,6 +76,7 @@ class TrainingEvidence:
         self.legacy_jsonl_missing_session_clusters += (
             other.legacy_jsonl_missing_session_clusters
         )
+        self.incomplete_manifests += other.incomplete_manifests
 
 
 def collect_cases(
@@ -432,18 +434,25 @@ def load_training_manifest(path: Path) -> TrainingEvidence:
     if not isinstance(raw, dict):
         raise TypeError(f"manifest 不是 JSON 对象: {path}")
     ev = TrainingEvidence()
+    required = ("fingerprints", "case_ids", "evidence_keys", "session_keys", "session_clusters", "parent_case_ids", "parent_fingerprints")
+    complete = raw.get("evidence_version") == 2 and all(key in raw for key in required)
+    if not complete:
+        ev.incomplete_manifests += 1
     for field_name, target in (
         ("fingerprints", ev.fingerprints),
         ("case_ids", ev.case_ids),
         ("evidence_keys", ev.message_keys),
         ("session_keys", ev.session_keys),
         ("session_clusters", ev.session_clusters),
+        ("parent_case_ids", ev.case_ids),
+        ("parent_fingerprints", ev.fingerprints),
     ):
-        values = raw.get(field_name)
-        if isinstance(values, list):
-            for v in values:
-                if isinstance(v, str) and v.strip():
-                    target.add(v.strip())
+        if field_name not in raw:
+            continue
+        values = raw[field_name]
+        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            raise TypeError(f"manifest {field_name} 必须为字符串列表：{path}")
+        target.update(v.strip() for v in values if v.strip())
     return ev
 
 
@@ -698,6 +707,8 @@ def main(argv: list[str] | None = None) -> int:
             f"警告：入训 JSONL 中有 {training.legacy_jsonl_missing_session_keys} 条旧记录缺失 "
             "provenance.session_keys，无法提供完整会话级防泄漏认证（建议重导训练数据）"
         )
+    if training.incomplete_manifests:
+        print(f"警告：{training.incomplete_manifests} 份训练 manifest 为旧版本或缺失证据维度，认证降级，请重新导出")
     if (
         args.cluster_granularity == "day"
         and training.legacy_jsonl_missing_session_clusters
@@ -796,8 +807,10 @@ def main(argv: list[str] | None = None) -> int:
             for v in violations:
                 print(f"  - {v}")
             return 1
+        degraded = bool(incomplete_count or training.incomplete_manifests or training.legacy_jsonl_missing_session_keys or training.legacy_jsonl_missing_session_clusters)
+        label = "已有证据互斥校验通过（认证降级" if degraded else "全证据防泄漏互斥校验通过（"
         print(
-            f"全证据防泄漏互斥校验通过（粒度={args.cluster_granularity}，"
+            f"{label}粒度={args.cluster_granularity}，"
             f"fp={len(training.fingerprints)} / id={len(training.case_ids)} / "
             f"msg={len(training.message_keys)} / sk={len(training.session_keys)} / "
             f"sc={len(training.session_clusters)}）"

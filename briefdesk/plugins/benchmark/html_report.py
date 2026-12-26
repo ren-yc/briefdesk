@@ -30,6 +30,7 @@ from briefdesk.plugins.benchmark.report import (
     feature_extra_rows,
     format_metric,
 )
+from briefdesk.plugins.benchmark.schema import FEATURES
 
 _CSS = """
 body { font-family: "Microsoft YaHei", "PingFang SC", sans-serif; margin: 24px;
@@ -269,7 +270,7 @@ def _overview(payload: dict[str, Any]) -> str:
         "title": "keyword_hit_rate",
     }
     items: list[tuple[str, float, str]] = []
-    for feature in ("classify", "dedup", "merge", "attach", "title"):
+    for feature in FEATURES:
         summary = payload.get("features", {}).get(feature, {}).get("summary")
         if not summary:
             continue
@@ -420,6 +421,7 @@ def _feature_charts(feature: str, summary: dict[str, Any]) -> str:
             ("召回率", "recall"),
             ("F1", "f1"),
             ("候选正例召回", "retrieval_positive_recall"),
+            ("候选决策准确率", "retrieval_decision_accuracy"),
             ("写回正确率", "writeback_accuracy"),
         ])
         bar = bar_chart_svg(
@@ -555,7 +557,7 @@ def _case_rows(feature: str, cases: list[dict[str, Any]]) -> str:
             cells.append(_esc(c.get("error", "")))
             rows.append("<tr>" + "".join(f"<td>{cell}</td>" for cell in cells) + "</tr>")
     elif feature == "attach":
-        headers = ["用例", "结论", "判定", "期望", "检索", "写回", "说明"]
+        headers = ["用例", "结论", "判定", "期望", "检索", "正例命中", "写回", "说明"]
         rows = []
         for c in cases:
             ret = (
@@ -568,13 +570,15 @@ def _case_rows(feature: str, cases: list[dict[str, Any]]) -> str:
                 if c.get("writeback_tested")
                 else "-"
             )
+            positive = ("命中" if c.get("retrieval_positive_hit") else "未命中") if c.get("retrieval_positive_tested") else "-"
             rows.append(
                 "<tr>"
                 f"<td>{_esc(c.get('case_id'))}</td>"
                 f"<td>{_verdict(feature, c)}</td>"
-                f"<td>{_esc(c.get('predicted'))}</td>"
+                f"<td>{_esc(c.get('predicted') if c.get('predicted') is not None else '-')}</td>"
                 f"<td>{_esc(c.get('expected'))}</td>"
                 f"<td>{_esc(ret)}</td>"
+                f"<td>{_esc(positive)}</td>"
                 f"<td>{_esc(wb)}</td>"
                 f"<td class=\"muted\">{_esc(c.get('error', ''))}</td>"
                 "</tr>"
@@ -667,7 +671,7 @@ def _feature_section(feature: str, data: dict[str, Any]) -> str:
 def build_html_report(payload: dict[str, Any]) -> str:
     """由基准结果 payload 构建自包含 HTML 报告。"""
     parts = [_head(), _header(payload), _overview(payload)]
-    for feature in ("classify", "dedup", "merge", "attach", "title"):
+    for feature in FEATURES:
         data = payload.get("features", {}).get(feature)
         if data:
             parts.append(_feature_section(feature, data))

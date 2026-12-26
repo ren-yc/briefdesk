@@ -48,6 +48,7 @@ from briefdesk.plugins.benchmark.schema import (
     AttachCase,
     DedupCase,
     MergeCase,
+    MessageIn,
     card_fields,
     extract_case_evidence,
 )
@@ -69,6 +70,7 @@ from briefdesk.plugins.merge.engine import _clip_desc
 from scripts.export_training_common import (
     JUDGE_CANONICAL_SCHEMA_VERSION,
     CaseLibrary,
+    CaseSanitizeContext,
     LoadedCase,
     TrainingExportError,
     TrainingSanitizer,
@@ -81,6 +83,7 @@ from scripts.export_training_common import (
     fingerprint_is_safe,
     load_cases,
     manual_case_id_is_safe,
+    provenance_validation_reason,
     report_case_library,
     resolve_output_path,
     scrub_text_with_context,
@@ -186,6 +189,15 @@ def _empty_card(title: str, content: str) -> bool:
     return not (title.strip() or content.strip())
 
 
+def _sanitized_card_fields(msg: MessageIn, ctx: CaseSanitizeContext) -> tuple[str, str]:
+    """完整正文先脱敏，再通过生产标题回退单点取标题，避免截断密钥残片。"""
+    safe_msg = msg.model_copy(update={
+        "content": scrub_text_with_context(msg.content, ctx),
+        "title": scrub_text_with_context(msg.title or "", ctx),
+    })
+    return card_fields(safe_msg)
+
+
 async def _build_dedup_record_async(
     item: LoadedCase,
     *,
@@ -196,6 +208,8 @@ async def _build_dedup_record_async(
     assert isinstance(case, DedupCase)
     if case.origin == "manual":
         return None, "acceptance_case_forbidden", None
+    if reason := provenance_validation_reason(case):
+        return None, reason, None
     expected_id = stable_case_id(
         "dedup", [case.items[0].msg_id, case.query.msg_id]
     )
@@ -214,10 +228,12 @@ async def _build_dedup_record_async(
         return None, "empty_content", None
     case_ctx = await sanitizer.prepare_case_context(
         [
-            case.items[0].model_dump(exclude_none=True),
+            *[msg.model_dump(exclude_none=True) for msg in case.items],
             case.query.model_dump(exclude_none=True),
         ]
     )
+    title_a, quote_a = _sanitized_card_fields(case.items[0], case_ctx)
+    title_b, quote_b = _sanitized_card_fields(case.query, case_ctx)
     evidence = extract_case_evidence("dedup", case)
     prov = _provenance(
         item,
@@ -295,6 +311,8 @@ async def _build_merge_record_async(
     assert isinstance(case, MergeCase)
     if case.origin == "manual":
         return None, "acceptance_case_forbidden", None
+    if reason := provenance_validation_reason(case):
+        return None, reason, None
     expected_id = stable_case_id(
         "merge", [case.head.msg_id, case.tail.msg_id]
     )
@@ -329,6 +347,8 @@ async def _build_merge_record_async(
             case.tail.model_dump(exclude_none=True),
         ]
     )
+    title_a, desc_a = _sanitized_card_fields(case.head, case_ctx)
+    title_b, desc_b = _sanitized_card_fields(case.tail, case_ctx)
     evidence = extract_case_evidence("merge", case)
     prov = _provenance(
         item,
@@ -415,6 +435,8 @@ async def _build_attach_record_async(
     assert isinstance(case, AttachCase)
     if case.origin == "manual":
         return None, "acceptance_case_forbidden", None
+    if reason := provenance_validation_reason(case):
+        return None, reason, None
     expected_id = stable_case_id(
         "attach", [case.head.msg_id, case.candidate.msg_id]
     )
@@ -445,8 +467,10 @@ async def _build_attach_record_async(
         [
             case.head.model_dump(exclude_none=True),
             case.candidate.model_dump(exclude_none=True),
+            *[msg.model_dump(exclude_none=True) for msg in case.candidate_pool],
         ]
     )
+    head_title, head_desc = _sanitized_card_fields(case.head, case_ctx)
     evidence = extract_case_evidence("attach", case)
     prov = _provenance(
         item,
@@ -550,7 +574,7 @@ async def build_records_async(
     )
     records: list[dict[str, Any]] = []
     counts = {task: 0 for task in TASKS}
-    skipped: dict[str, int] = {}
+    skipped: dict[str, int] = dict(library.skipped)
     trusted = TrustedIdentifiers()
     for feature in TASKS:
         for item in library.for_feature(feature):
@@ -690,11 +714,14 @@ def main(argv: list[str] | None = None) -> int:
             bad_files=library.bad_files,
             case_errors=library.case_errors,
             extra={
+                "evidence_version": 2,
                 "format": args.format,
                 "case_ids": sorted(trusted.case_ids),
                 "evidence_keys": sorted(trusted.evidence_keys),
                 "session_keys": sorted(trusted.session_keys),
                 "session_clusters": sorted(trusted.session_clusters),
+                "parent_case_ids": sorted(trusted.parent_case_ids),
+                "parent_fingerprints": sorted(trusted.parent_fingerprints),
             },
         )
         _data_written, manifest_written = write_export_pair(

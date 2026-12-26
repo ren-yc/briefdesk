@@ -477,6 +477,9 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s"
     )
     args = _parse_args(argv)
+    if not args.replay and args.ai_provider == "stub":
+        print("错误：--ai-provider stub 只允许与 --replay 一起使用", file=sys.stderr)
+        return 2
     if args.replay:
         from briefdesk.plugins.benchmark.replay import (
             _resolve_replay_files,

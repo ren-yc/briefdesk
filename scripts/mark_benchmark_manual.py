@@ -71,7 +71,9 @@ from typing import Any
 # 使脚本可直接运行（python scripts/mark_benchmark_manual.py）
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-_FEATURES: tuple[str, ...] = ("classify", "dedup", "merge", "attach", "title")
+from briefdesk.plugins.benchmark.schema import FEATURES
+
+_FEATURES: tuple[str, ...] = FEATURES
 _ALL_REVIEW_FEATURES: tuple[str, ...] = (*_FEATURES, "replay")
 # 输入预览截断长度：核对清单要能一眼扫过用例，长正文留在源文件里看。
 _PREVIEW_CHARS = 80
@@ -288,6 +290,9 @@ def _source_paths(
             path = cases_dir / f"{feature}{suffix}"
             if path.exists() or path.is_symlink():
                 paths.append(path)
+    for path in cases_dir.glob("*.candidates.json"):
+        if path not in paths:
+            paths.append(path)
     if replay_candidates is not None and (
         replay_candidates.exists() or replay_candidates.is_symlink()
     ):
@@ -385,6 +390,8 @@ def load_candidates(
         if not isinstance(raw, dict) or not isinstance(raw.get("cases"), list):
             warnings.append(f"{path.name} 结构非法（缺 cases 数组），跳过")
             return
+        if ("feature" in raw and raw["feature"] != feature) or (feature == "replay" and raw.get("feature") != "replay"):
+            raise SafetyError(f"候选数据集 {path.name} 的 feature 与入口 {feature!r} 冲突，整批拒绝")
         if feature not in sources:
             sources[feature] = {
                 "path": path,
@@ -414,6 +421,9 @@ def load_candidates(
                 )
                 continue
             candidates[case_id] = (feature, entry)
+            sources[feature].setdefault("case_sources", {})[case_id] = {
+                "path": path, "categories": raw.get("categories"),
+            }
 
     if replay_candidates is not None:
         _ingest_file("replay", replay_candidates)
@@ -428,6 +438,27 @@ def load_candidates(
         _ingest_file(feature, cases_dir / f"{feature}.fromweb.json")
         _ingest_file(feature, cases_dir / f"{feature}.candidates.json")
     return candidates, sources, warnings, ambiguous
+
+
+def _source_for_case(sources: dict[str, dict[str, Any]], feature: str, case_id: str) -> dict[str, Any]:
+    meta = sources.get(feature, {})
+    return meta.get("case_sources", {}).get(case_id, meta)  # type: ignore[no-any-return]
+
+
+def _selected_sources(sources: dict[str, dict[str, Any]], selected: list[tuple[str, str]]) -> dict[str, dict[str, Any]]:
+    """按实际选中项绑定路径与类别，禁止借用未选中文件的配置。"""
+    result: dict[str, dict[str, Any]] = {}
+    for feature, case_id in selected:
+        meta = _source_for_case(sources, feature, case_id)
+        current = result.setdefault(feature, {"paths": [], "categories": None})
+        if meta.get("path") and meta["path"] not in current["paths"]:
+            current["paths"].append(meta["path"])
+        categories = _declared_categories(meta)
+        if categories is not None:
+            if current["categories"] is not None and current["categories"] != categories:
+                raise SafetyError("所选候选来源的类别配置冲突，拒绝合并")
+            current["categories"] = categories
+    return result
 
 
 # ── 核对清单（默认动作；只读）──
@@ -594,6 +625,9 @@ def _format_message_block(message: Any, header: str) -> list[str]:
     burst_ids = message.get("burst_msg_ids")
     if message.get("is_burst") or (isinstance(burst_ids, list) and len(burst_ids) > 1):
         lines.append(f"    连发成员：{burst_ids or '（已聚合）'}")
+    for key in ("start", "end", "extra_times", "member_msg_ids"):
+        if message.get(key):
+            lines.append(f"    {key}：{json.dumps(message[key], ensure_ascii=False)}")
     return lines
 
 
@@ -685,14 +719,16 @@ def render_case_detail(feature: str, case: dict[str, Any]) -> str:
             lines.append(f"候选头卡池 candidate_pool（{len(pool)} 张）：")
             for idx, card in enumerate(pool):
                 lines.extend(_format_message_block(card, f"pool[{idx}]"))
-        lines.append(f"期望：{_expected_summary(feature, case)}")
+        lines.append("三层期望：" + json.dumps(case.get("expected") or {}, ensure_ascii=False, sort_keys=True))
     elif feature == "replay":
         messages = case.get("messages")
         message_list = messages if isinstance(messages, list) else []
         lines.append(f"正序消息流（{len(message_list)} 条）：")
         for index, message in enumerate(message_list):
             lines.extend(_format_message_block(message, f"[{index}]"))
-        lines.append(f"期望：{_expected_summary(feature, case)}")
+        for index, card in enumerate(case.get("expected_cards") or []):
+            lines.append(f"期望卡 [{index}]：{json.dumps(card, ensure_ascii=False, sort_keys=True)}")
+        lines.append("期望排除成员：" + json.dumps(case.get("expected_excluded_msg_ids") or [], ensure_ascii=False))
     else:
         lines.extend(_format_message_block(case.get("message"), "message"))
         if case.get("old_title"):
@@ -864,6 +900,8 @@ def build_manual_case(feature: str, source_case: dict[str, Any]) -> dict[str, An
     from briefdesk.plugins.benchmark.schema import DatasetError
     from briefdesk.plugins.benchmark.store import validate_case
 
+    if "feature" in source_case and source_case["feature"] != feature:
+        raise DatasetError("候选显式 feature 与审批入口冲突")
     sk = _source_kind_of(source_case)
     if sk != "real":
         raise DatasetError(
@@ -996,6 +1034,39 @@ def _declared_categories(meta: dict[str, Any] | None) -> list[Any] | None:
         return None
     categories = meta.get("categories")
     return categories if isinstance(categories, list) and categories else None
+
+
+def _load_source_reviews(manual_dir: Path) -> dict[tuple[str, str], tuple[str, str, str]]:
+    """只采信有效最新规范审计，返回源 ID 到最终 ID、源摘要与最终摘要。"""
+    from scripts.eval_denominators import load_audit_digests
+
+    path = manual_dir / _AUDIT_LOG_NAME
+    if not path.exists():
+        return {}
+    audited, _legacy, corrupted = load_audit_digests([path])
+    if corrupted:
+        raise SafetyError("人工审计日志损坏，不能判定最新源血缘，请修复后重审")
+    result: dict[tuple[str, str], tuple[str, str, str]] = {}
+    try:
+        for line in path.read_text(encoding="utf-8").split("\n"):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if row.get("digest_version", 0) < 2:
+                continue
+            for fid, digest in row.get("content_digests", {}).items():
+                feature = row.get("case_features", {}).get(fid)
+                if feature is None and len(row.get("features", [])) == 1:
+                    feature = row["features"][0]
+                if digest not in audited.get((feature, fid), set()):
+                    continue
+                source_digest = row.get("source_digests", {}).get(fid)
+                original = row.get("original_ids", {}).get(fid, fid)
+                if isinstance(original, str) and isinstance(source_digest, str) and re.fullmatch(r"[0-9a-f]{16}", source_digest):
+                    result[(feature, original)] = (fid, source_digest, digest)
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        raise SafetyError("无法读取人工审计源血缘") from exc
+    return result
 
 
 def _validate_dataset_payload(payload: dict[str, Any], path: Path) -> None:
@@ -1614,14 +1685,12 @@ def _approve_entries(
         return 1
 
     features = [feature for feature in _ALL_REVIEW_FEATURES if incoming[feature]]
-    sources_used = sorted(
-        {
-            Path(str(sources[feat]["path"])).name
-            if feat in sources and sources[feat].get("path")
-            else f"{feat}.fromweb.json"
-            for _orig, _fid, feat, _src, _mc, _ed in final_records
-        }
-    )
+    try:
+        selected_sources = _selected_sources(sources, [(feat, orig) for orig, _fid, feat, _src, _mc, _ed in final_records])
+    except SafetyError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+    sources_used = sorted({Path(str(path)).name for meta in selected_sources.values() for path in meta["paths"]})
     # 先读齐所有既有核对集（坏文件/坏用例在这里暴露，避免写了前一个功能才发现
     # 后一个不可读，留下半批写入）。classify 另读既有类别配置：网页导出不写
     # categories，合并时只能靠既有文件保留自定义类别。
@@ -1637,6 +1706,12 @@ def _approve_entries(
     except SafetyError as e:
         print(f"错误：{e}", file=sys.stderr)
         return 2
+
+    for original, final_id, feature, _source, manual_case, _edited in final_records:
+        existing = next((case for case in existing_by_feature[feature] if case["id"] == final_id), None)
+        if final_id != original and existing is not None and canonical_case_digest(feature, existing) != canonical_case_digest(feature, manual_case):
+            print(f"错误：修正后目标 id {final_id!r} 已有不同核定记录，拒绝覆盖（未写入任何文件）", file=sys.stderr)
+            return 1
 
     plans: list[tuple[str, list[dict[str, Any]], int, int, int]] = []
     for feature in features:
@@ -1706,7 +1781,7 @@ def _approve_entries(
                 # 网页导出不写 categories；候选没声明时保留既有类别配置，
                 # 两边都声明且不一致则拒绝整批——在未核对的类别配置下继续
                 # 评测旧用例，等于让指标对错口径。
-                incoming_categories = _declared_categories(sources.get(feature))
+                incoming_categories = _declared_categories(selected_sources.get(feature))
                 existing_categories = existing_categories_by_feature.get(feature)
                 if incoming_categories is not None:
                     if (
@@ -2055,6 +2130,11 @@ def _prompt_edit_case(
                 exp["attach"] = True
             elif att_in == "n":
                 exp["attach"] = False
+            recalled = input(
+                f"独立召回期望 expected_candidate_recalled（当前 {exp.get('expected_candidate_recalled')}；y=true / n=false / u=未设 / 回车保留）："
+            ).strip().lower()
+            if recalled in ("y", "n", "u"):
+                exp["expected_candidate_recalled"] = None if recalled == "u" else recalled == "y"
             append_q = input("expected_append_quote（可选，回车保留）：").strip()
             if append_q:
                 exp["expected_append_quote"] = append_q
@@ -2142,11 +2222,13 @@ def _run_interactive(
             if feature in candidate_features
         }
         previous_rejections = load_rejections(manual_dir)
+        source_reviews = _load_source_reviews(manual_dir)
+        review_sources = _selected_sources(sources, [(feature, cid) for cid, (feature, _case) in candidates.items() if cid not in ambiguous])
         for cat_feat in ("classify", "replay"):
             if cat_feat not in candidate_features:
                 continue
             existing_categories = read_manual_categories(manual_dir, cat_feat)
-            incoming_categories = _declared_categories(sources.get(cat_feat))
+            incoming_categories = _declared_categories(review_sources.get(cat_feat))
             if (
                 incoming_categories is not None
                 and existing_categories is not None
@@ -2208,9 +2290,19 @@ def _run_interactive(
             except DatasetError as e:
                 invalid.append(f"{case_id}: {e}")
                 continue
-            existing = existing_by_key.get((feature, case_id))
+            source_review = source_reviews.get((feature, case_id))
+            final_id = source_review[0] if source_review else case_id
+            existing = existing_by_key.get((feature, final_id))
             already = existing is not None
-            stale = already and existing != manual_case
+            if source_review and existing is not None:
+                from briefdesk.plugins.benchmark.schema import canonical_case_digest
+
+                stale = not (
+                    source_review[1] == case_content_digest(case)
+                    and source_review[2] == canonical_case_digest(feature, existing)
+                )
+            else:
+                stale = already and existing != manual_case
             if already and not stale and not include_approved:
                 approved_skipped += 1
                 continue
@@ -2275,7 +2367,9 @@ def _run_interactive(
         else:
             suffix = ""
         print(f"[{index}/{len(queue)}] {feature} · {case_id}{suffix}")
-        print(render_case_detail(feature, case))
+        review = source_reviews.get((feature, case_id))
+        display_case = existing_by_key[(feature, review[0])] if already and not stale and review else case
+        print(render_case_detail(feature, display_case))
         if rejection is not None:
             codes_text = _format_rejection_codes(rejection.get("codes"))
             note_text = str(rejection.get("note") or "（无备注）")
@@ -2288,9 +2382,13 @@ def _run_interactive(
             )
         if stale:
             print(
-                "提示：人工核对集里已有同 id 用例，但内容与当前候选不同；"
+                "提示：源候选或最终核定内容已变化，需要重新确认；"
                 "确认会覆盖旧版本。选 n/s 会保留旧版本，不会删除。"
             )
+            review = source_reviews.get((feature, case_id))
+            if review and (previous := existing_by_key.get((feature, review[0]))) is not None:
+                print("上次最终核定内容：")
+                print(render_case_detail(feature, previous))
         elif already:
             print("提示：该用例已标注；选 n/s 会保留现有版本，不会删除。")
         try:
@@ -2322,18 +2420,32 @@ def _run_interactive(
         if choice == "n":
             code_table_shown = True
         if choice == "y":
+            review = source_reviews.get((feature, case_id))
+            if already and not stale and review:
+                edited_cases[case_id] = existing_by_key[(feature, review[0])]
             approved.append((case_id, f"sha256:{case_content_digest(case)}"))
         elif choice == "e":
-            edited = _prompt_edit_case(feature, case)
+            review = source_reviews.get((feature, case_id))
+            edit_base = existing_by_key[(feature, review[0])] if already and not stale and review else case
+            edited = _prompt_edit_case(feature, edit_base)
             if edited is not None:
-                edited_cases[case_id] = edited
-                approved.append((case_id, f"sha256:{case_content_digest(case)}"))
+                print("修正后完整详情：")
+                print(render_case_detail(feature, edited))
+                try:
+                    confirm = input("确认修正后真值并批准？[y]确认 / 其他取消：").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    confirm = ""
+                if confirm == "y":
+                    edited_cases[case_id] = edited
+                    approved.append((case_id, f"sha256:{case_content_digest(case)}"))
+                else:
+                    skipped.append(case_id)
             else:
                 skipped.append(case_id)
         elif choice == "n":
             src_name = (
-                Path(str(sources[feature]["path"])).name
-                if feature in sources and sources[feature].get("path")
+                Path(str(_source_for_case(sources, feature, case_id)["path"])).name
+                if _source_for_case(sources, feature, case_id).get("path")
                 else f"{feature}.fromweb.json"
             )
             rejection_records.append(
@@ -2541,9 +2653,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.list_rejections:
         return _list_rejections(manual_dir, args.feature)
 
-    candidates, sources, warnings, ambiguous = load_candidates(
-        cases_dir, args.feature, replay_candidates=args.replay_candidates
-    )
+    try:
+        candidates, sources, warnings, ambiguous = load_candidates(
+            cases_dir, args.feature, replay_candidates=args.replay_candidates
+        )
+    except SafetyError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
     for warning in warnings:
         print(f"警告：{warning}", file=sys.stderr)
     if not candidates:

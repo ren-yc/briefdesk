@@ -341,6 +341,7 @@ class TestLoadCases:
                 "cases": [
                     {
                         "id": "d1",
+                        "origin": "cards",
                         "items": [{"msg_id": "a", "content": "甲"}],
                         "query": {"msg_id": "b", "content": "乙"},
                         "expected": {"same": True},
@@ -363,6 +364,7 @@ class TestLoadCases:
                 "cases": [
                     {
                         "id": "m1",
+                        "origin": "cards",
                         "head": {"msg_id": "h", "content": "头"},
                         "tail": {"msg_id": "t", "content": "尾"},
                         "expected": {"merge": False},
@@ -407,6 +409,7 @@ class TestLoadCases:
                     "cases": [
                         {
                             "id": "same",
+                            "origin": "cards",
                             "items": [{"msg_id": "a", "content": "甲"}],
                             "query": {"msg_id": "b", "content": "乙"},
                             "expected": {"same": True},
