@@ -1062,8 +1062,9 @@ def _load_source_reviews(manual_dir: Path) -> dict[tuple[str, str], tuple[str, s
                     continue
                 source_digest = row.get("source_digests", {}).get(fid)
                 original = row.get("original_ids", {}).get(fid, fid)
-                if isinstance(original, str) and isinstance(source_digest, str) and re.fullmatch(r"[0-9a-f]{16}", source_digest):
-                    result[(feature, original)] = (fid, source_digest, digest)
+                if not isinstance(original, str) or not original or not isinstance(source_digest, str) or not re.fullmatch(r"[0-9a-f]{16}", source_digest):
+                    raise SafetyError("最新人工审计缺少合法源摘要或原始 ID，不能确认最终目标归属")
+                result[(feature, original)] = (fid, source_digest, digest)
     except (OSError, ValueError, TypeError, AttributeError) as exc:
         raise SafetyError("无法读取人工审计源血缘") from exc
     return result
@@ -1703,13 +1704,35 @@ def _approve_entries(
             for feat in ("classify", "replay")
             if feat in features
         }
+        source_reviews = _load_source_reviews(manual_dir)
     except SafetyError as e:
         print(f"错误：{e}", file=sys.stderr)
         return 2
 
     for original, final_id, feature, _source, manual_case, _edited in final_records:
         existing = next((case for case in existing_by_feature[feature] if case["id"] == final_id), None)
-        if final_id != original and existing is not None and canonical_case_digest(feature, existing) != canonical_case_digest(feature, manual_case):
+        prior = source_reviews.get((feature, original))
+        owned_target = False
+        if prior is not None:
+            previous_id, _source_digest, final_digest = prior
+            previous = next((case for case in existing_by_feature[feature] if case["id"] == previous_id), None)
+            if previous is not None:
+                if canonical_case_digest(feature, previous) != final_digest:
+                    print("错误：旧最终核定内容与最新审计不匹配，整批拒绝（未写入任何文件）", file=sys.stderr)
+                    return 1
+                if final_id != previous_id:
+                    print(
+                        f"错误：已有核定源 {original!r} 的最终 id 为 {previous_id!r}，"
+                        f"再次批准不得改为 {final_id!r}；不支持自动迁移，整批拒绝（未写入任何文件）",
+                        file=sys.stderr,
+                    )
+                    return 1
+                owned_target = True
+        owners = {key for key, review in source_reviews.items() if key[0] == feature and review[0] == final_id}
+        if existing is not None and owners and owners != {(feature, original)}:
+            print("错误：最终核定目标由其它源占有，整批拒绝（未写入任何文件）", file=sys.stderr)
+            return 1
+        if final_id != original and existing is not None and not owned_target:
             print(f"错误：修正后目标 id {final_id!r} 已有不同核定记录，拒绝覆盖（未写入任何文件）", file=sys.stderr)
             return 1
 
@@ -2223,37 +2246,6 @@ def _run_interactive(
         }
         previous_rejections = load_rejections(manual_dir)
         source_reviews = _load_source_reviews(manual_dir)
-        review_sources = _selected_sources(sources, [(feature, cid) for cid, (feature, _case) in candidates.items() if cid not in ambiguous])
-        for cat_feat in ("classify", "replay"):
-            if cat_feat not in candidate_features:
-                continue
-            existing_categories = read_manual_categories(manual_dir, cat_feat)
-            incoming_categories = _declared_categories(review_sources.get(cat_feat))
-            if (
-                incoming_categories is not None
-                and existing_categories is not None
-                and incoming_categories != existing_categories
-            ):
-                raise SafetyError(
-                    "候选导出的类别配置与既有人工核对集不一致，拒绝合并"
-                    "（请人工核对后统一类别配置，或先备份并删除旧核对集）："
-                    f"{manual_path(manual_dir, cat_feat)}"
-                )
-            categories = (
-                incoming_categories
-                if incoming_categories is not None
-                else existing_categories
-            )
-            if categories is not None:
-                _validate_dataset_payload(
-                    {
-                        "feature": cat_feat,
-                        "description": _MANUAL_DESCRIPTION,
-                        "categories": categories,
-                        "cases": [],
-                    },
-                    manual_path(manual_dir, cat_feat),
-                )
     except SafetyError as e:
         print(f"错误：{e}", file=sys.stderr)
         return 2
@@ -2346,6 +2338,24 @@ def _run_interactive(
     if not queue:
         print("没有需要核对的候选。")
         return 0
+    try:
+        review_sources = _selected_sources(sources, [(feature, cid) for cid, feature, *_rest in queue])
+        for cat_feat in ("classify", "replay"):
+            if cat_feat not in review_sources:
+                continue
+            existing_categories = read_manual_categories(manual_dir, cat_feat)
+            incoming_categories = _declared_categories(review_sources.get(cat_feat))
+            if incoming_categories is not None and existing_categories is not None and incoming_categories != existing_categories:
+                raise SafetyError("可审候选的类别配置与既有人工核对集不一致，拒绝合并")
+            categories = incoming_categories if incoming_categories is not None else existing_categories
+            if categories is not None:
+                _validate_dataset_payload(
+                    {"feature": cat_feat, "description": _MANUAL_DESCRIPTION, "categories": categories, "cases": []},
+                    manual_path(manual_dir, cat_feat),
+                )
+    except SafetyError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
     if total_pending > len(queue):
         print(f"队列共 {total_pending} 条，本轮按 --limit 显示前 {len(queue)} 条。")
 
@@ -2383,7 +2393,7 @@ def _run_interactive(
         if stale:
             print(
                 "提示：源候选或最终核定内容已变化，需要重新确认；"
-                "确认会覆盖旧版本。选 n/s 会保留旧版本，不会删除。"
+                "同最终 id 确认会覆盖旧版本，改变最终 id 会整批拒绝。选 n/s 会保留旧版本，不会删除。"
             )
             review = source_reviews.get((feature, case_id))
             if review and (previous := existing_by_key.get((feature, review[0]))) is not None:

@@ -382,8 +382,10 @@ class TestAttachFailureLayersAndReport:
             assert "False" not in html
 
     def test_feature_lists_and_both_retrieval_bars_with_missing_values(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from briefdesk.plugins.benchmark.runner import _StubProvider
         from scripts import mark_benchmark_manual
 
+        assert "五个功能" in (_StubProvider.__doc__ or "")
         assert html_report.FEATURES is FEATURES
         assert mark_benchmark_manual._FEATURES is FEATURES
         captured: list[tuple[str, float]] = []

@@ -352,6 +352,7 @@ class TestRecords:
                 "session_clusters",
                 "session_cluster",
                 "evidence_keys",
+                "incomplete_evidence",
             }
             assert provenance["feature"] == row["task"]
             # title 用例不导出（标题生成不做窄域微调，只留评测）

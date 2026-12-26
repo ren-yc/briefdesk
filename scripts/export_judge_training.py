@@ -115,6 +115,7 @@ def _provenance(
     session_keys: list[str],
     session_clusters: list[str],
     evidence_keys: list[str],
+    incomplete_evidence: bool,
 ) -> dict[str, Any]:
     """记录来源：来源用例 id / origin / 批次指纹 / 功能 / 会话与底层证据（全部原样保留）。"""
     s_keys = sorted(dict.fromkeys(k for k in session_keys if k))
@@ -130,6 +131,7 @@ def _provenance(
         "session_clusters": s_clusters,
         "session_cluster": s_clusters[0] if s_clusters else "",
         "evidence_keys": e_keys,
+        "incomplete_evidence": incomplete_evidence,
     }
     if item.case.parent_case_ids:
         out["parent_case_ids"] = sorted(dict.fromkeys(item.case.parent_case_ids))
@@ -242,6 +244,7 @@ async def _build_dedup_record_async(
         session_keys=sorted(evidence.session_keys),
         session_clusters=sorted(evidence.session_clusters),
         evidence_keys=sorted(evidence.message_keys),
+        incomplete_evidence=evidence.incomplete_evidence or not evidence.session_keys or not evidence.session_clusters,
     )
     trusted = (
         TrustedIdentifiers()
@@ -357,6 +360,7 @@ async def _build_merge_record_async(
         session_keys=sorted(evidence.session_keys),
         session_clusters=sorted(evidence.session_clusters),
         evidence_keys=sorted(evidence.message_keys),
+        incomplete_evidence=evidence.incomplete_evidence or not evidence.session_keys or not evidence.session_clusters,
     )
     trusted = (
         TrustedIdentifiers()
@@ -479,6 +483,7 @@ async def _build_attach_record_async(
         session_keys=sorted(evidence.session_keys),
         session_clusters=sorted(evidence.session_clusters),
         evidence_keys=sorted(evidence.message_keys),
+        incomplete_evidence=evidence.incomplete_evidence or not evidence.session_keys or not evidence.session_clusters,
     )
     trusted = (
         TrustedIdentifiers()
@@ -715,6 +720,7 @@ def main(argv: list[str] | None = None) -> int:
             case_errors=library.case_errors,
             extra={
                 "evidence_version": 2,
+                "incomplete_evidence_records": sum(bool(record["provenance"]["incomplete_evidence"]) for record in records),
                 "format": args.format,
                 "case_ids": sorted(trusted.case_ids),
                 "evidence_keys": sorted(trusted.evidence_keys),

@@ -862,6 +862,200 @@ class TestManualReviewBoundaryRepairs:
         assert violations and "message_key" in violations[0] and "session_cluster" in violations[0]
 
 
+class TestReviewReapprovalAndCompleteness:
+    @staticmethod
+    def approved_changed_head(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, dict[str, Any], dict[str, Any]]:
+        import copy
+
+        cases, manual = TestManualReviewBoundaryRepairs.setup(tmp_path, monkeypatch)
+        source = TestTrainingExportBoundaryRepairs.case("attach")
+        edited = copy.deepcopy(source)
+        edited["head"]["msg_id"] = "corrected-head"
+        edited["id"] = bench_store.stable_case_id("attach", ["corrected-head", "query"])
+        edited["parent_case_ids"] = [source["id"]]
+        edited["expected"]["attach"] = True
+        TestTrainingExportBoundaryRepairs.write_cases(cases, "attach.candidates.json", "attach", [source])
+        assert manual_tool._approve_entries([(source["id"], None)], candidates={source["id"]: ("attach", source)}, sources={}, ambiguous={}, cases_dir=cases, manual_dir=manual, dry_run=False, edited_cases={source["id"]: edited}) == 0
+        return cases, manual, source, edited
+
+    @staticmethod
+    def snapshot(directory: Path) -> dict[str, bytes]:
+        return {path.name: path.read_bytes() for path in directory.iterdir() if path.is_file()}
+
+    @pytest.mark.parametrize("route", ["interactive-y", "interactive-edit", "batch"])
+    def test_reapproval_cannot_create_second_audited_final_id(
+        self, route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import copy
+
+        cases, manual, source, edited = self.approved_changed_head(tmp_path, monkeypatch)
+        source["note"] = "源候选再次变化"
+        TestTrainingExportBoundaryRepairs.write_cases(cases, "attach.candidates.json", "attach", [source])
+        before = self.snapshot(manual)
+        if route == "batch":
+            other = TestTrainingExportBoundaryRepairs.case("attach", id="another-source")
+            result = manual_tool._approve_entries([(other["id"], None), (source["id"], None)], candidates={source["id"]: ("attach", source), other["id"]: ("attach", other)}, sources={}, ambiguous={}, cases_dir=cases, manual_dir=manual, dry_run=False)
+        else:
+            answers = iter(["y"] if route == "interactive-y" else ["e", "y"])
+            monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+            if route == "interactive-edit":
+                third = copy.deepcopy(source)
+                third["head"]["msg_id"] = "third-head"
+                third["id"] = bench_store.stable_case_id("attach", ["third-head", "query"])
+                monkeypatch.setattr(manual_tool, "_prompt_edit_case", lambda *_args: third)
+            result = manual_tool.main(["--cases-dir", str(cases), "--manual-dir", str(manual), "--interactive"])
+        assert result == 1 and self.snapshot(manual) == before
+        cases_read, _, _ = eval_denom.collect_cases([manual])
+        accepted, stats = eval_denom.acceptance_denominator_detailed(cases_read, verify_audit=True)
+        assert [case["id"] for case in accepted] == [edited["id"]]
+        assert stats["audit_digest_mismatch"] == 0
+
+    @pytest.mark.parametrize("condition", ["valid", "tampered", "other-owner", "rollback", "bad-lineage"])
+    def test_same_final_update_requires_matching_audit_unique_owner_and_atomic_write(
+        self, condition: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cases, manual, source, edited = self.approved_changed_head(tmp_path, monkeypatch)
+        source["note"] = "新候选备注"
+        edited["note"] = "重新核定备注"
+        if condition == "tampered":
+            payload = json.loads((manual / "attach.json").read_text(encoding="utf-8"))
+            payload["cases"][0]["note"] = "未审计手改"
+            (manual / "attach.json").write_text(json.dumps(payload), encoding="utf-8")
+        if condition == "other-owner":
+            source["id"] = "another-origin"
+        if condition == "bad-lineage":
+            audit = json.loads((manual / "annotations.log").read_text(encoding="utf-8"))
+            audit["source_digests"] = {}
+            (manual / "annotations.log").write_text(json.dumps(audit), encoding="utf-8")
+        if condition == "rollback":
+            original_replace = manual_tool.os.replace
+            failures: list[str] = []
+
+            def fail_once(src: Any, dst: Any) -> None:
+                if Path(dst).name == "annotations.log" and not failures:
+                    failures.append("audit")
+                    raise OSError("虚构审计替换失败")
+                original_replace(src, dst)
+
+            monkeypatch.setattr(manual_tool.os, "replace", fail_once)
+        before = self.snapshot(manual)
+        result = manual_tool._approve_entries([(source["id"], None)], candidates={source["id"]: ("attach", source)}, sources={}, ambiguous={}, cases_dir=cases, manual_dir=manual, dry_run=False, edited_cases={source["id"]: edited})
+        if condition == "valid":
+            assert result == 0
+            cases_read, _, _ = eval_denom.collect_cases([manual])
+            accepted, _ = eval_denom.acceptance_denominator_detailed(cases_read, verify_audit=True)
+            assert len(accepted) == 1 and accepted[0]["id"] == edited["id"]
+            assert accepted[0]["note"] == "重新核定备注"
+        else:
+            assert result == (2 if condition in ("rollback", "bad-lineage") else 1)
+            assert self.snapshot(manual) == before
+
+    @pytest.mark.parametrize("limited", [False, True])
+    def test_interactive_categories_only_consider_actual_review_queue(
+        self, limited: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cases, manual = TestManualReviewBoundaryRepairs.setup(tmp_path, monkeypatch)
+        first = TestTrainingExportBoundaryRepairs.case("classify", id="first", source_kind="real" if limited else "synthetic")
+        second = TestTrainingExportBoundaryRepairs.case("classify", id="second")
+        for filename, case, category in (("classify.fromweb.json", first, "类别甲"), ("classify.candidates.json", second, "类别乙")):
+            (cases / filename).write_text(json.dumps({"feature": "classify", "categories": [{"name": category}], "cases": [case]}), encoding="utf-8")
+        answers = iter(["y"])
+        monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+        args = ["--cases-dir", str(cases), "--manual-dir", str(manual), "--interactive"]
+        if limited:
+            args.extend(["--limit", "1"])
+        assert manual_tool.main(args) == 0
+        saved = json.loads((manual / "classify.json").read_text(encoding="utf-8"))
+        assert saved["cases"][0]["id"] == ("first" if limited else "second")
+        assert saved["categories"] == [{"name": "类别甲" if limited else "类别乙"}]
+
+    @pytest.mark.parametrize("feature,fmt", [("classify", "canonical"), ("dedup", "sft"), ("dedup", "canonical")])
+    def test_incomplete_training_evidence_survives_jsonl_manifest_and_degrades_certification(
+        self, feature: str, fmt: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        case = TestTrainingExportBoundaryRepairs.case(feature)
+        if feature == "classify":
+            case["messages"][0]["session_id"] = ""
+        else:
+            case["items"][0]["session_id"] = ""
+        directory = tmp_path / "training-cases"
+        TestTrainingExportBoundaryRepairs.write_cases(directory, feature + ".json", feature, [case])
+        output = tmp_path / "training.jsonl"
+        args = ["--cases-dir", str(directory), "--out", str(output)]
+        assert (filter_export.main([*args, "--source", "cases"]) if feature == "classify" else judge_export.main([*args, "--format", fmt])) == 0
+        row = json.loads(output.read_text(encoding="utf-8").strip())
+        assert row["provenance"]["incomplete_evidence"] is True
+        manifest_path = Path(str(output) + ".manifest.json")
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert manifest["incomplete_evidence_records"] == 1
+        assert eval_denom.load_training_jsonl(output).incomplete_evidence_records == 1
+        assert eval_denom.load_training_manifest(manifest_path).incomplete_evidence_records == 1
+        evaluation = TestTrainingExportBoundaryRepairs.case("classify", id="evaluation", batch_fingerprint="dcbaabcdefabcdef")
+        evaluation["messages"][0].update(msg_id="independent", session_id="different")
+        eval_dir = tmp_path / "evaluation"
+        TestTrainingExportBoundaryRepairs.write_cases(eval_dir, "classify.json", "classify", [evaluation])
+        for option, path in (("--training-jsonl", output), ("--training-manifest", manifest_path)):
+            capsys.readouterr()
+            assert eval_denom.main(["--cases-dir", str(eval_dir), option, str(path)]) == 0
+            text = capsys.readouterr().out
+            assert "认证降级" in text and "全证据防泄漏互斥校验通过" not in text
+
+    def test_legacy_single_cluster_does_not_claim_complete_cluster_array(self, tmp_path: Path) -> None:
+        path = tmp_path / "legacy.jsonl"
+        cluster = compute_session_cluster("bench", "session", 1770000000)
+        path.write_text(json.dumps({"provenance": {"session_keys": [compute_session_key("bench", "session")], "session_cluster": cluster, "incomplete_evidence": False}}), encoding="utf-8")
+        evidence = eval_denom.load_training_jsonl(path)
+        assert evidence.session_clusters == {cluster}
+        assert evidence.legacy_jsonl_missing_session_clusters == 1
+
+    @pytest.mark.parametrize("value", ["1", -1, True])
+    def test_manifest_completeness_counter_rejects_invalid_type_or_value(self, value: Any, tmp_path: Path) -> None:
+        path = tmp_path / "manifest.json"
+        path.write_text(json.dumps({"incomplete_evidence_records": value}), encoding="utf-8")
+        with pytest.raises(TypeError, match="incomplete_evidence_records"):
+            eval_denom.load_training_manifest(path)
+
+    def test_empty_dimensions_cannot_claim_complete_evidence_and_unknown_day_is_incomplete(self, tmp_path: Path) -> None:
+        from briefdesk.plugins.benchmark.schema import extract_case_evidence
+
+        path = tmp_path / "empty.jsonl"
+        path.write_text(json.dumps({"provenance": {"incomplete_evidence": False, "evidence_keys": [], "session_keys": [], "session_clusters": []}}), encoding="utf-8")
+        assert eval_denom.load_training_jsonl(path).incomplete_evidence_records == 1
+        case = TestTrainingExportBoundaryRepairs.case("classify")
+        case["messages"][0]["timestamp"] = 0
+        assert extract_case_evidence("classify", case).incomplete_evidence is True
+
+    @pytest.mark.parametrize("mixed", [False, True])
+    @pytest.mark.parametrize("mode", ["observations", "both"])
+    def test_source_rejection_counts_survive_early_exit_and_empty_case_library(
+        self, mixed: bool, mode: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        cases = tmp_path / "cases"
+        manual = TestTrainingExportBoundaryRepairs.case("classify", origin="manual")
+        TestTrainingExportBoundaryRepairs.write_cases(cases, "classify.json", "classify", [manual])
+        observation = {"source": "bench", "msg_id": "head", "case_id": bench_store.stable_case_id("classify", ["head"]), "batch_fingerprint": "abcdefabcdefabcd", "outcome": "include", "origin": "manual", "category": "活动通知"}
+        rows = [observation]
+        if mixed:
+            rows.append({**observation, "origin": "recorder"})
+        obs = tmp_path / "observations"
+        obs.mkdir()
+        (obs / "classify_observations-20260101.jsonl").write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+        database = tmp_path / "raw.sqlite"
+        if mixed:
+            with sqlite3.connect(database) as conn:
+                conn.execute("CREATE TABLE raw_messages (source,msg_id,content,sender_name,sender_id,session_id,group_name,timestamp)")
+                conn.execute("INSERT INTO raw_messages VALUES ('bench','head','校园摄影社招新通知','','person','session','',1770000000)")
+        output = tmp_path / "training.jsonl"
+        assert filter_export.main(["--source", mode, "--cases-dir", str(cases), "--observations-dir", str(obs), "--db-path", str(database), "--out", str(output)]) == (0 if mixed else 2)
+        rejected = 2 if mode == "both" else 1
+        assert f"acceptance_case_forbidden {rejected}" in capsys.readouterr().out
+        if mixed:
+            manifest = json.loads(Path(str(output) + ".manifest.json").read_text(encoding="utf-8"))
+            assert manifest["skipped"]["acceptance_case_forbidden"] == rejected
+        else:
+            assert not output.exists() and not database.exists()
+
+
 class TestTrainingExportV2AndAntiLeakage:
     def test_manual_origin_forbidden_across_filter_and_judge_formats(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -673,6 +673,8 @@ def extract_case_evidence(
             incomplete = True
     elif msgs and any(not str(m.get("session_id") or "").strip() for m in msgs):
         incomplete = True
+    if any(_parse_ts_int(message.get("timestamp")) <= 0 for message in msgs):
+        incomplete = True
 
     return CaseEvidence(
         case_ids=frozenset(case_ids),

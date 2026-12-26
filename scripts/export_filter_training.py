@@ -122,6 +122,7 @@ def _provenance(
     evidence_keys: list[str] | None = None,
     parent_case_ids: list[str] | None = None,
     parent_fingerprints: list[str] | None = None,
+    incomplete_evidence: bool = False,
 ) -> dict[str, Any]:
     s_keys = sorted(dict.fromkeys(k for k in (session_keys or []) if k))
     s_clusters = sorted(dict.fromkeys(c for c in (session_clusters or []) if c))
@@ -136,6 +137,7 @@ def _provenance(
         "session_clusters": s_clusters,
         "session_cluster": s_clusters[0] if s_clusters else "",
         "evidence_keys": e_keys,
+        "incomplete_evidence": incomplete_evidence,
     }
     if parent_case_ids:
         out["parent_case_ids"] = sorted(dict.fromkeys(parent_case_ids))
@@ -341,6 +343,7 @@ async def build_case_records(
                         evidence_keys=e_keys,
                         parent_case_ids=p_cids,
                         parent_fingerprints=p_fps,
+                        incomplete_evidence=evidence.incomplete_evidence or not evidence.session_keys or not evidence.session_clusters,
                     ),
                 )
             )
@@ -868,6 +871,7 @@ async def build_observation_records(
                     session_keys=sorted(obs_s_keys),
                     session_clusters=sorted(obs_s_clusters),
                     evidence_keys=obs_e_keys,
+                    incomplete_evidence=not obs_s_keys or not obs_s_clusters or any(int(row.get("timestamp") or 0) <= 0 for row in (*context_rows, *burst_member_rows)),
                 ),
             )
         )
@@ -901,13 +905,7 @@ async def build_records(
     回归：`tests/test_export_filter_training.py` 的
     `test_source_both_prefers_joined_observation_over_case_record`。
     """
-    case_records: list[dict[str, Any]] = []
-    case_identities: list[tuple[str, str, str]] = []
-    trusted = TrustedIdentifiers()
-    if library.total:
-        case_records, trusted, case_identities = await build_case_records(
-            library, sanitizer, skipped
-        )
+    case_records, trusted, case_identities = await build_case_records(library, sanitizer, skipped)
     observation_records: list[dict[str, Any]] = []
     observation_identities: list[tuple[str, str, str]] = []
     if observations:
@@ -1031,6 +1029,11 @@ def main(argv: list[str] | None = None) -> int:
                 skipped[key] = skipped.get(key, 0) + obs_stats[key]
 
     if not library.total and not observations:
+        rejected = dict(skipped)
+        for key, count in library.skipped.items():
+            rejected[key] = rejected.get(key, 0) + count
+        if rejected:
+            print("跳过/缺失：" + "、".join(f"{key} {count}" for key, count in sorted(rejected.items())))
         print(
             "未扫描到任何 classify 用例或观察记录——请核对 --cases-dir /"
             " --observations-dir（空集导出按错误退出，不写空文件）"
@@ -1111,6 +1114,7 @@ def main(argv: list[str] | None = None) -> int:
             case_errors=library.case_errors,
             extra={
                 "evidence_version": 2,
+                "incomplete_evidence_records": sum(bool(record["provenance"]["incomplete_evidence"]) for record in records),
                 "filter_record_schema": FILTER_RECORD_SCHEMA_VERSION,
                 "missing_key": int(skipped.get("missing_key", 0)),
                 "missing_quote": int(skipped.get("missing_quote", 0)),

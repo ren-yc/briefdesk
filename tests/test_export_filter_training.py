@@ -204,6 +204,7 @@ class TestCaseSource:
                 "session_clusters",
                 "session_cluster",
                 "evidence_keys",
+                "incomplete_evidence",
             }
         include, exclude = records
         assert include["label"]["include"] is True
