@@ -455,7 +455,11 @@ def _resolve_replay_files(target: str | Path) -> list[Path]:
                 raw = json.loads(f.read_text(encoding="utf-8-sig"))
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 continue
-            if isinstance(raw, dict) and raw.get("feature") == "replay":
+            is_report = isinstance(raw, dict) and (
+                raw.get("schema") == "replay-report-v1"
+                or (isinstance(raw.get("run_id"), str) and isinstance(raw.get("summary"), dict) and "dataset" in raw and "ai_provider" in raw)
+            )
+            if isinstance(raw, dict) and raw.get("feature") == "replay" and not is_report:
                 matched.append(f)
         if not matched:
             raise DatasetError(f"目录 {p} 下未找到 feature='replay' 的回放数据集文件")
@@ -477,6 +481,12 @@ def run_replay_dataset_isolated(
     started = time.monotonic()
 
     debounce_seconds = config.realtime_burst_debounce_seconds
+    pipeline_settings = {
+        "realtime_burst_debounce_seconds": debounce_seconds,
+        "ignore_self": config.ignore_self,
+        "merge_window_minutes": config.merge_window_minutes,
+        "merge_max_candidates": config.merge_max_candidates,
+    }
     with tempfile.TemporaryDirectory(prefix="bench-replay-") as tmp:
         tmp_path = Path(tmp)
         isolated_data = tmp_path / "data"
@@ -509,6 +519,8 @@ def run_replay_dataset_isolated(
         env["BRIEFDESK_REPLAY_ROOT"] = str(tmp_path.resolve())
         env["BRIEFDESK_REPLAY_TOKEN"] = owned_token
         env["REALTIME_BURST_DEBOUNCE_SECONDS"] = str(debounce_seconds)
+        for key in ("ignore_self", "merge_window_minutes", "merge_max_candidates"):
+            env[key.upper()] = str(pipeline_settings[key]).lower()
 
         for idx, ds_file in enumerate(files):
             isolated_db = tmp_path / f"replay-{idx}.sqlite"
@@ -547,11 +559,13 @@ def run_replay_dataset_isolated(
 
     eval_objs = [ReplayCaseEval(**c) for c in all_case_dicts]
     payload: dict[str, Any] = {
+        "schema": "replay-report-v1",
         "run_id": uuid.uuid4().hex[:12],
         "feature": "replay",
         "dataset": per_file_datasets[0] if len(per_file_datasets) == 1 else per_file_datasets,
         "ai_provider": ai_provider,
         "realtime_burst_debounce_seconds": debounce_seconds,
+        "pipeline_settings": pipeline_settings,
         "elapsed_sec": round(time.monotonic() - started, 3),
         "summary": aggregate_replay(eval_objs),
         "cases": all_case_dicts,

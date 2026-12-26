@@ -1047,8 +1047,11 @@ def _load_source_reviews(manual_dir: Path) -> dict[tuple[str, str], tuple[str, s
     if corrupted:
         raise SafetyError("人工审计日志损坏，不能判定最新源血缘，请修复后重审")
     result: dict[tuple[str, str], tuple[str, str, str]] = {}
+    latest: dict[tuple[str, str], tuple[int, dict[str, Any], str]] = {}
+    existing: dict[str, dict[str, dict[str, Any]]] = {}
+    active_claims: dict[tuple[str, str], tuple[str, bool]] = {}
     try:
-        for line in path.read_text(encoding="utf-8").split("\n"):
+        for index, line in enumerate(path.read_text(encoding="utf-8").split("\n")):
             if not line.strip():
                 continue
             row = json.loads(line)
@@ -1060,11 +1063,30 @@ def _load_source_reviews(manual_dir: Path) -> dict[tuple[str, str], tuple[str, s
                     feature = row["features"][0]
                 if digest not in audited.get((feature, fid), set()):
                     continue
-                source_digest = row.get("source_digests", {}).get(fid)
-                original = row.get("original_ids", {}).get(fid, fid)
-                if not isinstance(original, str) or not original or not isinstance(source_digest, str) or not re.fullmatch(r"[0-9a-f]{16}", source_digest):
-                    raise SafetyError("最新人工审计缺少合法源摘要或原始 ID，不能确认最终目标归属")
-                result[(feature, original)] = (fid, source_digest, digest)
+                latest[(feature, fid)] = (index, row, digest)
+        from briefdesk.plugins.benchmark.schema import canonical_case_digest
+
+        for (feature, fid), (_index, row, digest) in sorted(latest.items(), key=lambda entry: entry[1][0]):
+            originals = row.get("original_ids", {})
+            if not isinstance(originals, dict) or not set(originals).issubset(set(row["ids"])):
+                raise SafetyError("最新人工审计的原始 ID 映射键不属于本行最终集合")
+            source_digest = row.get("source_digests", {}).get(fid)
+            original = originals.get(fid, fid)
+            if not isinstance(original, str) or not original.strip() or original != original.strip() or not isinstance(source_digest, str) or not re.fullmatch(r"[0-9a-f]{16}", source_digest):
+                raise SafetyError("最新人工审计缺少合法源摘要或原始 ID，不能确认最终目标归属")
+            if feature not in existing:
+                existing[feature] = {str(case["id"]): case for case in read_manual_cases(manual_dir, feature)}
+            current = existing[feature].get(fid)
+            if current is not None and original != fid and original not in current.get("parent_case_ids", []):
+                raise SafetyError("最新人工审计的原始 ID 与已核定父血缘不一致")
+            active = current is not None and canonical_case_digest(feature, current) == digest
+            key = (feature, original)
+            previous_claim = active_claims.get(key)
+            if previous_claim and previous_claim[0] != fid and previous_claim[1] and active:
+                raise SafetyError("同一源存在多份有效最终核定记录，拒绝自动选取或覆盖")
+            if previous_claim is None or active or not previous_claim[1]:
+                result[key] = (fid, source_digest, digest)
+                active_claims[key] = (fid, active)
     except (OSError, ValueError, TypeError, AttributeError) as exc:
         raise SafetyError("无法读取人工审计源血缘") from exc
     return result

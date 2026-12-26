@@ -910,6 +910,71 @@ class TestReviewReapprovalAndCompleteness:
         assert [case["id"] for case in accepted] == [edited["id"]]
         assert stats["audit_digest_mismatch"] == 0
 
+    @pytest.mark.parametrize("damage", ["blank", "leading", "trailing", "wrong-key", "wrong-parent"])
+    @pytest.mark.parametrize("route", ["interactive", "batch"])
+    def test_damaged_original_id_mapping_rejects_reapproval_without_second_truth(
+        self, damage: str, route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cases, manual, source, edited = self.approved_changed_head(tmp_path, monkeypatch)
+        audit = json.loads((manual / "annotations.log").read_text(encoding="utf-8"))
+        values = {"blank": " ", "leading": " " + source["id"], "trailing": source["id"] + " ", "wrong-parent": "unrelated-source"}
+        audit["original_ids"] = {"not-a-final-id": source["id"]} if damage == "wrong-key" else {edited["id"]: values[damage]}
+        (manual / "annotations.log").write_text(json.dumps(audit), encoding="utf-8")
+        source["note"] = "新候选内容"
+        TestTrainingExportBoundaryRepairs.write_cases(cases, "attach.candidates.json", "attach", [source])
+        before = self.snapshot(manual)
+        if route == "batch":
+            result = manual_tool._approve_entries([(source["id"], None)], candidates={source["id"]: ("attach", source)}, sources={}, ambiguous={}, cases_dir=cases, manual_dir=manual, dry_run=False)
+        else:
+            def forbidden(_prompt: str = "") -> str:
+                pytest.fail("损坏的原始映射须在展示与审批前拒绝")
+
+            monkeypatch.setattr("builtins.input", forbidden)
+            result = manual_tool.main(["--cases-dir", str(cases), "--manual-dir", str(manual), "--interactive"])
+        assert result == 2 and self.snapshot(manual) == before
+        collected, _, _ = eval_denom.collect_cases([manual])
+        accepted, _ = eval_denom.acceptance_denominator_detailed(collected, verify_audit=True)
+        assert [case["id"] for case in accepted] == [edited["id"]]
+
+    def test_latest_valid_original_mapping_supersedes_damaged_older_metadata(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cases, manual, source, edited = self.approved_changed_head(tmp_path, monkeypatch)
+        good = json.loads((manual / "annotations.log").read_text(encoding="utf-8"))
+        bad = {**good, "original_ids": {edited["id"]: " "}}
+        (manual / "annotations.log").write_text(json.dumps(bad) + "\n" + json.dumps(good) + "\n", encoding="utf-8")
+        source["note"] = "源发生变化"
+        before = self.snapshot(manual)
+        assert manual_tool._approve_entries([(source["id"], None)], candidates={source["id"]: ("attach", source)}, sources={}, ambiguous={}, cases_dir=cases, manual_dir=manual, dry_run=False) == 1
+        assert self.snapshot(manual) == before
+
+    def test_multiple_active_final_claims_for_one_source_are_not_automatically_chosen(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import copy
+
+        cases, manual, source, edited = self.approved_changed_head(tmp_path, monkeypatch)
+        other = copy.deepcopy(edited)
+        other["id"] = "another-final"
+        payload = json.loads((manual / "attach.json").read_text(encoding="utf-8"))
+        final_other = manual_tool.build_manual_case("attach", other)
+        payload["cases"].append(final_other)
+        (manual / "attach.json").write_text(json.dumps(payload), encoding="utf-8")
+        audit = json.loads((manual / "annotations.log").read_text(encoding="utf-8"))
+        from briefdesk.plugins.benchmark.schema import canonical_case_digest
+
+        duplicate = {
+            **audit, "ids": [other["id"]], "case_features": {other["id"]: "attach"},
+            "content_digests": {other["id"]: canonical_case_digest("attach", final_other)},
+            "source_digests": {other["id"]: manual_tool.case_content_digest(source)},
+            "source_kinds": {other["id"]: "real"}, "actions": {other["id"]: "edit_approve"},
+            "original_ids": {other["id"]: source["id"]},
+        }
+        (manual / "annotations.log").write_text(json.dumps(audit) + "\n" + json.dumps(duplicate) + "\n", encoding="utf-8")
+        before = self.snapshot(manual)
+        assert manual_tool._approve_entries([(source["id"], None)], candidates={source["id"]: ("attach", source)}, sources={}, ambiguous={}, cases_dir=cases, manual_dir=manual, dry_run=False, edited_cases={source["id"]: edited}) == 2
+        assert self.snapshot(manual) == before
+
     @pytest.mark.parametrize("condition", ["valid", "tampered", "other-owner", "rollback", "bad-lineage"])
     def test_same_final_update_requires_matching_audit_unique_owner_and_atomic_write(
         self, condition: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1024,6 +1089,57 @@ class TestReviewReapprovalAndCompleteness:
         case = TestTrainingExportBoundaryRepairs.case("classify")
         case["messages"][0]["timestamp"] = 0
         assert extract_case_evidence("classify", case).incomplete_evidence is True
+
+    @pytest.mark.parametrize("missing", ["message-id", "burst-members", "duplicate-members"])
+    def test_each_message_and_declared_burst_require_their_own_evidence(
+        self, missing: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        case = TestTrainingExportBoundaryRepairs.case("classify")
+        primary = case["messages"][0]
+        case["context"] = [{**primary, "msg_id": "context", "content": "正常前文证据"}]
+        if missing == "message-id":
+            primary["msg_id"] = ""
+        else:
+            primary["is_burst"] = True
+            if missing == "duplicate-members":
+                primary["member_msg_ids"] = ["head", "head"]
+        directory = tmp_path / "training"
+        TestTrainingExportBoundaryRepairs.write_cases(directory, "classify.json", "classify", [case])
+        output = tmp_path / "training.jsonl"
+        assert filter_export.main(["--source", "cases", "--cases-dir", str(directory), "--out", str(output)]) == 0
+        record = json.loads(output.read_text(encoding="utf-8"))
+        assert record["provenance"]["evidence_keys"] and record["provenance"]["incomplete_evidence"] is True
+        manifest = Path(str(output) + ".manifest.json")
+        assert json.loads(manifest.read_text(encoding="utf-8"))["incomplete_evidence_records"] == 1
+        evaluation = TestTrainingExportBoundaryRepairs.case("classify", id="evaluation", batch_fingerprint="dcbaabcdefabcdef")
+        evaluation["messages"][0].update(msg_id="independent", session_id="independent")
+        eval_dir = tmp_path / "evaluation"
+        TestTrainingExportBoundaryRepairs.write_cases(eval_dir, "classify.json", "classify", [evaluation])
+        for option, path in (("--training-jsonl", output), ("--training-manifest", manifest)):
+            capsys.readouterr()
+            assert eval_denom.main(["--cases-dir", str(eval_dir), option, str(path)]) == 0
+            text = capsys.readouterr().out
+            assert "认证降级" in text and "全证据防泄漏互斥校验通过" not in text
+
+    @pytest.mark.parametrize("fmt", ["sft", "canonical"])
+    async def test_default_programmatic_judge_builders_use_nonpersistent_neutral_names(
+        self, fmt: str, tmp_path: Path
+    ) -> None:
+        from scripts.export_training_common import assert_no_pii, load_cases
+
+        case = TestTrainingExportBoundaryRepairs.case("dedup")
+        for message in (*case["items"], case["query"]):
+            message.update(sender_name="虚构姓名", sender_id="person", group_name="虚构群名", content="@虚构姓名，请到虚构群名集合")
+        TestTrainingExportBoundaryRepairs.write_cases(tmp_path, "dedup.json", "dedup", [case])
+        library = load_cases([tmp_path])
+        sync_records, _, _, trusted = judge_export.build_records(library, fmt=fmt)
+        async_records, _, _, _ = await judge_export.build_records_async(library, fmt=fmt)
+        assert sync_records == async_records
+        text = json.dumps(sync_records, ensure_ascii=False)
+        assert "虚构姓名" not in text and "虚构群名" not in text
+        assert "[PERSON]" in text and "[GROUP]" in text
+        assert_no_pii(sync_records, trusted=trusted)
+        assert [path.name for path in tmp_path.iterdir()] == ["dedup.json"]
 
     @pytest.mark.parametrize("mixed", [False, True])
     @pytest.mark.parametrize("mode", ["observations", "both"])

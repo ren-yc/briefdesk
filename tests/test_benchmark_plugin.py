@@ -975,6 +975,22 @@ class BuildCasesTest(unittest.TestCase):
         assert falses[0]["tail"]["msg_id"] == "msg-t2"
 
 
+def test_recorded_export_toast_includes_classification_count() -> None:
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("JavaScript 运行时不可用")
+    source = (Path(__file__).resolve().parent.parent / "briefdesk/plugins/benchmark/ui/ui.js").read_text(encoding="utf-8")
+    assert "recordedCountsText(data.counts || {})" in source
+    start = source.index("  function recordedCountsText(c)")
+    end = source.index("\n  }", start) + len("\n  }")
+    code = source[start:end] + "\nprocess.stdout.write(recordedCountsText({classify:3}));"
+    result = subprocess.run([node, "-e", code], capture_output=True, text=True, encoding="utf-8", errors="replace", check=True)
+    assert result.stdout == "分类3 / 去重0 / 合并0 / 附着0 / 标题0"
+
+
 class TestImportCurrent:
     """POST /api/benchmark/import-current：导出四类 cases/*.fromweb.json（内存连接）。"""
 
@@ -1052,6 +1068,27 @@ class TestImportCurrent:
         await self.conn.close()
         store_patcher.stop()
         self._tmp.cleanup()
+    async def test_import_current_preserves_non_head_and_absorbed_members(self):
+        row = await briefdesk_db._fetchone(self.conn, "SELECT id FROM items WHERE source_msg_id='m5'")
+        assert row is not None
+        await self.conn.executemany(
+            "INSERT INTO burst_members (burst_id,item_id,source,msg_id,member_idx,created_at) VALUES (?,?,?,?,?,?)",
+            [("fixture-burst", row["id"], "bench", mid, index, "2026-01-01") for index, mid in enumerate(("m5-tail", "absorbed-message"), 1)],
+        )
+        await self.conn.commit()
+        result = await bench_router.import_current_list(category=None, verified="unverified", q=None, source_group=None, min_msg_time=None, hide_expired=False, filter_now=None)
+        for feature, path in result["paths"].items():
+            payload = json.loads(Path(path).read_text(encoding="utf-8"))
+            found = []
+            for case in payload["cases"]:
+                assert case["source_kind"] == "real" and case["origin"] == "cards"
+                messages = case.get("messages", []) if feature == "classify" else case.get("items", []) + ([case["query"]] if "query" in case else []) if feature == "dedup" else [case["head"], case["tail"]] if feature == "merge" else [case["message"]]
+                found.extend(message for message in messages if message.get("source_msg_id") == "m5")
+            assert found, feature
+            for message in found:
+                assert set(message["member_msg_ids"]) == {"m5", "m5-tail", "absorbed-message"}
+                assert message["session_id"] == "s2" and message["source"] == "bench"
+
     async def test_import_current_exports_four_features(self):
         # 直接调用 handler：Query 默认值需显式传 None（FastAPI 层会注入真实值）
         # 合并配对窗固定 10 分钟（m5→m6 差 300s、m7→m8 差 500s，均在窗内）

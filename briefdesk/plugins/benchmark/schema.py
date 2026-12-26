@@ -635,6 +635,7 @@ def extract_case_evidence(
                 if sc:
                     session_clusters.add(sc)
         raw_ids: list[str] = []
+        members: set[str] = set()
         for field_name in ("msg_id", "source_msg_id"):
             val = msg.get(field_name)
             if isinstance(val, str) and val.strip():
@@ -645,6 +646,9 @@ def extract_case_evidence(
                 for item in seq:
                     if isinstance(item, str) and item.strip():
                         raw_ids.append(item.strip())
+                        members.add(item.strip())
+        if not raw_ids or (msg.get("is_burst") is True and len(members) < 2):
+            incomplete = True
         for mid in dict.fromkeys(raw_ids):
             message_keys.add(safe_prefixed_hash("mid-", f"{src}|{mid}", hex_len=16))
 

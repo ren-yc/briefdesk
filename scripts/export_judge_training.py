@@ -575,7 +575,7 @@ async def build_records_async(
     active_sanitizer = (
         sanitizer
         if sanitizer is not None
-        else TrainingSanitizer(pseudonymize_names=False)
+        else TrainingSanitizer(pseudonymize_names=False, neutral_names=True)
     )
     records: list[dict[str, Any]] = []
     counts = {task: 0 for task in TASKS}

@@ -496,6 +496,63 @@ class TestReplayIsolationAndPipeline:
         assert together["realtime_burst_debounce_seconds"] == 180
         assert together["summary"]["burst_integrity_rate"] == 1.0
 
+    def test_replay_freezes_self_and_merge_settings_and_skips_own_reports(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from briefdesk.plugins.benchmark import replay
+
+        case = {"id": "self", "messages": [{"msg_id": "self-message", "content": "校园摄影社招新报名通知", "is_self": True, "session_id": "session", "timestamp": 1770000000}], "expected_cards": [{"category": "活动通知", "required_msg_ids": ["self-message"]}]}
+        (tmp_path / "dataset.json").write_text(json.dumps({"feature": "replay", "cases": [case]}), encoding="utf-8")
+        monkeypatch.setattr(config, "ignore_self", False)
+        monkeypatch.setattr(config, "merge_window_minutes", 0)
+        monkeypatch.setattr(config, "merge_max_candidates", 1)
+        first = replay.run_replay_dataset_isolated(tmp_path, ai_provider="stub", out_dir=tmp_path)
+        second = replay.run_replay_dataset_isolated(tmp_path, ai_provider="stub", out_dir=tmp_path)
+        assert first["summary"]["matched_cards"] == second["summary"]["matched_cards"] == 1
+        assert second["summary"]["cases"] == 1
+        assert first["pipeline_settings"]["ignore_self"] is False
+        assert first["pipeline_settings"]["merge_window_minutes"] == 0
+        assert first["pipeline_settings"]["merge_max_candidates"] == 1
+        assert first["schema"] == "replay-report-v1"
+        legacy = {key: value for key, value in first.items() if key != "schema"}
+        (tmp_path / "legacy-report.json").write_text(json.dumps(legacy), encoding="utf-8")
+        assert replay._resolve_replay_files(tmp_path) == [tmp_path / "dataset.json"]
+
+    async def test_replay_disabled_merge_matches_actual_pipeline_setting(
+        self, monkeypatch: pytest.MonkeyPatch, memory_db: Any
+    ) -> None:
+        import importlib
+
+        from briefdesk import ai_ports
+        from briefdesk.plugins.benchmark import replay
+        from briefdesk.plugins.benchmark.runner import _StubProvider
+        from briefdesk.plugins.benchmark.schema import ReplayDatasetFile
+        merge_plugin = importlib.import_module("briefdesk.plugins.merge.plugin")
+
+        async def get_db() -> Any:
+            return memory_db
+
+        monkeypatch.setattr(core_db, "get_db", get_db)
+        monkeypatch.setattr(replay, "get_db", get_db)
+        ai_ports.set_ai(_StubProvider())
+        calls: list[str] = []
+
+        async def merge(*_args: Any, **_kwargs: Any) -> bool:
+            calls.append("judge")
+            return True
+
+        monkeypatch.setattr(merge_plugin, "judge_merge", merge)
+        case = ReplaySessionCase.model_validate({"id": "merge-setting", "messages": [
+            {"msg_id": "one", "content": "校园摄影社招新报名通知", "sender_id": "one-person", "session_id": "session", "timestamp": 1770000000},
+            {"msg_id": "two", "content": "校园摄影社报名补充材料说明", "sender_id": "two-person", "session_id": "session", "timestamp": 1770000030},
+        ]})
+        monkeypatch.setattr(config, "merge_window_minutes", 0)
+        disabled = await replay._run_single_replay_case(case, ReplayDatasetFile())
+        assert disabled.actual_cards == 2 and calls == []
+        monkeypatch.setattr(config, "merge_window_minutes", 10)
+        enabled = await replay._run_single_replay_case(case, ReplayDatasetFile())
+        assert enabled.actual_cards == 1 and calls
+
     async def test_pipeline_failure_is_error_but_filtering_is_success(
         self, monkeypatch: pytest.MonkeyPatch, memory_db: Any
     ) -> None:

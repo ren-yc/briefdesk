@@ -253,10 +253,7 @@
         $status.textContent = "导出失败";
         return;
       }
-      const c = data.counts || {};
-      showToast("已导出 " + (data.total || 0) + " 个用例（去重" + (c.dedup || 0)
-        + " / 合并" + (c.merge || 0) + " / 附着" + (c.attach || 0)
-        + " / 标题" + (c.title || 0) + "）",
+      showToast("已导出 " + (data.total || 0) + " 个用例（" + recordedCountsText(data.counts || {}) + "）",
         { type: "success", duration: 4000 });
     } catch (err) {
       console.error("Benchmark export recorded error:", err);
@@ -265,6 +262,12 @@
       $btn.disabled = false;
       refreshStatus();
     }
+  }
+
+  function recordedCountsText(c) {
+    return "分类" + (c.classify || 0) + " / 去重" + (c.dedup || 0)
+      + " / 合并" + (c.merge || 0) + " / 附着" + (c.attach || 0)
+      + " / 标题" + (c.title || 0);
   }
 
   async function dropRecord() {

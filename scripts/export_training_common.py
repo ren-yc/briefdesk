@@ -704,7 +704,9 @@ class TrainingSanitizer:
         registry_dir: Path | None = None,
         pseudonymize_names: bool = True,
         flush_window: float = 0.0,
+        neutral_names: bool = False,
     ) -> None:
+        self._neutral_names = neutral_names
         self._pseudonymizer: Pseudonymizer | None = None
         if pseudonymize_names:
             self._pseudonymizer = Pseudonymizer(
@@ -723,6 +725,8 @@ class TrainingSanitizer:
         name = clean_display_name(display_name)
         if not name:
             return ""
+        if self._neutral_names:
+            return PERSON_PLACEHOLDER
         if self._pseudonymizer is None:
             return scrub_text(name)
         key = person_identity_key(
@@ -740,6 +744,8 @@ class TrainingSanitizer:
         name = clean_display_name(display_name)
         if not name:
             return ""
+        if self._neutral_names:
+            return GROUP_PLACEHOLDER
         if self._pseudonymizer is None:
             return scrub_text(name)
         key = group_identity_key(
