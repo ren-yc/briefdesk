@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
+import aiosqlite
 import pytest
 from pydantic import ValidationError
 
@@ -23,6 +25,7 @@ from briefdesk.plugins.benchmark.schema import (
     AttachCase,
     ClassifyCase,
     DatasetError,
+    ReplayDatasetFile,
     ReplaySessionCase,
     canonical_case_digest,
     load_dataset_file,
@@ -407,24 +410,85 @@ class TestAttachFailureLayersAndReport:
         assert all(html_report._FEATURE_TITLES[feature] in html for feature in legacy["features"])
 
 
+def _authorize_replay_worker(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root.mkdir()
+    (root / "data").mkdir()
+    (root / "cache").mkdir()
+    (root / "settings.env").touch()
+    (root / ".replay_owned").write_text("owned-token", encoding="utf-8")
+    for key, value in {
+        "BRIEFDESK_REPLAY_ROOT": str(root), "BRIEFDESK_REPLAY_TOKEN": "owned-token",
+        "BRIEFDESK_DATA_DIR": str(root / "data"), "BRIEFDESK_CACHE_DIR": str(root / "cache"),
+        "BRIEFDESK_SETTINGS_FILE": str(root / "settings.env"), "PLUGINS": "[]",
+        "PLUGINS_REQUIRED": "[]", "AI_PSEUDONYMIZE_NAMES": "off",
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(config, "db_path", str(root / "scratch.sqlite"))
+    monkeypatch.setattr(config, "ai_pseudonymize_names", "off")
+    monkeypatch.setattr(config, "plugins", [])
+    monkeypatch.setattr(config, "plugins_required", [])
+
+
+@pytest.fixture
+async def replay_process(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
+    """隔离进程级状态，主连接与向量连接都走正常的打开和关闭路径。"""
+    from briefdesk import ai_ports, pipeline, stages
+    from briefdesk.plugins.benchmark.runner import _StubProvider
+
+    monkeypatch.setattr(core_db, "_db", None)
+    monkeypatch.setattr(core_db, "_embed_db", None)
+    monkeypatch.setattr(core_db, "_db_closed", False)
+    monkeypatch.setattr(stages, "_stages", {})
+    monkeypatch.setattr(stages, "_context", None)
+    monkeypatch.setattr(pipeline, "_processing_paused", False)
+    monkeypatch.setattr(pipeline, "_paused_logged_once", False)
+    monkeypatch.setattr(ai_ports, "_ai", _StubProvider())
+    try:
+        yield
+    finally:
+        await core_db.close_db()
+
+
+@pytest.fixture
+async def worker_conn(
+    replay_process: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> aiosqlite.Connection:
+    from briefdesk.plugins.benchmark import replay
+
+    _authorize_replay_worker(tmp_path / "owned", monkeypatch)
+    return await replay._open_worker_connection()
+
+
 class TestReplayIsolationAndPipeline:
+    @pytest.mark.usefixtures("replay_process")
     async def test_live_singleton_is_untouched_and_worker_direct_call_is_rejected(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        from briefdesk import pipeline, stages
         from briefdesk.plugins.benchmark import replay
+        from briefdesk.plugins.classify.plugin import ClassifyPlugin
 
         prod = tmp_path / "production.sqlite"
-        conn = await core_db._init_connection(str(prod), validate_schema_flag=True)
-        monkeypatch.setattr(core_db, "_db", conn)
-        monkeypatch.setattr(core_db, "_db_closed", False)
         monkeypatch.setattr(config, "db_path", str(prod))
-        await conn.execute(
-            "INSERT INTO items (id,category,title,source_quote,source_group,source_msg_id,created_at) "
-            "VALUES ('seed','活动通知','虚构标题','虚构正文','虚构群','seed-msg','2026-01-01')"
-        )
-        await conn.execute(
-            "INSERT INTO sessions (source,session_id,name,is_group,enabled) VALUES ('bench','seed-session','虚构群',1,1)"
-        )
+        conn = await core_db.get_db()
+        embed = await core_db.get_embed_db()
+        pipeline.set_processing_paused(True)
+        stage = ClassifyPlugin()
+        stages.register_stage(stage)
+        context = object()
+        monkeypatch.setattr(stages, "_context", context)
+        await conn.executescript("""
+            INSERT INTO items (id,category,title,source_quote,source_group,source_msg_id,created_at)
+                VALUES ('seed','活动通知','虚构标题','虚构正文','虚构群','seed-msg','2026-01-01');
+            INSERT INTO sessions (source,session_id,name,is_group,enabled)
+                VALUES ('bench','seed-session','虚构群',1,1);
+            INSERT INTO raw_messages (source,msg_id,session_id,group_name,sender_id,content,timestamp)
+                VALUES ('bench','seed-msg','seed-session','虚构群','sender','虚构正文',100);
+            INSERT INTO processed_messages VALUES ('bench','seed-msg','2026-01-01');
+            INSERT INTO enriched_messages VALUES ('bench','seed-msg','虚构正文','2026-01-01');
+            INSERT INTO burst_members VALUES ('burst','seed','bench','seed-msg',0,'2026-01-01');
+            INSERT INTO item_embeddings VALUES ('seed','stub','[0]','2026-01-01');
+        """)
         await conn.commit()
 
         async def snapshot() -> dict[str, list[tuple[Any, ...]]]:
@@ -440,36 +504,93 @@ class TestReplayIsolationAndPipeline:
              "expected_cards": [{"category": "活动通知", "required_msg_ids": ["m1"]}]},
             {"id": "live-filtered", "messages": [{"msg_id": "m2", "content": "收到", "session_id": "flow", "timestamp": 1770000010}]},
         ]}), encoding="utf-8")
-        try:
-            before = await snapshot()
-            monkeypatch.delenv("BRIEFDESK_REPLAY_ROOT", raising=False)
-            with pytest.raises(RuntimeError, match="授权上下文"):
-                await replay._run_replay_worker(ds, ai_provider="stub")
-            assert await snapshot() == before
-            # 合法临时授权和配置也不能把已存活生产单例伪装成 scratch 连接。
-            owned = tmp_path / "owned"
-            owned.mkdir()
-            (owned / ".replay_owned").write_text("owned-token", encoding="utf-8")
-            for key, value in {
-                "BRIEFDESK_REPLAY_ROOT": str(owned), "BRIEFDESK_REPLAY_TOKEN": "owned-token",
-                "BRIEFDESK_DATA_DIR": str(owned / "data"), "BRIEFDESK_CACHE_DIR": str(owned / "cache"),
-                "BRIEFDESK_SETTINGS_FILE": str(owned / "settings.env"), "PLUGINS": "[]",
-                "PLUGINS_REQUIRED": "[]", "AI_PSEUDONYMIZE_NAMES": "off",
-            }.items():
-                monkeypatch.setenv(key, value)
-            monkeypatch.setattr(config, "db_path", str(owned / "scratch.sqlite"))
-            with pytest.raises(RuntimeError, match="非隔离数据库连接"):
-                await replay._run_replay_worker(ds, ai_provider="stub")
-            assert await snapshot() == before
-            monkeypatch.setattr(config, "db_path", str(prod))
-            result = replay.run_replay_dataset_isolated(ds, ai_provider="stub")
-            assert result["summary"]["cases"] == 2
-            assert result["summary"]["matched_cards"] == 1
-            assert result["summary"]["error_cases"] == 0
-            assert await snapshot() == before
+        dataset = replay.load_replay_dataset_file(ds)
+        case = replay.parse_replay_cases(dataset)[0]
+        before = await snapshot()
+        assert all(before[table] for table in replay._REPLAY_TABLES_TO_CLEAR)
+        changes = conn.total_changes, embed.total_changes
+        registry = stages._stages
+
+        async def assert_untouched() -> None:
             assert await core_db.get_db() is conn
-        finally:
-            await conn.close()
+            assert await core_db.get_embed_db() is embed
+            assert (conn.total_changes, embed.total_changes) == changes
+            assert await snapshot() == before
+            assert pipeline._processing_paused is True
+            assert stages._stages is registry and registry == {stage.slot: [stage]}
+            assert stages.get_context() is context
+
+        monkeypatch.delenv("BRIEFDESK_REPLAY_ROOT", raising=False)
+        with pytest.raises(RuntimeError, match="worker 连接"):
+            await replay._run_single_replay_case(case, dataset)
+        await assert_untouched()
+        with pytest.raises(RuntimeError, match="授权上下文"):
+            await replay._run_single_replay_case(case, dataset, worker_conn=conn)
+        await assert_untouched()
+        with pytest.raises(RuntimeError, match="授权上下文"):
+            await replay._run_replay_worker(ds, ai_provider="stub")
+        await assert_untouched()
+
+        # 合法临时授权和配置也不能把已存活生产单例伪装成 scratch 连接。
+        _authorize_replay_worker(tmp_path / "owned", monkeypatch)
+        with pytest.raises(RuntimeError, match="非隔离数据库连接"):
+            await replay._run_single_replay_case(case, dataset, worker_conn=conn)
+        await assert_untouched()
+        with pytest.raises(RuntimeError, match="非隔离数据库连接"):
+            await replay._clear_replay_tables(conn)
+        await assert_untouched()
+        with pytest.raises(RuntimeError, match="非隔离数据库连接"):
+            await replay._run_replay_worker(ds, ai_provider="stub")
+        await assert_untouched()
+        assert not Path(config.db_path).exists()
+        monkeypatch.setattr(config, "db_path", str(prod))
+        result = replay.run_replay_dataset_isolated(ds, ai_provider="stub")
+        assert result["summary"]["cases"] == 2
+        assert result["summary"]["matched_cards"] == 1
+        assert result["summary"]["error_cases"] == 0
+        await assert_untouched()
+
+    @pytest.mark.parametrize("replace_main", [True, False], ids=["main", "embed"])
+    async def test_single_case_rechecks_worker_connections_before_clear(
+        self, worker_conn: aiosqlite.Connection, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch, replace_main: bool,
+    ) -> None:
+        from briefdesk.plugins.benchmark import replay
+
+        case = ReplaySessionCase.model_validate({
+            "id": "changed-connection", "messages": [{"msg_id": "seed", "content": "收到"}],
+        })
+        # 换成同一临时文件的另一主连接，或在启动后混入外部向量连接，均须在清表前拒绝。
+        path = Path(config.db_path) if replace_main else tmp_path / "external.sqlite"
+        error = "被替换" if replace_main else "非隔离数据库连接"
+        changes = worker_conn.total_changes
+        async with aiosqlite.connect(path) as replacement:
+            with monkeypatch.context() as patch:
+                patch.setattr(core_db, "_db" if replace_main else "_embed_db", replacement)
+                with pytest.raises(RuntimeError, match=error):
+                    await replay._run_single_replay_case(case, ReplayDatasetFile(), worker_conn=worker_conn)
+                assert replacement.total_changes == 0
+                assert worker_conn.total_changes == changes
+
+    @pytest.mark.parametrize("drift", ["token", "config"])
+    async def test_single_case_rechecks_worker_authorization_before_clear(
+        self, worker_conn: aiosqlite.Connection, monkeypatch: pytest.MonkeyPatch, drift: str,
+    ) -> None:
+        from briefdesk.plugins.benchmark import replay
+
+        case = ReplaySessionCase.model_validate({
+            "id": "changed-authorization", "messages": [{"msg_id": "seed", "content": "收到"}],
+        })
+        if drift == "token":
+            monkeypatch.delenv("BRIEFDESK_REPLAY_TOKEN")
+            error = "授权上下文"
+        else:
+            monkeypatch.setattr(config, "ai_pseudonymize_names", "on")
+            error = "实际配置"
+        changes = worker_conn.total_changes
+        with pytest.raises(RuntimeError, match=error):
+            await replay._run_single_replay_case(case, ReplayDatasetFile(), worker_conn=worker_conn)
+        assert worker_conn.total_changes == changes
 
     def test_directory_categories_and_large_burst_window_are_independent(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -519,22 +640,13 @@ class TestReplayIsolationAndPipeline:
         assert replay._resolve_replay_files(tmp_path) == [tmp_path / "dataset.json"]
 
     async def test_replay_disabled_merge_matches_actual_pipeline_setting(
-        self, monkeypatch: pytest.MonkeyPatch, memory_db: Any
+        self, monkeypatch: pytest.MonkeyPatch, worker_conn: aiosqlite.Connection
     ) -> None:
         import importlib
 
-        from briefdesk import ai_ports
         from briefdesk.plugins.benchmark import replay
-        from briefdesk.plugins.benchmark.runner import _StubProvider
-        from briefdesk.plugins.benchmark.schema import ReplayDatasetFile
+
         merge_plugin = importlib.import_module("briefdesk.plugins.merge.plugin")
-
-        async def get_db() -> Any:
-            return memory_db
-
-        monkeypatch.setattr(core_db, "get_db", get_db)
-        monkeypatch.setattr(replay, "get_db", get_db)
-        ai_ports.set_ai(_StubProvider())
         calls: list[str] = []
 
         async def merge(*_args: Any, **_kwargs: Any) -> bool:
@@ -547,23 +659,17 @@ class TestReplayIsolationAndPipeline:
             {"msg_id": "two", "content": "校园摄影社报名补充材料说明", "sender_id": "two-person", "session_id": "session", "timestamp": 1770000030},
         ]})
         monkeypatch.setattr(config, "merge_window_minutes", 0)
-        disabled = await replay._run_single_replay_case(case, ReplayDatasetFile())
+        disabled = await replay._run_single_replay_case(case, ReplayDatasetFile(), worker_conn=worker_conn)
         assert disabled.actual_cards == 2 and calls == []
         monkeypatch.setattr(config, "merge_window_minutes", 10)
-        enabled = await replay._run_single_replay_case(case, ReplayDatasetFile())
+        enabled = await replay._run_single_replay_case(case, ReplayDatasetFile(), worker_conn=worker_conn)
         assert enabled.actual_cards == 1 and calls
 
     async def test_pipeline_failure_is_error_but_filtering_is_success(
-        self, monkeypatch: pytest.MonkeyPatch, memory_db: Any
+        self, monkeypatch: pytest.MonkeyPatch, worker_conn: aiosqlite.Connection
     ) -> None:
         from briefdesk.plugins.benchmark import replay
-        from briefdesk.plugins.benchmark.schema import ReplayDatasetFile
 
-        async def get_db() -> Any:
-            return memory_db
-
-        monkeypatch.setattr(core_db, "get_db", get_db)
-        monkeypatch.setattr(replay, "get_db", get_db)
         case = ReplaySessionCase.model_validate({"id": "failure", "messages": [
             {"msg_id": "m", "content": "校园摄影社招新报名通知", "session_id": "flow", "timestamp": 1770000000}
         ]})
@@ -573,32 +679,23 @@ class TestReplayIsolationAndPipeline:
 
         monkeypatch.setattr(replay, "process_all_batches", failed)
         with pytest.raises(RuntimeError, match="明确返回失败"):
-            await replay._run_single_replay_case(case, ReplayDatasetFile())
+            await replay._run_single_replay_case(case, ReplayDatasetFile(), worker_conn=worker_conn)
         case.messages[0].content = "收到"
-        ev = await replay._run_single_replay_case(case, ReplayDatasetFile())
+        ev = await replay._run_single_replay_case(case, ReplayDatasetFile(), worker_conn=worker_conn)
         assert ev.error is None
         assert ev.actual_cards == 0
 
     async def test_actual_pipeline_classification_failure_and_disabled_session_contrast(
-        self, monkeypatch: pytest.MonkeyPatch, memory_db: Any
+        self, monkeypatch: pytest.MonkeyPatch, worker_conn: aiosqlite.Connection
     ) -> None:
-        from briefdesk import ai_ports
         from briefdesk.plugins.benchmark import replay
-        from briefdesk.plugins.benchmark.runner import _StubProvider
-        from briefdesk.plugins.benchmark.schema import ReplayDatasetFile
         from briefdesk.plugins.classify import engine as classify_engine
         from briefdesk.types import ClassifyOutcome
 
-        async def get_db() -> Any:
-            return memory_db
-
-        monkeypatch.setattr(core_db, "get_db", get_db)
-        monkeypatch.setattr(replay, "get_db", get_db)
-        ai_ports.set_ai(_StubProvider())
         case = ReplaySessionCase.model_validate({"id": "pipeline", "messages": [
             {"msg_id": "message", "content": "校园摄影社招新报名通知", "session_id": "flow", "timestamp": 1770000000}
         ], "expected_cards": [{"category": "活动通知", "required_msg_ids": ["message"]}]})
-        successful = await replay._run_single_replay_case(case, ReplayDatasetFile())
+        successful = await replay._run_single_replay_case(case, ReplayDatasetFile(), worker_conn=worker_conn)
         assert successful.matched_cards == 1 and successful.error is None
 
         async def all_failed(messages: list[Any], **_kwargs: Any) -> ClassifyOutcome:
@@ -606,17 +703,17 @@ class TestReplayIsolationAndPipeline:
 
         monkeypatch.setattr(classify_engine, "classify_batch", all_failed)
         with pytest.raises(RuntimeError, match="明确返回失败"):
-            await replay._run_single_replay_case(case, ReplayDatasetFile())
+            await replay._run_single_replay_case(case, ReplayDatasetFile(), worker_conn=worker_conn)
 
         original_seed = replay._seed_replay_sessions
 
-        async def disabled(messages: list[Any]) -> None:
-            await original_seed(messages)
-            await memory_db.execute("UPDATE sessions SET enabled=0")
-            await memory_db.commit()
+        async def disabled(conn: aiosqlite.Connection, messages: list[Any]) -> None:
+            await original_seed(conn, messages)
+            await conn.execute("UPDATE sessions SET enabled=0")
+            await conn.commit()
 
         monkeypatch.setattr(replay, "_seed_replay_sessions", disabled)
-        filtered = await replay._run_single_replay_case(case, ReplayDatasetFile())
+        filtered = await replay._run_single_replay_case(case, ReplayDatasetFile(), worker_conn=worker_conn)
         assert filtered.actual_cards == 0 and filtered.error is None
 
     @pytest.mark.parametrize("failure", ["timeout", "interrupt", "exit"])
@@ -985,7 +1082,7 @@ class TestReplayIsolationAndPipeline:
         assert judge["active"] is True and gen["active"] is False
 
     async def test_replay_worker_applies_bench_ai_profile_before_provider(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_db: Any
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker_conn: aiosqlite.Connection
     ) -> None:
         from briefdesk import ai_roles
         from briefdesk.config import Settings
@@ -1021,56 +1118,51 @@ class TestReplayIsolationAndPipeline:
             orig_apply()
 
         monkeypatch.setattr(replay_mod, "_apply_ai_profile", _tracked_apply)
-        monkeypatch.setattr(replay_mod, "_validate_worker_paths", lambda _p: tmp_path / "scratch.sqlite")
-        monkeypatch.setattr(replay_mod.config, "ai_pseudonymize_names", "off")
-        monkeypatch.setattr(replay_mod.config, "plugins", [])
-        monkeypatch.setattr(replay_mod.config, "plugins_required", [])
-
-        async def _get_db() -> Any:
-            return memory_db
-
-        async def _assert_path(*_args: Any) -> None:
-            return None
-
-        monkeypatch.setattr(replay_mod, "get_db", _get_db)
-        monkeypatch.setattr(replay_mod, "_assert_connection_path", _assert_path)
         await replay_mod._run_replay_worker(ds, ai_provider="stub")
+        assert await core_db.get_db() is worker_conn
         assert applied_calls == ["applied"]
         assert ai_roles.resolve_role(child_cfg, "judge").active is False
         assert ai_roles.resolve_role(child_cfg, "gen").active is False
 
+    @pytest.mark.usefixtures("replay_process")
     async def test_worker_rejects_actual_config_drift_before_opening_db(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from briefdesk.plugins.benchmark import replay
 
-        monkeypatch.setattr(replay, "_validate_worker_paths", lambda _path: tmp_path / "scratch.sqlite")
-        monkeypatch.setattr(core_db, "_db", None)
-        monkeypatch.setattr(core_db, "_embed_db", None)
+        _authorize_replay_worker(tmp_path / "owned", monkeypatch)
         monkeypatch.setattr(config, "ai_pseudonymize_names", "on")
-
-        async def forbidden() -> Any:
-            pytest.fail("实际配置未隔离时不得打开数据库")
-
-        monkeypatch.setattr(replay, "get_db", forbidden)
         with pytest.raises(RuntimeError, match="实际配置"):
             await replay._run_replay_worker(tmp_path / "unused.json", ai_provider="stub")
+        assert core_db._db is None and core_db._embed_db is None
+        assert not Path(config.db_path).exists()
 
     async def test_replay_clear_tables_propagates_sql_error(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, worker_conn: aiosqlite.Connection
     ) -> None:
         from briefdesk.plugins.benchmark import replay as replay_mod
 
-        class _BrokenDb:
-            async def execute(self, sql: str) -> Any:
-                raise sqlite3.OperationalError(f"database is locked: {sql}")
+        await worker_conn.execute("PRAGMA busy_timeout = 0")
+        async with aiosqlite.connect(config.db_path) as writer:
+            await writer.execute("BEGIN IMMEDIATE")
+            with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                await replay_mod._clear_replay_tables(worker_conn)
 
-        async def _fake_get_db() -> Any:
-            return _BrokenDb()
+    async def test_replay_clear_never_falls_back_to_an_attached_database(
+        self, worker_conn: aiosqlite.Connection, tmp_path: Path
+    ) -> None:
+        from briefdesk.plugins.benchmark import replay as replay_mod
 
-        monkeypatch.setattr(replay_mod, "get_db", _fake_get_db)
-        with pytest.raises(sqlite3.OperationalError):
-            await replay_mod._clear_replay_tables()
+        await worker_conn.execute("ATTACH DATABASE ? AS other", (str(tmp_path / "other.sqlite"),))
+        await worker_conn.executescript("""
+            CREATE TABLE other.burst_members (id TEXT);
+            INSERT INTO other.burst_members VALUES ('seed');
+            DROP TABLE main.burst_members;
+        """)
+        changes = worker_conn.total_changes
+        with pytest.raises(sqlite3.OperationalError, match=r"no such table: main\.burst_members"):
+            await replay_mod._clear_replay_tables(worker_conn)
+        assert worker_conn.total_changes == changes
 
     def test_replay_cli_dry_run_validates_without_running_worker_or_ai(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]

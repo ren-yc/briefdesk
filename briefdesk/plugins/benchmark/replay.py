@@ -31,6 +31,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import aiosqlite
+
 from briefdesk import ai_ports, ai_roles, paths, stages
 from briefdesk import db as core_db
 from briefdesk.config import config
@@ -182,17 +184,18 @@ def evaluate_replay_case(
     )
 
 
-async def _clear_replay_tables() -> None:
-    db = await get_db()
+async def _clear_replay_tables(db: aiosqlite.Connection) -> None:
+    # 管道还会通过单例取库。删除前复核本例使用的连接和当前单例，不能只相信启动时的配置。
+    await _validate_worker_state(Path(config.db_path), db)
     for table in _REPLAY_TABLES_TO_CLEAR:
-        cursor = await db.execute(f"DELETE FROM {table}")
+        # 只核验过 main，不能在缺表时让 SQLite 找到附加库中的同名表。
+        cursor = await db.execute(f"DELETE FROM main.{table}")
         await cursor.close()
     await db.commit()
 
 
-async def _seed_replay_sessions(messages: list[InternalMessage]) -> None:
+async def _seed_replay_sessions(db: aiosqlite.Connection, messages: list[InternalMessage]) -> None:
     """在隔离库中播种并启用本用例全部 (source, session_id)，避免空启用会话集全滤。"""
-    db = await get_db()
     seen: dict[tuple[str, str], str] = {}
     for m in messages:
         key = (m.source or "bench", m.session_id)
@@ -207,8 +210,7 @@ async def _seed_replay_sessions(messages: list[InternalMessage]) -> None:
     await db.commit()
 
 
-async def _collect_actual_cards() -> list[_ActualReplayCard]:
-    db = await get_db()
+async def _collect_actual_cards(db: aiosqlite.Connection) -> list[_ActualReplayCard]:
     rows = await _fetchall(
         db,
         "SELECT id, category, title, COALESCE(source_quote, '') AS source_quote, "
@@ -256,23 +258,27 @@ def _split_contiguous_by_source(
 async def _run_single_replay_case(
     case: ReplaySessionCase,
     dataset: ReplayDatasetFile,
+    *,
+    worker_conn: aiosqlite.Connection | None = None,
 ) -> ReplayCaseEval:
+    if worker_conn is None:
+        raise RuntimeError("逐例回放必须提供已校验的 worker 连接")
+
     from briefdesk.plugins.classify import engine as classify_engine
     from briefdesk.plugins.classify.plugin import ClassifyPlugin
     from briefdesk.plugins.dedup.engine import DedupEngine
     from briefdesk.plugins.dedup.plugin import DedupPlugin
     from briefdesk.plugins.merge.plugin import MergePlugin
 
-    await _clear_replay_tables()
-    conn = await get_db()
+    await _clear_replay_tables(worker_conn)
     if dataset.categories:
         from briefdesk.plugins.benchmark.providers import _replace_categories
 
-        await _replace_categories(conn, dataset.categories)
+        await _replace_categories(worker_conn, dataset.categories)
     else:
-        await core_db._seed_default_categories(conn)
+        await core_db._seed_default_categories(worker_conn)
     internal_msgs = [m.to_internal() for m in case.messages]
-    await _seed_replay_sessions(internal_msgs)
+    await _seed_replay_sessions(worker_conn, internal_msgs)
 
     # 干净隔离的阶段注册表与上下文：仅装配核心三阶段（classify/dedup/merge），
     # 不加载 OCR/RAG/benchmark/外部插件，不继承生产暂停状态或旧缓存。
@@ -327,7 +333,7 @@ async def _run_single_replay_case(
             )
             if not succeeded:
                 raise RuntimeError("生产管道明确返回失败，不能作为正常空卡结果")
-        actual_cards = await _collect_actual_cards()
+        actual_cards = await _collect_actual_cards(worker_conn)
         return evaluate_replay_case(case, actual_cards)
     finally:
         stages.reset()
@@ -370,7 +376,7 @@ def _validate_worker_paths(raw_db_path: Path) -> Path:
     return target
 
 
-async def _assert_connection_path(conn: Any, target: Path) -> None:
+async def _assert_connection_path(conn: aiosqlite.Connection, target: Path) -> None:
     """配置值不能证明单例归属；以 SQLite 实际打开的 main 文件为准。"""
     rows = await _fetchall(conn, "PRAGMA database_list")
     main_files = [str(row[2]) for row in rows if row[1] == "main"]
@@ -386,19 +392,33 @@ def _validate_worker_config() -> None:
         raise RuntimeError("replay 实际配置未禁用名称注册表或可选插件")
 
 
+async def _validate_worker_state(raw_db_path: Path, conn: aiosqlite.Connection | None) -> Path:
+    """启动时主连接可尚未打开；逐例执行时必须仍是 worker 已确认的同一连接。"""
+    target = _validate_worker_paths(raw_db_path)
+    embed = core_db._embed_db
+    for existing in (conn, embed):
+        if existing is not None:
+            await _assert_connection_path(existing, target)
+    _validate_worker_config()
+    if core_db._db_closed or core_db._db is not conn or core_db._embed_db is not embed:
+        raise RuntimeError("replay worker 数据库连接已关闭或被替换")
+    return target
+
+
+async def _open_worker_connection() -> aiosqlite.Connection:
+    target = await _validate_worker_state(Path(config.db_path), core_db._db)
+    conn = await get_db()
+    await _assert_connection_path(conn, target)
+    return conn
+
+
 async def _run_replay_worker(
     dataset_path: str | Path,
     *,
     ai_provider: str = "real",
 ) -> dict[str, Any]:
     """在已隔离的 worker 进程内执行整个 replay 数据集（单 DB 生命周期，例间清表）。"""
-    target = _validate_worker_paths(Path(config.db_path))
-    for existing in (core_db._db, core_db._embed_db):
-        if existing is not None:
-            await _assert_connection_path(existing, target)
-    _validate_worker_config()
-    conn = await get_db()
-    await _assert_connection_path(conn, target)
+    conn = await _open_worker_connection()
     # 与 runner._run 同口径：先应用父进程经 BRIEFDESK_BENCH_AI_PROFILE 下传的角色档案，
     # 防止仅靠非密钥 env 显式化默认并发值导致未启用的 judge/gen 角色漂移为 active=True。
     _apply_ai_profile()
@@ -417,7 +437,7 @@ async def _run_replay_worker(
     evals: list[ReplayCaseEval] = []
     for case in cases:
         try:
-            ev = await _run_single_replay_case(case, dataset)
+            ev = await _run_single_replay_case(case, dataset, worker_conn=conn)
         except Exception as exc:  # noqa: BLE001 — 单会话异常不中断其余会话
             logger.warning("replay 用例 %s 运行失败: %s", case.id, exc)
             ev = ReplayCaseEval(
@@ -700,11 +720,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     async def _run_and_close() -> dict[str, Any]:
-        target = _validate_worker_paths(raw_db_path)
-        for existing in (core_db._db, core_db._embed_db):
-            if existing is not None:
-                await _assert_connection_path(existing, target)
-        _validate_worker_config()
+        target = await _validate_worker_state(raw_db_path, core_db._db)
         config.db_path = str(target)
         try:
             return await _run_replay_worker(
