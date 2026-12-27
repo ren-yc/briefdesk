@@ -11,8 +11,8 @@
   `provenance.case_id`/`batch_fingerprint` 的豁免白名单只由写入侧 builder 返回：
   保留原值 + 严格形状闸门 + 重算一致性校验，校验失败整例跳过并计数；外来文本
   里的 hex 冒充即使形状合法也进不了白名单。
-- **元数据剔除**：输出记录只有 canonical 输入五字段（正文、脱敏后发送者名、
-  脱敏后群名、来源、时间戳）。`session_id` / `sender_id` / 原始 `msg_id` /
+- **元数据剔除**：canonical 消息的基础字段为正文、脱敏后发送者名与群名、
+  来源和时间戳，各任务另加上下文或卡片等字段。`session_id` / `sender_id` / 原始 `msg_id` /
   `article_url` 一律不出现在导出记录里——它们本身就是可关联的身份信息。
 - **顺序原子写**：数据 JSONL 与 manifest 各写临时文件，按「数据 → manifest」
   顺序替换，manifest 失败时回滚数据；manifest 带 `data_sha256` 供消费端强
@@ -77,14 +77,19 @@ logger = logging.getLogger(__name__)
 # manifest 结构版本：训练侧按它判断字段是否齐全（缺字段必须在 manifest 里显式
 # 计数，不允许静默省略）。
 MANIFEST_SCHEMA_VERSION = "training-export-manifest-v1"
-# 脱敏策略版本：假名化 + 第一道掩码 + 导出侧补漏规则的集合版本。规则变化时
-# 递增，已导出的数据据此判断是否需要重导。
-MASKING_POLICY_VERSION = "training-export-v1"
+# 脱敏策略独立于清单结构和证据版本。v2 在掩码与假名化上增加全例名称对齐、
+# 单遍替换、歧义占位符与标识闸门；旧策略产物须重导，不能只改清单标记。
+MASKING_POLICY_VERSION = "training-export-v2"
 # 规范筛选记录结构版本（v2 增加只读上下文、连发与切片模式；v1 保留常量供兼容识别）。
 FILTER_RECORD_V1_SCHEMA_VERSION = "filter-record-v1"
 FILTER_RECORD_SCHEMA_VERSION = "filter-record-v2"
 # 规范判官未渲染未截断种子结构版本。
 JUDGE_CANONICAL_SCHEMA_VERSION = "judge-canonical-v1"
+# 两个导出器都提供同一套互斥证据；单独的 ID 清单不能替代训练产物。
+TRAINING_EVIDENCE_HELP = (
+    "待审候选与 manual 验收用例不入训。跨任务全证据互斥请向 eval_denominators.py "
+    "提供训练 JSONL 或 manifest；仅有 ID 或指纹清单时只能只读排查。"
+)
 # 训练数据默认落在用户数据目录下，不进仓库、不进 wheel。
 TRAINING_SUBDIR = "training"
 
@@ -853,7 +858,32 @@ class TrainingSanitizer:
         timestamp: int,
         case_ctx: CaseSanitizeContext | None = None,
     ) -> dict[str, Any]:
-        """规范输入五字段：正文/发送者名/群名/来源/时间戳。
+        """原始消息入口：正文只在这里净化一次，身份元数据独立对齐。"""
+        return {
+            "content": scrub_text_with_context(content, case_ctx),
+            **await self.canonical_metadata(
+                sender_name=sender_name,
+                sender_id=sender_id,
+                session_id=session_id,
+                group_name=group_name,
+                source=source,
+                timestamp=timestamp,
+                case_ctx=case_ctx,
+            ),
+        }
+
+    async def canonical_metadata(
+        self,
+        *,
+        sender_name: str,
+        sender_id: str,
+        session_id: str,
+        group_name: str,
+        source: str,
+        timestamp: int,
+        case_ctx: CaseSanitizeContext | None = None,
+    ) -> dict[str, Any]:
+        """只处理原始身份元数据，不接收已净化的卡片正文或标题。
 
         元数据剔除发生在这里：`sender_id` 与 `session_id` 只参与身份键计算，
         `article_url` 与本函数无关（调用方不传入）；输出字典的键集合就是
@@ -866,7 +896,6 @@ class TrainingSanitizer:
                 ((source or "").strip(), (session_id or "").strip(), clean_name), ""
             )
         return {
-            "content": scrub_text_with_context(content, case_ctx),
             "sender_name": await self.sender_alias(
                 source=source,
                 sender_id=eff_sender_id,
@@ -1359,14 +1388,16 @@ def load_cases(
                     library.skipped.get("pending_candidate_forbidden", 0) + len(payload["cases"])
                 )
                 continue
-            raw_cases = [entry for entry in payload["cases"] if isinstance(entry, dict)]
-            non_object = len(payload["cases"]) - len(raw_cases)
             # 逐条校验走公开 schema.get_case_model，与 store 同源且不耦合私有映射；
-            # 诊断文本走本模块的脱敏格式（不回显未校验 id 或正文）。
+            # 在原数组上编号，诊断只报原下标与错误结构，不回显未校验 id 或正文。
             model = get_case_model(feature)
             models: list[BaseCase] = []
             file_errors = 0
-            for index, entry in enumerate(raw_cases):
+            non_object = 0
+            for index, entry in enumerate(payload["cases"]):
+                if not isinstance(entry, dict):
+                    non_object += 1
+                    continue
                 try:
                     models.append(model.model_validate(entry))
                 except ValidationError as error:
@@ -1446,6 +1477,7 @@ def build_manifest(
 ) -> dict[str, Any]:
     """构造 manifest：来源文件摘要、条数、指纹清单、脱敏策略与跳过计数。
 
+    `masking_policy_version` 只声明本次导出采用的脱敏策略，不改变清单结构或证据版本。
     缺字段不静默：`skipped` / `uncertain` / `missing_*` 一类计数由调用方显式
     传入并在 manifest 中保留 0 值——读 manifest 的人据此判断「确实没有」还是
     「忘了统计」。

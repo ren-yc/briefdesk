@@ -24,15 +24,19 @@ Web 入口把用例导出、处理记录与运行都收在设置弹窗的「基�
 
 插件**默认禁用**（实验性工具，属可选插件，`PLUGINS` 默认 `[]` 不会加载它）：需在 `.env` 中显式列名启用，如 `PLUGINS=["benchmark"]`，或在应用内「设置 → 插件」面板打开开关。启用后随应用加载，设置弹窗 → **「关于」面板 → 「基准测试」区块**：
 
-1. **导出当前列表为基准用例**：把当前筛选条件下的卡片导出为**四类**基准用例（期望 = 卡片当前状态；无类别卡片跳过；与「导出卡片 CSV」同口径），逐功能**合并写入**用户用例目录 `cases/<feature>.fromweb.json`（文件存储，不写数据库；同 id 用例更新为新状态、其余既有用例保留——要移除旧用例请先「清空基准用例」）。每条用例带来源标注：`origin=cards`（卡片导出）与 `batch_fingerprint`（按本批用例 id 集内容派生的批次指纹，同批重导同指纹；训练数据侧按它做同路径批次互斥，跨路径/成员级互斥用入训 id 清单）。四类期望推导：
+1. **导出当前列表为基准用例**：把当前筛选条件下的卡片导出为**四类**基准用例（期望 = 卡片当前状态；无类别卡片跳过；与「导出卡片 CSV」同口径），逐功能**合并写入**用户用例目录 `cases/<feature>.fromweb.json`（文件存储，不写数据库；同 id 用例更新为新状态、其余既有用例保留——要移除旧用例请先「清空基准用例」）。每条用例带 `origin=cards` 与按本批用例 ID 集派生的 `batch_fingerprint`。跨路径核对底层成员请用训练 JSONL 或 manifest，见[训练与验收互斥](#训练与验收互斥)。四类期望推导：
    - **classify**：期望 = 卡片当前分类/主体/时间字段（按批上限拆分多例）；**已忽略卡片（is_verified=-1）作为噪声样本进入 messages、不写期望**—— 它们是 AI 误分类上来的闲聊（人工标记应丢弃），模型不应输出分类结果（输出即计为误报）；噪声样本恒被纳入，与当前视图的"未核实"筛选无关；
    - **title**：每卡一例，期望 = 卡片关键词包含（`key_info` 拆分；无 key_info 回退期望标题 = 卡片当前标题）；已忽略卡片排除（噪声不作标题期望）；
    - **dedup**：same=true = 同 `content_hash` 却共存的卡片对（同一信息）；same=false = 时间相邻且类别不同的共存卡片对（不同信息）；已忽略卡片排除；
    - **merge**：同会话同类别、时间窗（`MERGE_WINDOW_MINUTES`）内的相邻卡片对，同主体同发送者 → merge=true（同话题片段），主体均非空且不同 → merge=false；已忽略卡片排除。注意：title/dedup/merge 用例数与列表规模成正比（每卡/每对一例），请先用筛选控制规模再导出。
-2. **记录处理过程**（可选，默认关闭）：benchmark 同时注册为**阶段插件**（slot=post_insert），开启后在**管道真实处理时点**采集 dedup/merge 的判定观察记录并累积内存。它与「导出当前列表」互补——按卡片最终状态导出只能看到 "去重漏判/未合并"的共存对（命中证据已被删库），而处理记录能捕获：
+2. **记录处理过程**（可选，默认关闭）：开启后在管道处理时采集判定并暂存于内存，可补充当前列表中已看不到的去重或合并命中对。
+   - **classify**：按批记录分类用例，只有 `include` 写入期望；逐条判定另存于用户数据目录 `training/`，`uncertain` 和 `error` 不作为筛选负例。
    - **dedup**：判重命中的 (query, 命中候选) → same=true；候选被判定为不同的 (query, 最高分候选) → same=false（真实 AI 判定依据，非相邻类别近似）；
    - **merge**：合并判定命中/未命中的 (head, tail) 对 → merge=true/false；
-   - **title**：合并后重拟标题事件（old_title + 合并后 key_info/quote → 期望 = key_info 关键词包含，与网页导出同口径）。**导出处理记录**把累积记录逐功能合并写入用户用例目录的 `cases/<feature>.fromweb.json`（`origin=recorder`，批次指纹由写入单点按本批用例内容派生，与卡片导出按来源字段区分），导出后清空累积器；**丢弃记录**不清文件。记录含真实聊天内容，导出文件已 gitignore，请勿长时间开启后忘记导出。
+   - **attach**：预留采集入口，仅当管道提供已知的附着判定时记录头卡与候选消息；开启记录不会主动触发附着判定。
+   - **title**：合并后重拟标题事件（old_title + 合并后 key_info/quote → 期望 = key_info 关键词包含，与网页导出同口径）。
+
+   **导出处理记录**把累积记录逐功能合并写入用户用例目录的 `cases/<feature>.fromweb.json`（`origin=recorder`，批次指纹由写入单点按本批用例内容派生，与卡片导出按来源字段区分），导出后清空累积器；**丢弃记录**不清文件。记录含真实聊天内容，请勿长时间开启后忘记导出。
 3. **运行基准测试**：后台真实调用 AI（耗时数分钟），状态实时轮询；完成后显示各功能核心指标，可**打开图表报告**（自包含 HTML，可另存分享）。
 4. **清空基准用例**：删除用户用例目录下全部 `cases/*.fromweb.json`（不影响卡片数据与包内示例）。
 
@@ -133,7 +137,7 @@ python -m briefdesk.plugins.benchmark.cli --model deepseek-v4-flash --concurrenc
 指标以「期望集合 vs 模型输出」为口径，主指标不含纯占位符用例。
 
 - **类别准确率** = 期望集合中类别精确命中数 / 期望条数（漏检即扣分，与召回率同值）；**精确率** = 命中数 / 模型输出条数（误报扣分）；F1 为两者调和平均。三项主指标**不含**纯占位符用例（正文全是 `[图片]` 一类附件占位符，生产里根本进不了分类阶段）；这类用例单独计数并另给一条 `含其召回`，便于与旧报告对比。
-- **分 mode 读数**：报告按用例 `mode`（prod/oov/mix/fictional/single/real/unspecified）切片给出各自的召回/精确/误报。**验收要看切片，不要只看总分**——词表外（oov）样本与生产样本混算时，总分既不代表能力也不代表上限。mode 优先取用例的 `mode` 字段，字段为空时回退解析 `note` 里的 `mode=xxx` 或独立的 `real` 标记。
+- **分 mode 读数**：报告按 `mode` 分别给出召回、精确和误报。分类切片包括独立消息 `standalone`、连发 `burst`、上下文补足 `ctx_rescue` 和上下文干扰 `ctx_distractor`，也支持 `prod`、`oov`、`mix`、`fictional`、`single`、`real`、`unspecified` 及自定义值。优先取用例的 `mode` 字段，字段为空时回退解析 `note` 里的 `mode=xxx` 或独立的 `real` 标记。
 - **时间点完全一致率** = 时间点集合与期望精确相等（多提/漏提都扣）的消息占比；另有逐点召回率/精确率（只按 `(type, time)` 比对，忽略 label）。逐点召回给两口径：`时间点召回率(含回声)` 是历史口径（与旧报告可比），`(剔回声)` 才是解析能力读数——**回声点**指期望值就是这条消息自己的发送时间（标注时从界面复制而来，不是从正文抽取），它留在分母里量的是"模型会不会复读时间戳"。date-only 与带时刻另外分开统计。
 - **失败率** = `outcome.failed` 条数 / 消息总数（解析失败、未知类别、网络错误等本轮无法入库的消息；生产中这些消息会在回填窗口重试）。
 - **dedup/merge**：以 true 为正类，accuracy/precision/recall/F1 + TP/FP/TN/FN；dedup 额外统计**未触发判官的用例数**、**经判官裁决的用例数与占比**（`ai_judged_cases`/ `ai_judged_rate`——是"用例数"而不是 API 调用数，一例可对多个候选各调一次判官）与 **逐例判定通道**（`exact` 图片/原文哈希短路、`cosine` 余弦候选、`overlap` 字符重叠候选、`cosine_no_candidate` 余弦跑通但零候选、`none` 无任何候选）。通道必须逐例记录：候选门阈值属于判定行为，配置写了嵌入也不代表这轮真走了余弦。另注意 dedup 的"未触发判官"含三种成因——精确短路（正确的零 AI 判定）、判官负缓存命中（同上）、候选门拒绝（没比成）；靠通道列区分，别把总数当漏判数。merge 的同名计数只有余弦预筛门一种成因。
@@ -153,6 +157,10 @@ python -m briefdesk.plugins.benchmark.cli --model deepseek-v4-flash --concurrenc
 
 待人工核定的 `*.candidates.json` 与黄金 `manual` 记录永不进入默认训练导出。
 
+- `python scripts/export_filter_training.py --source both` 把分类用例与观察导出为 `filter-record-v2` canonical JSONL，包含只读上下文、连发信息和切片模式，不渲染提示词。
+- `python scripts/export_judge_training.py` 支持 `dedup`、`merge` 和 `attach`。默认 `--format sft` 复用生产提示词和截断规则；`--format canonical` 输出未渲染、正文未截断的 `judge-canonical-v1`。两种格式都只在原文上替换一次名称，假名注册失败时退出码为 2，不改写已有数据和清单。
+- `scripts/eval_denominators.py` 可用 `--training-jsonl` 或 `--training-manifest` 做跨任务全证据互斥，核对用例 ID、批次指纹、父血缘、底层消息成员及会话或日桶。仅有 `--training-ids` 或 `--training-fingerprints` 时只能只读排查，不能认证或写出分母。
+- 两导出器在清单中标记 `masking_policy_version=training-export-v2`。旧策略 `training-export-v1` 或未标明策略的产物不能视作已按新规则脱敏；需要新策略时请从源数据重导。脱敏版本不替代证据完整性校验。
 - 两导出器在去重前拒绝待审候选并计数，合法 `cards`、`recorder` 与 `synthetic` 用例仍可导出；观察通道兼容原生无来源行，但显式 `manual` 或矛盾来源不会被重标。
 - 判官导出从同例全部候选收集姓名和群名，先净化完整正文再生成缺省标题；显式会话簇、父 ID 或父指纹不合法时整例拒导。
 - 会话证据键统一为 `sess-<16hex>`。新 manifest 携带完整父血缘，`--training-manifest` 单独使用也校验父冲突；损坏证据维度报错，旧清单和缺失证据明确降级，不宣称完整认证。
@@ -166,4 +174,4 @@ python -m briefdesk.plugins.benchmark.cli --model deepseek-v4-flash --concurrenc
 - **`DatasetError: 用例校验失败`**：`--dry-run` 会列出全部非法用例与字段错误，按提示修正。
 - **dedup 大量"预筛跳过"**：标题重叠不足，未走到 AI；参考上文候选预筛注意。
 - **想测不同模型**：`--model` 覆盖模型名，同一测试集多跑几次可观察判定稳定性。该覆盖**只改主通道**：配置为继承主通道的判官/生成角色会跟着变，显式配置了 `AI_JUDGE_MODEL` / `AI_GEN_MODEL` 的角色保持原值——报告的角色快照记录的就是实际生效值，交叉对比前先看它。
-- **Web 导出的用例去哪了**：用户用例目录 `cases/*.fromweb.json`（classify/dedup/merge/title 四类，合并式文件，不写数据库；含真实聊天内容，已 gitignore，禁止提交）；CLI 未找到 `<feature>.json` 时会自动回退使用它们。
+- **Web 导出的用例去哪了**：用户用例目录 `cases/*.fromweb.json`（当前列表导出 classify/dedup/merge/title 四类，处理记录另有预留的 attach 采集；合并式文件，不写数据库；含真实聊天内容，禁止提交）；CLI 未找到 `<feature>.json` 时会自动回退使用它们。

@@ -20,6 +20,7 @@ from briefdesk.plugins import dedup as dedup_pkg
 from briefdesk.plugins import merge as merge_pkg
 from briefdesk.plugins.benchmark.schema import card_fields
 from briefdesk.plugins.benchmark.store import stable_case_id
+from briefdesk.pseudonym import Pseudonymizer, PseudonymLockError
 from scripts import export_judge_training as judge_export
 from scripts.export_training_common import PIILeakError
 
@@ -375,6 +376,44 @@ class TestRecords:
         )
         assert rc == 0
         assert not (out / "judge_training.jsonl").exists()
+
+    @pytest.mark.parametrize("fmt", ["sft", "canonical"])
+    def test_registry_failure_preserves_export_pair(
+        self, fmt: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setenv("BRIEFDESK_DATA_DIR", str(tmp_path / "user"))
+        cases_dir = tmp_path / "cases"
+        _write_cases(cases_dir)
+        # 已有可导出的去重记录，再在合并记录注册时失败，不能写出前半批。
+        merge = cases_dir / "merge.json"
+        payload = json.loads(merge.read_bytes())
+        payload["cases"][0]["head"].update(sender_name="虚构甲", content="不应输出的原文")
+        merge.write_text(json.dumps(payload), encoding="utf-8")
+        out = tmp_path / "out"
+        out.mkdir()
+        data = out / "judge_training.jsonl"
+        manifest = out / "judge_training.jsonl.manifest.json"
+        data.write_bytes(b'{"old": true}\n')
+        manifest.write_bytes(b'{"records": 1}\n')
+        before = {path: path.read_bytes() for path in out.iterdir()}
+        attempts: list[str] = []
+
+        async def fail_alias(
+            self: Pseudonymizer, kind: str, identity_key: str, display_name: str
+        ) -> str:
+            attempts.append(display_name)
+            raise PseudonymLockError(f"内部异常详情：{display_name} / {identity_key}")
+
+        monkeypatch.setattr(Pseudonymizer, "alias_for", fail_alias)
+        rc = judge_export.main(["--cases-dir", str(cases_dir), "--out", str(out), "--format", fmt])
+        assert rc == 2 and attempts == ["虚构甲"]
+        captured = capsys.readouterr()
+        diagnostic = captured.out + captured.err
+        assert "假名注册失败" in diagnostic
+        for text in ("Traceback", "虚构甲", "不应输出的原文", "内部异常详情"):
+            assert text not in diagnostic
+        assert {path: path.read_bytes() for path in out.iterdir()} == before
 
     def test_idempotent_bytes(self, tmp_path: Path) -> None:
         cases_dir = tmp_path / "cases"

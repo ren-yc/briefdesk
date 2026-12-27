@@ -584,6 +584,69 @@ class TestTrainingExportBoundaryRepairs:
 
         assert_no_pii(records, trusted=trusted)
 
+    @pytest.mark.parametrize("feature", ["dedup", "merge", "attach"])
+    async def test_judge_alias_prefix_is_not_replaced_twice(
+        self, feature: str, tmp_path: Path
+    ) -> None:
+        from scripts.export_training_common import (
+            TrainingSanitizer,
+            assert_no_pii,
+            load_cases,
+        )
+
+        case = self.case(feature)
+        first = case["items"][0] if feature == "dedup" else case["head"]
+        second = case[{"dedup": "query", "merge": "tail", "attach": "candidate"}[feature]]
+        first.update(
+            sender_name="同学", sender_id="author-a", group_name="虚构群组",
+            title="同学与虚构乙", content="虚构乙通知同学", key_info="同学",
+        )
+        second.update(
+            sender_name="虚构乙", sender_id="author-b", group_name="虚构群组",
+            content="同学回复虚构乙", reply_quote="虚构乙通知同学",
+        )
+        self.write_cases(tmp_path, feature + ".json", feature, [case])
+        library = load_cases([tmp_path])
+        registry = tmp_path / "pseudonym"
+        # 独立实例查注册表真值；若直接用记录反推，元字段和正文一起被改坏也会通过。
+        lookup = TrainingSanitizer(registry_dir=registry)
+        a, b = [
+            await lookup.sender_alias(
+                source="bench", session_id="session",
+                sender_id=msg["sender_id"], display_name=msg["sender_name"],
+            )
+            for msg in (first, second)
+        ]
+        group = await lookup.group_alias(source="bench", session_id="session", display_name="虚构群组")
+        assert a != b and a.startswith("同学") and b.startswith("同学")
+        title, content, reply = f"{a}与{b}", f"{b}通知{a}", f"{a}回复{b}"
+        for fmt in ("sft", "canonical"):
+            records, counts, skipped, trusted = await judge_export.build_records_async(
+                library, fmt=fmt, sanitizer=TrainingSanitizer(registry_dir=registry)
+            )
+            assert counts[feature] == 1 and not skipped
+            assert_no_pii(records, trusted=trusted)
+            if fmt == "sft":
+                lines = records[0]["messages"][1]["content"].splitlines()
+                expected = [f"标题：{title}", f"内容：{content}"]
+                if feature != "attach":
+                    expected.append(f"标题：{reply}")  # 缺省标题从已净化正文派生
+                expected.append(f"内容：{reply}")
+                assert [line for line in lines if line.startswith(("标题：", "内容："))] == expected
+                continue
+            inputs = records[0]["input"]
+            left = inputs["item_a" if feature == "dedup" else "head"]
+            right = inputs[{"dedup": "item_b", "merge": "tail", "attach": "candidate"}[feature]]
+            assert (left["sender_name"], right["sender_name"]) == (a, b)
+            assert left["group_name"] == right["group_name"] == group
+            assert (left["title"], left["content"], right["content"]) == (title, content, reply)
+            if feature != "dedup":
+                assert left["key_info"] == a
+            if feature == "attach":
+                assert right["reply_quote"] == content
+            else:
+                assert right["title"] == reply
+
     @pytest.mark.parametrize("feature", ["classify", "dedup", "merge", "attach"])
     @pytest.mark.parametrize("field,value,reason", [
         ("session_cluster", "普通会话簇", "unsafe_session_cluster"),
@@ -696,6 +759,25 @@ class TestTrainingExportBoundaryRepairs:
         independent["messages"][0].update(msg_id="another", session_id="another-session")
         independent["id" if parent_field == "parent_case_ids" else "batch_fingerprint"] = parent
         assert eval_denom.check_disjoint([{**independent, "feature": "classify"}], set(), training_evidence=training)
+
+    def test_masking_policy_is_independent_of_evidence_version(self, tmp_path: Path) -> None:
+        cases = tmp_path / "cases"
+        self.write_cases(cases, "attach.json", "attach", [self.case("attach")])
+        output = tmp_path / "training.jsonl"
+        assert judge_export.main(["--cases-dir", str(cases), "--out", str(output)]) == 0
+        path = tmp_path / "training.jsonl.manifest.json"
+        current = json.loads(path.read_bytes())
+        assert current["masking_policy_version"] == "training-export-v2"
+        evidence = eval_denom.load_training_manifest(path)
+        assert evidence.incomplete_manifests == 0
+        # 旧策略的证据仍可核对，但只读核对不升级脱敏承诺；新策略也不能补足旧证据。
+        legacy = {**current, "masking_policy_version": "training-export-v1"}
+        path.write_text(json.dumps(legacy), encoding="utf-8")
+        assert eval_denom.load_training_manifest(path) == evidence
+        assert json.loads(path.read_bytes()) == legacy
+        del current["evidence_version"]
+        path.write_text(json.dumps(current), encoding="utf-8")
+        assert eval_denom.load_training_manifest(path).incomplete_manifests == 1
 
     @pytest.mark.parametrize("bad", ["not-an-array", [42], None])
     def test_manifest_bad_dimension_is_rejected_and_old_manifest_degrades(self, bad: Any, tmp_path: Path) -> None:

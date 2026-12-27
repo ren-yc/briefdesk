@@ -1,23 +1,24 @@
-"""把 dedup / merge 用例导出为监督微调 JSONL（生产 prompt 单点复用）。
+"""把 dedup / merge / attach 用例导出为判官 JSONL：SFT（默认）或 canonical（judge-canonical-v1）。
 
-用途：训练数据构建里的判官（去重/合并）监督样本。每条记录是
+用途：训练数据构建里的去重、合并与附着判官样本。SFT 每条记录是
 `{"task", "messages", "target", "provenance"}` 一行，`messages` 的 system/user
 消息**直接复用生产判官代码**——system prompt 从引擎模块 import，user 消息走
 生产同一条组装函数。导出侧不复制模板：模板与生产各存一份时，改生产忘了改
 导出，训练数据就变成另一套输入格式，SFT 学到的判官 prompt 与线上不一致。
+`--format canonical` 输出 `{"schema", "task", "input", "target", "provenance"}`，
+保留未渲染、未按判官长度截断的脱敏输入，target 为结构化判定。
 
 输入口径与基准运行器（`plugins/benchmark/engine.py`）一致，用 `card_fields`
-取卡片标题/正文；recorder 导出的 merge 用例 content 即生产判官实际看到的
-desc，因此这两类数据上的导出消息与生产发送逐字节相同。merge 描述先对完整
-文本脱敏、再走生产 `_clip_desc` 的 400 字截断（顺序反了会让跨截断线的密钥
-留下无法识别的残片），dedup 多候选正例因逐候选真值未声明而跳过计数。
+取卡片标题/正文。两种格式都先净化完整原文，再派生缺省标题；只有 SFT 按生产
+口径截断正文（先截断会让跨截断线的密钥留下无法识别的残片）。dedup 多候选
+正例因逐候选真值未声明而跳过计数。待审候选与 `manual` 验收用例不入训。
 
 标题重拟（title）用例**不导出**：标题生成不按红线做窄域微调，只保留评测。
-输出记录不含原文完整敏感信息前会过共享脱敏单点（掩码 + PII 自检），因此
-导出成功的前提是整批记录都通过自检；命中即中止、不写半批。
+两种格式写盘前都对整批记录执行 PII 自检；命中即中止、不写半批。
 
 用法：
   python scripts/export_judge_training.py --out <目录或 .jsonl 文件>
+  python scripts/export_judge_training.py --format canonical --out <目录或 .jsonl 文件>
   python scripts/export_judge_training.py --dry-run [--cases-dir DIR ...]
 """
 
@@ -67,8 +68,10 @@ from briefdesk.plugins.merge.engine import (
     _build_judge_user_message as _build_merge_user_message,
 )
 from briefdesk.plugins.merge.engine import _clip_desc
+from briefdesk.pseudonym import PseudonymError
 from scripts.export_training_common import (
     JUDGE_CANONICAL_SCHEMA_VERSION,
+    TRAINING_EVIDENCE_HELP,
     CaseLibrary,
     CaseSanitizeContext,
     LoadedCase,
@@ -200,6 +203,30 @@ def _sanitized_card_fields(msg: MessageIn, ctx: CaseSanitizeContext) -> tuple[st
     return card_fields(safe_msg)
 
 
+async def _canonical_card_input(
+    msg: MessageIn,
+    sanitizer: TrainingSanitizer,
+    ctx: CaseSanitizeContext,
+    *,
+    safe_title: str,
+    safe_content: str,
+) -> dict[str, Any]:
+    """复用已净化的卡片文本；再次替换会把假名前缀当作同名发送者。"""
+    return {
+        "content": safe_content,
+        **await sanitizer.canonical_metadata(
+            sender_name=msg.sender_name,
+            sender_id=msg.sender_id,
+            session_id=msg.session_id,
+            group_name=msg.group_name,
+            source=msg.source,
+            timestamp=msg.timestamp,
+            case_ctx=ctx,
+        ),
+        "title": safe_title,
+    }
+
+
 async def _build_dedup_record_async(
     item: LoadedCase,
     *,
@@ -259,28 +286,12 @@ async def _build_dedup_record_async(
         )
     )
     if fmt == "canonical":
-        in_a = await sanitizer.canonical_input(
-            content=quote_a,
-            sender_name=case.items[0].sender_name,
-            sender_id=case.items[0].sender_id,
-            session_id=case.items[0].session_id,
-            group_name=case.items[0].group_name,
-            source=case.items[0].source,
-            timestamp=case.items[0].timestamp,
-            case_ctx=case_ctx,
+        in_a = await _canonical_card_input(
+            case.items[0], sanitizer, case_ctx, safe_title=title_a, safe_content=quote_a
         )
-        in_a["title"] = scrub_text_with_context(title_a, case_ctx)
-        in_b = await sanitizer.canonical_input(
-            content=quote_b,
-            sender_name=case.query.sender_name,
-            sender_id=case.query.sender_id,
-            session_id=case.query.session_id,
-            group_name=case.query.group_name,
-            source=case.query.source,
-            timestamp=case.query.timestamp,
-            case_ctx=case_ctx,
+        in_b = await _canonical_card_input(
+            case.query, sanitizer, case_ctx, safe_title=title_b, safe_content=quote_b
         )
-        in_b["title"] = scrub_text_with_context(title_b, case_ctx)
         record: dict[str, Any] = {
             "schema": JUDGE_CANONICAL_SCHEMA_VERSION,
             "task": "dedup",
@@ -290,10 +301,7 @@ async def _build_dedup_record_async(
         }
         return record, None, trusted
     user = _build_dedup_user_message(
-        scrub_text_with_context(title_a, case_ctx),
-        _clip_quote(scrub_text_with_context(quote_a, case_ctx)),
-        scrub_text_with_context(title_b, case_ctx),
-        _clip_quote(scrub_text_with_context(quote_b, case_ctx)),
+        title_a, _clip_quote(quote_a), title_b, _clip_quote(quote_b)
     )
     record = {
         "task": "dedup",
@@ -375,29 +383,13 @@ async def _build_merge_record_async(
         )
     )
     if fmt == "canonical":
-        head_in = await sanitizer.canonical_input(
-            content=desc_a,
-            sender_name=case.head.sender_name,
-            sender_id=case.head.sender_id,
-            session_id=case.head.session_id,
-            group_name=case.head.group_name,
-            source=case.head.source,
-            timestamp=case.head.timestamp,
-            case_ctx=case_ctx,
+        head_in = await _canonical_card_input(
+            case.head, sanitizer, case_ctx, safe_title=title_a, safe_content=desc_a
         )
-        head_in["title"] = scrub_text_with_context(title_a, case_ctx)
         head_in["key_info"] = scrub_text_with_context(case.head.key_info, case_ctx)
-        tail_in = await sanitizer.canonical_input(
-            content=desc_b,
-            sender_name=case.tail.sender_name,
-            sender_id=case.tail.sender_id,
-            session_id=case.tail.session_id,
-            group_name=case.tail.group_name,
-            source=case.tail.source,
-            timestamp=case.tail.timestamp,
-            case_ctx=case_ctx,
+        tail_in = await _canonical_card_input(
+            case.tail, sanitizer, case_ctx, safe_title=title_b, safe_content=desc_b
         )
-        tail_in["title"] = scrub_text_with_context(title_b, case_ctx)
         tail_in["key_info"] = scrub_text_with_context(case.tail.key_info, case_ctx)
         record: dict[str, Any] = {
             "schema": JUDGE_CANONICAL_SCHEMA_VERSION,
@@ -413,10 +405,10 @@ async def _build_merge_record_async(
         }
         return record, None, trusted
     user = _build_merge_user_message(
-        scrub_text_with_context(title_a, case_ctx),
-        _clip_desc(scrub_text_with_context(desc_a, case_ctx)),
-        scrub_text_with_context(title_b, case_ctx),
-        _clip_desc(scrub_text_with_context(desc_b, case_ctx)),
+        title_a,
+        _clip_desc(desc_a),
+        title_b,
+        _clip_desc(desc_b),
         same_sender=same_sender,
         delta_seconds=delta_seconds,
     )
@@ -498,17 +490,9 @@ async def _build_attach_record_async(
         )
     )
     if fmt == "canonical":
-        head_in = await sanitizer.canonical_input(
-            content=head_desc,
-            sender_name=case.head.sender_name,
-            sender_id=case.head.sender_id,
-            session_id=case.head.session_id,
-            group_name=case.head.group_name,
-            source=case.head.source,
-            timestamp=case.head.timestamp,
-            case_ctx=case_ctx,
+        head_in = await _canonical_card_input(
+            case.head, sanitizer, case_ctx, safe_title=head_title, safe_content=head_desc
         )
-        head_in["title"] = scrub_text_with_context(head_title, case_ctx)
         head_in["key_info"] = scrub_text_with_context(case.head.key_info, case_ctx)
         cand_in = await sanitizer.canonical_input(
             content=cand_text,
@@ -538,8 +522,8 @@ async def _build_attach_record_async(
         }
         return record, None, trusted
     user = _build_attach_user_message(
-        scrub_text_with_context(head_title, case_ctx),
-        _clip_attach_text(scrub_text_with_context(head_desc, case_ctx)),
+        head_title,
+        _clip_attach_text(head_desc),
         _clip_attach_text(scrub_text_with_context(cand_text, case_ctx)),
         same_sender=same_sender,
         delta_seconds=delta_seconds,
@@ -646,7 +630,10 @@ def _print_plan(
 
 def main(argv: list[str] | None = None) -> int:
     configure_stdio()
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(
+        description=__doc__.splitlines()[0],
+        epilog="处理记录仅预留 attach 采集入口，导出使用已有用例。" + TRAINING_EVIDENCE_HELP,
+    )
     parser.add_argument(
         "--out",
         default=None,
@@ -690,17 +677,17 @@ def main(argv: list[str] | None = None) -> int:
             "是否存在（空集导出按错误退出，不写空文件）"
         )
         return 2
-    sanitizer = TrainingSanitizer(pseudonymize_names=not args.dry_run)
-    records, counts, skipped, trusted = build_records(
-        library, fmt=args.format, sanitizer=sanitizer
-    )
-    _print_plan(records, counts, skipped, output, library, fmt=args.format)
-    if not records:
-        print("没有任何可导出的记录（全部用例被跳过），不写文件")
-        return 2
-    if args.dry_run:
-        return 0
     try:
+        sanitizer = TrainingSanitizer(pseudonymize_names=not args.dry_run)
+        records, counts, skipped, trusted = build_records(
+            library, fmt=args.format, sanitizer=sanitizer
+        )
+        _print_plan(records, counts, skipped, output, library, fmt=args.format)
+        if not records:
+            print("没有任何可导出的记录（全部用例被跳过），不写文件")
+            return 2
+        if args.dry_run:
+            return 0
         assert_no_pii(records, trusted=trusted)
         template_id = (
             CANONICAL_PROMPT_TEMPLATE_ID
@@ -733,6 +720,10 @@ def main(argv: list[str] | None = None) -> int:
         _data_written, manifest_written = write_export_pair(
             output, records, manifest, inputs=library.read_files
         )
+    except PseudonymError:
+        # 注册异常可能携带身份键或显示名，不能回显异常文本或改用明文重试。
+        print("导出失败：假名注册失败，请检查注册表及其锁是否可用")
+        return 2
     except TrainingExportError as error:
         print(f"导出失败：{error}")
         return 2

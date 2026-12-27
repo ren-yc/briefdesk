@@ -30,7 +30,7 @@
 - 去重判官发送前对两侧引文执行 400 字截断并同步对齐负向缓存查询键；合并判官输入补充固定格式的发送者关系与时间差关联线索（生产重读存活卡最新时间与发送者并落盘实测特征，消除生产、基准与训练导出之间的口径漂移）；去重缓存与观察链路透传卡片原始 `source_msg_id`、`member_msg_ids`、`session_id` 与 `msg_time`（涵盖预热、审核恢复回加、连发判重命中、合并与后置补嵌）。
 - 基准用例基类新增显式 `source_kind`（`real` / `synthetic` / `unknown`，旧数据绝不缺省视作 `real`）与溯源字段，分类用例支持只读 `context` 列表（非空时参与稳定 ID 派生）与 `standalone` / `burst` / `ctx_rescue` / `ctx_distractor` 四类核心切片；基准阶段插件移至 `post_insert` 槽末尾并补齐锁外 `after_run` 钩子采集附着观察，分类观察落盘支持仅记录 `context_msg_ids`（不落正文）。
 - 强化双口径真值闸门与防泄漏约束：人工核对脚本 `scripts/mark_benchmark_manual.py` 扩展至五功能与 `--replay-candidates`，硬拒 `source_kind != "real"` 候选、保护 `*.candidates.json` 源文件、新增 61–66 上下文/聚合/附着拒绝码及交互 `e` 键人工修正期望（替换附着目标头卡时自动重派生 ID 并记录父血缘），写入 `digest_version=2` 最终落盘规范摘要审计；`scripts/eval_denominators.py` 对验收分母执行 `origin="manual"`、`source_kind="real"` 与最终审计摘要三重校验，支持 `--training-manifest` / `--training-jsonl` 跨任务全证据与 `session` / `day` 双粒度防泄漏互斥并先校验后写 `--out`。
-- 筛选与判官训练导出全面升级至 `filter-record-v2` 与全证据防泄漏口径：默认硬拒 `origin="manual"` 黄金验收集入训，每条记录 `provenance` 无损落盘确定性 `session_keys` 与 `session_clusters` 哈希；同例实现有/无 `sender_id` 实体对齐及正文受控姓名与群名替换（已知同名歧义身份保持独立且正文统一替换为 `[PERSON]`/`[GROUP]`），严格遵循先脱敏与名称替换再截断及写盘前 PII 自检。
+- 筛选记录升级至 `filter-record-v2`。筛选与判官训练导出均拒绝 `origin="manual"` 黄金验收集入训，每条记录的 `provenance` 保留 `session_keys` 与 `session_clusters` 哈希。同例对齐有无 `sender_id` 的身份，歧义姓名或群名在正文替换为 `[PERSON]` 或 `[GROUP]`。清单将脱敏策略标为 `training-export-v2`，旧策略产物需从源数据重导才能应用新规则。
 
 ### 修复
 
@@ -52,6 +52,7 @@
 - 评测分母拒绝主 ID 或指纹显式损坏的训练产物；旧版或局部证据只供只读排查，不再报告全证据通过或写出对照清单。
 - 对照清单的 `--out` 不得覆盖本次读取的训练文件、用例或 `@` 清单，包括指向同一文件的链接。
 - 筛选训练导出统一脱敏同一用例内不同消息提及的姓名，不向训练行添加其他消息正文。观察覆盖用例时保留双方证据和残缺标记，单独使用 JSONL 或清单校验时互斥结论一致。程序化导出也会拒绝分类下标非法的整条用例。
+- 判官 SFT 与 canonical 导出不再重复替换标题和正文中的假名。假名注册失败时安全退出并保留原数据和清单。训练扫描遇到非对象条目后，仍按原数组下标报告后续用例错误。
 
 ## [0.3.0] - 2026-12-19
 

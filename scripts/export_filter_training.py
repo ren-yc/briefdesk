@@ -1,22 +1,28 @@
-"""classify 用例与观察记录 → 规范筛选训练记录（`filter-record-v1`）。
+"""把 classify 用例与观察记录导出为 filter-record-v2 canonical JSONL（含上下文、连发与切片模式）。
 
 筛选判定器（「筛选」阶段：一条消息该不该入简报）的训练数据由导出器只产出
 **canonical 数据**，不渲染 prompt：判定器的 prompt 契约由生产筛选模块定义，
 在导出脚本里另抄一份模板只会立刻与生产漂移。因此每条记录带
-`"schema": "filter-record-v1"` 与固定结构，manifest 的 `prompt_template_id`
+`"schema": "filter-record-v2"` 与固定结构，manifest 的 `prompt_template_id`
 标注 `pending.stage4`——训练侧据此知道 prompt 尚未绑定。
 
 记录结构：
 
-    {"schema": "filter-record-v1", "task": "filter",
-     "input": {"content", "sender_name", "group_name", "source", "timestamp"},
+    {"schema": "filter-record-v2", "task": "filter",
+     "input": {"content", "sender_name", "group_name", "source", "timestamp",
+               "context", "burst_count", "is_burst", "mode"},
      "label": {"include", "category", "key", "quote"},
-     "provenance": {"case_id", "origin", "batch_fingerprint", "feature"}}
+     "provenance": {"case_id", "origin", "source_kind", "batch_fingerprint", "feature",
+                    "session_keys", "session_clusters", "session_cluster", "evidence_keys",
+                    "incomplete_evidence"}}
+
+有父血缘时 `provenance` 另含 `parent_case_ids` 或 `parent_fingerprints`。
 
 两类来源：
 
-- classify 用例文件（`--source cases|both`）：`expected` 里出现的 index 标
-  `include=true`（category 取期望），其余消息标 `include=false`；
+- classify 用例文件（`--source cases|both`）：拒绝待审候选及 `manual` 验收用例；
+  `expected` 里的 index 标 `include=true`（category 取期望），未列出的消息仅在
+  `cards` / `synthetic` 用例中标 `include=false`；
 - classify 观察落盘（`--source observations|both`，由 recorder 节律导出写到
   用户数据目录 `training/`）：只读 join 本地 `raw_messages` 取完整正文、
   发送者与群名。join 缺失计入 manifest 的 `missing_content`，不静默丢；
@@ -79,6 +85,7 @@ from briefdesk.plugins.benchmark.store import classify_case_identity, stable_cas
 from briefdesk.pseudonym import PseudonymError
 from scripts.export_training_common import (
     FILTER_RECORD_SCHEMA_VERSION,
+    TRAINING_EVIDENCE_HELP,
     CaseLibrary,
     CaseSanitizeContext,
     TrainingExportError,
@@ -227,7 +234,7 @@ async def build_case_records(
     来源文件派生的稳定值）：包内示例/手写用例没有戳记，直读原始字段会把
     它们全部计成 `unsafe_fingerprint` 并让命令返回 2；非空但不安全的显式
     指纹仍原样进闸门被拒绝。
-    第三态纪律按来源区分：manual/cards 用例 expected 之外的 index 是数据集
+    第三态纪律按来源区分：cards/synthetic 用例 expected 之外的 index 是数据集
     语义里的「非入选」；recorder 用例的 expected 只收 include，非 expected
     条目可能是 exclude 或 uncertain/error，一律跳过并计数（正确标签走观察
     落盘通道）。
@@ -966,7 +973,9 @@ async def build_records(
 
 def main(argv: list[str] | None = None) -> int:
     configure_stdio()
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(
+        description=__doc__.splitlines()[0], epilog=TRAINING_EVIDENCE_HELP
+    )
     parser.add_argument(
         "--out",
         default=None,
