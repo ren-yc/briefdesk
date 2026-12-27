@@ -81,7 +81,7 @@ def expected_time_points(expected: Any) -> list[tuple[str, str]]:
 
 
 def scan_file(path: Path) -> dict[str, Any]:
-    """扫描单份 classify 用例文件，返回回声点明细与统计（坏文件不抛错）。"""
+    """只统计通过校验的 classify 用例，坏文件或坏用例的错误随报告返回。"""
     from briefdesk.plugins.benchmark.store import parse_cases_with_errors
 
     result: dict[str, Any] = {
@@ -113,13 +113,6 @@ def scan_file(path: Path) -> dict[str, Any]:
     result["cases"] = len(cases)
     for case in cases:
         for expected in case.expected:
-            if expected.index >= len(case.messages):
-                # 期望指向不存在的消息：基准加载层不查越界，报告层跳过并留痕
-                result["errors"].append(
-                    f"用例 {case.id}: 期望 index={expected.index} 越界"
-                    f"（messages {len(case.messages)} 条）"
-                )
-                continue
             message = case.messages[expected.index]
             points = expected_time_points(expected)
             if message.timestamp <= 0:

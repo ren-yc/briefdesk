@@ -123,14 +123,28 @@ def test_scan_file_counts_echo_points(tmp_path: Path) -> None:
 
 
 def test_scan_file_records_out_of_range_index(tmp_path: Path) -> None:
+    """下标越界使整例无效，同例中可核对的时间点也不能计入报告。"""
     path = _write_classify(
         tmp_path,
-        [_case("case-bad-index", timestamp="2026-04-05 14:30", expected=[{"index": 3, "category": "活动通知"}])],
+        [
+            _case(
+                "case-bad-index",
+                timestamp="2026-04-05 14:30",
+                expected=[
+                    {"index": 0, "category": "活动通知", "start": "2026-04-05"},
+                    {"index": 3, "category": "活动通知"},
+                ],
+            )
+        ],
     )
+    before = path.read_bytes()
     result = scan_file(path)
-    assert result["cases"] == 1
+    assert result["cases"] == 0
     assert result["checked"] == 0
-    assert any("越界" in error for error in result["errors"])
+    assert result["echoes"] == []
+    (error,) = result["errors"]
+    assert "cases[0] case-bad-index" in error and "index 越界" in error
+    assert path.read_bytes() == before
 
 
 def test_scan_file_preserves_original_case_indexes(tmp_path: Path) -> None:
@@ -272,9 +286,18 @@ def test_main_all_broken_files_exit_two(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     (tmp_path / "classify.json").write_text("{not json", encoding="utf-8")
+    path = _write_classify(
+        tmp_path,
+        [_case("bad", timestamp=0, expected=[{"index": 1, "category": "活动通知"}])],
+        name="classify.fromweb.json",
+    )
+    before = path.read_bytes()
     code = main(["--cases-dir", str(tmp_path)])
     assert code == 2
-    assert "扫不到可用的 classify 用例" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "classify.fromweb.json" in err and "index 越界" in err
+    assert "扫不到可用的 classify 用例" in err
+    assert path.read_bytes() == before
 
 
 def test_main_skips_missing_dirs_and_scans_existing(
