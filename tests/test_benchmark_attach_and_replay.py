@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import aiosqlite
 import pytest
@@ -141,6 +142,55 @@ class TestFiveFeatureSchemaAndGate:
         assert len(cases) == 4
         assert all(c.source_kind == "synthetic" for c in cases)
         assert all(c.origin == "synthetic" for c in cases)
+
+    @pytest.mark.parametrize("dry_run", [True, False])
+    @pytest.mark.parametrize("source", ["explicit", "renamed", "multiple"])
+    def test_cli_rejects_mismatched_feature_before_isolation(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], dry_run: bool, source: str
+    ) -> None:
+        merge = bench_store.PACKAGE_CASES_DIR / "merge.example.json"
+        if source == "explicit":
+            args = ["--feature", "attach", "--dataset", str(merge)]
+        else:
+            (tmp_path / "attach.json").write_bytes(merge.read_bytes())
+            features = ["attach"]
+            if source == "multiple":
+                (tmp_path / "merge.json").write_bytes(merge.read_bytes())
+                features.insert(0, "merge")
+            args = ["--feature", *features, "--cases-dir", str(tmp_path)]
+        if dry_run:
+            args.append("--dry-run")
+        with patch.object(bench_cli, "_run_isolated") as run:
+            assert bench_cli.main(args) == 1
+            run.assert_not_called()
+        output = capsys.readouterr()
+        assert "请求功能 'attach'" in output.err and "声明的功能 'merge'" in output.err
+        assert "校验通过" not in output.out
+
+    @pytest.mark.parametrize("dry_run", [True, False])
+    def test_cli_loads_matching_attach_once(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], dry_run: bool
+    ) -> None:
+        path = bench_store.PACKAGE_CASES_DIR / "attach.example.json"
+        out = tmp_path / "reports"
+        args = ["--feature", "attach", "--dataset", str(path), "--out", str(out)]
+        args.append("--dry-run" if dry_run else "--charts")
+        payload: dict[str, Any] = {"run_id": "sample", "features": {}}
+        with (
+            patch.object(bench_engine, "load_dataset_file", wraps=load_dataset_file) as load,
+            patch.object(bench_cli, "_run_isolated", return_value=(payload, {})) as run,
+        ):
+            assert bench_cli.main(args) == 0
+            load.assert_called_once_with(path)
+            if dry_run:
+                run.assert_not_called()
+                assert "attach（校验通过）" in capsys.readouterr().out
+                assert not out.exists()
+            else:
+                run.assert_awaited_once()
+                cases = run.call_args.args[0]["attach"]
+                assert cases and all(isinstance(case, AttachCase) for case in cases)
+                assert {p.name for p in out.iterdir()} == {"run-sample.json", "run-sample.html"}
 
     async def test_export_fromweb_does_not_launder_source_kind(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -867,6 +917,22 @@ class TestReplayIsolationAndPipeline:
         monkeypatch.setattr(bench_cli, "run_benchmark", forbidden)
         assert bench_cli.main(["--feature", "attach", "--ai-provider", "stub"]) == 2
 
+    @pytest.mark.parametrize("dry_run", [True, False])
+    def test_replay_cli_rejects_charts(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], dry_run: bool
+    ) -> None:
+        path = tmp_path / "replay.json"
+        path.write_text(json.dumps({"feature": "replay", "cases": []}), encoding="utf-8")
+        out = tmp_path / "reports"
+        args = ["--replay", str(path), "--charts", "--ai-provider", "stub", "--out", str(out)]
+        if dry_run:
+            args.append("--dry-run")
+        with patch("briefdesk.plugins.benchmark.replay.run_replay_dataset_isolated") as run:
+            assert bench_cli.main(args) == 2
+            run.assert_not_called()
+        assert "--replay 不支持 --charts" in capsys.readouterr().err
+        assert not out.exists()
+
     def test_replay_schema_rejects_out_of_order_and_overlap(self) -> None:
         with pytest.raises(ValidationError):
             ReplaySessionCase.model_validate(
@@ -1054,6 +1120,7 @@ class TestReplayIsolationAndPipeline:
         assert rc == 0
         reports = list(out_dir.glob("replay-*.json"))
         assert len(reports) == 1
+        assert list(out_dir.iterdir()) == reports
         payload = json.loads(reports[0].read_text(encoding="utf-8"))
         summary = payload["summary"]
         assert summary["cases"] == 2

@@ -6,7 +6,7 @@
     python -m briefdesk.plugins.benchmark.cli --charts
     python -m briefdesk.plugins.benchmark.cli --feature title --reasoning-effort low
 
-基准运行会真实调用 AI（读 .env 的 AI_API_KEY/AI_API_BASE/AI_MODEL）。隔离方式是
+普通模式会真实调用 AI（读 .env 的 AI_API_KEY/AI_API_BASE/AI_MODEL）。隔离方式是
 **自建临时库**：本进程把 config.db_path 改指到临时目录、建表换类别、注入 AI 端口，
 结束关闭连接并删目录——全程不碰生产库（见 _run_isolated）。文件数据集在 cases/ 目录
 （<feature>.json 优先，其次网页导出的 <feature>.fromweb.json，示例为
@@ -41,6 +41,8 @@ from briefdesk.plugins.benchmark.schema import (
     BaseCase,
     CategoryDef,
     DatasetError,
+    DatasetFile,
+    parse_cases,
 )
 from briefdesk.plugins.benchmark.store import FROMWEB_SUFFIX, PACKAGE_CASES_DIR
 
@@ -103,15 +105,27 @@ def _resolve_dataset(feature: str, cases_dirs: list[Path], dataset: str | None) 
     )
 
 
+def _load_file_feature(
+    feature: str, cases_dirs: list[Path], dataset: str | None
+) -> tuple[Path, DatasetFile, list[BaseCase]]:
+    """用同一次读取的功能声明校验请求并解析用例，避免按错误的功能分派。"""
+    path = _resolve_dataset(feature, cases_dirs, dataset)
+    ds = bench_engine.load_file_dataset(path)
+    if ds.feature != feature:
+        raise DatasetError(
+            f"请求功能 {feature!r} 与数据集 {path} 声明的功能 {ds.feature!r} 不一致"
+        )
+    return path, ds, parse_cases(ds)
+
+
 def _load_file_features(
     features: list[str], cases_dirs: list[Path], dataset: str | None
 ) -> dict[str, tuple[list[BaseCase], list[CategoryDef] | None, Path]]:
     """返回 {feature: (cases, categories, path)}；categories 来自 classify 数据集声明。"""
     out: dict[str, tuple[list[BaseCase], list[CategoryDef] | None, Path]] = {}
     for f in features:
-        path = _resolve_dataset(f, cases_dirs, dataset)
-        ds = bench_engine.load_file_dataset(path)
-        out[f] = (bench_engine.load_file_cases(path), ds.categories, path)
+        path, ds, cases = _load_file_feature(f, cases_dirs, dataset)
+        out[f] = (cases, ds.categories, path)
     return out
 
 
@@ -201,17 +215,19 @@ def run_dry_run(
 ) -> dict:
     """校验测试集并打印统计（纯文件解析，不调用 AI / 不访问 DB）。"""
     payload: dict = {"features": {}}
-
+    # 先校验全部所选功能，避免后续文件错配时已经打印了成功提示。
+    previews = []
     for f in features:
-        path = _resolve_dataset(f, cases_dirs, dataset)
-        cases = bench_engine.load_file_cases(path)
-        ds = bench_engine.load_file_dataset(path)
+        path, ds, cases = _load_file_feature(f, cases_dirs, dataset)
         stats = _dry_stats(f, cases)
         payload["features"][f] = {"dataset": str(path), **stats}
+        previews.append((f, path, ds.description, ds.categories, stats))
+
+    for f, path, description, categories, stats in previews:
         print(f"== {f}（校验通过）==")
         print(f"  数据集: {path}")
-        if ds.description:
-            print(f"  说明: {ds.description}")
+        if description:
+            print(f"  说明: {description}")
         if f == "classify":
             print(
                 f"  用例 {stats['cases']} 条，消息 {stats['messages']} 条，"
@@ -219,10 +235,10 @@ def run_dry_run(
             )
             if stats["categories"]:
                 print(f"  期望类别: {', '.join(stats['categories'])}")
-            if ds.categories:
+            if categories:
                 print(
                     "  类别覆盖: "
-                    + ", ".join(f"{c.name}（{c.prompt or '无说明'}）" for c in ds.categories)
+                    + ", ".join(f"{c.name}（{c.prompt or '无说明'}）" for c in categories)
                 )
             if stats["modes"]:
                 print(
@@ -352,13 +368,13 @@ async def run_benchmark(args: argparse.Namespace) -> dict:
     features = list(args.feature)
     if "all" in features:
         features = list(FEATURES)
+    loaded = _load_file_features(features, _cases_dirs_arg(args.cases_dir), args.dataset)
     _apply_ai_overrides(args)
     print(
         f"AI 模型: {config.ai_model}（并发 {max(1, args.concurrency)}，"
         f"推理强度 {config.ai_reasoning_effort}）"
     )
 
-    loaded = _load_file_features(features, _cases_dirs_arg(args.cases_dir), args.dataset)
     cases_by_feature = {f: item[0] for f, item in loaded.items()}
     categories = loaded.get("classify", (None, None, None))[1]
     dataset_label = {f: str(item[2]) for f, item in loaded.items()}
@@ -417,7 +433,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--dataset",
         default=None,
-        help="指定单个数据集文件（此时 --feature 只能指定一个功能）",
+        help="指定单个数据集文件（--feature 只能指定一个功能，且须与文件声明一致）",
     )
     parser.add_argument(
         "--concurrency", type=int, default=1, help="用例并发数（默认 1，串行）"
@@ -448,7 +464,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--charts",
         action="store_true",
-        help="额外生成自包含 HTML 图表报告（内联 SVG，无第三方依赖，浏览器直接打开）",
+        help="普通模式额外生成自包含 HTML 图表报告（内联 SVG，不支持与 --replay 同用）",
     )
     parser.add_argument(
         "--replay",
@@ -481,6 +497,10 @@ def main(argv: list[str] | None = None) -> int:
         print("错误：--ai-provider stub 只允许与 --replay 一起使用", file=sys.stderr)
         return 2
     if args.replay:
+        if args.charts:
+            print("错误：--replay 不支持 --charts，请移除 --charts", file=sys.stderr)
+            return 2
+
         from briefdesk.plugins.benchmark.replay import (
             _resolve_replay_files,
             run_replay_dataset_isolated,
