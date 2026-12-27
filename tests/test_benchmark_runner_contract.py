@@ -23,6 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from pydantic import SecretStr
 
 from briefdesk import ai_ports
@@ -346,6 +347,66 @@ class RunnerSpawnTest(unittest.TestCase):
             self.assertEqual(lines[-1]["type"], "done")
             self.assertTrue((run_dir / "report.html").exists())
             self.assertTrue(scratch.exists())
+
+
+@pytest.mark.parametrize(
+    "timestamps",
+    [(1770000000,) * 3, (0, 0, 0), (0, 1770000000, 1770000060)],
+    ids=["timed", "untimed", "mixed"],
+)
+def test_stub_parses_production_classify_rows(timestamps: tuple[int, int, int]) -> None:
+    from briefdesk.plugins.benchmark.schema import MessageIn
+    from briefdesk.plugins.classify.engine import (
+        _build_user_message_ex,
+        _group_messages,
+    )
+
+    bodies = (
+        "校园摄影社招新报名通知",
+        "[公告]: 图书馆开放时间调整为上午九点至下午五点，请提前预约",
+        "迎新晚会安排: 报名后请到礼堂签到",
+    )
+    rows = zip(bodies, ("甲", "乙", "甲"), timestamps, strict=True)
+    messages = [
+        MessageIn(
+            msg_id=str(i), content=body, session_id=session, timestamp=ts,
+            sender_name="虚构社团: 值班员" if ts else "",
+        ).to_internal()
+        for i, (body, session, ts) in enumerate(rows)
+    ]
+    prompt, dropped = _build_user_message_ex(_group_messages(messages))
+    assert not dropped
+    # 按会话分组会改变行序，不能用行的位置重编号。
+    assert bench_runner._parse_classify_items(prompt) == [
+        (0, bodies[0]), (2, bodies[2]), (1, bodies[1][:24]),
+    ]
+
+
+@pytest.mark.parametrize("bad_row", ["无法识别的消息行", "7: 缺少正文分隔符 [0]"])
+def test_stub_rejects_unknown_classify_rows_even_in_partial_batch(bad_row: str) -> None:
+    for prompt in (bad_row, f"3: 甲 [2026-04-01 09:00]: 校园活动报名通知\n{bad_row}"):
+        with pytest.raises(RuntimeError, match="分类"):
+            bench_runner._parse_classify_items(prompt)
+
+
+def test_stub_keeps_legacy_classify_array() -> None:
+    prompt = '待分类消息：\n[{"content":"校园摄影社招新"},{"content":"迎新晚会报名"}]'
+    assert bench_runner._parse_classify_items(prompt) == [(0, ""), (1, "")]
+    assert bench_runner._parse_classify_items("[]") == []
+
+
+async def test_stub_summary_skips_classify_parser() -> None:
+    from briefdesk.plugins.classify.engine import _SUMMARY_PROMPT_TEMPLATE
+
+    response = await bench_runner._StubProvider().chat(
+        [
+            {"role": "system", "content": _SUMMARY_PROMPT_TEMPLATE},
+            {"role": "user", "content": "[0] 类别：活动通知；内容：校园摄影社招新报名通知"},
+        ],
+        temperature=0.1,
+        max_tokens=128,
+    )
+    assert json.loads(response.choices[0].message.content or "") == {"task": "summarize", "data": []}
 
 
 async def test_stub_provider_accepts_role_without_type_error() -> None:

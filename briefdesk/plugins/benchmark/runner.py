@@ -57,6 +57,7 @@ from briefdesk.plugins.benchmark.schema import (
     CategoryDef,
     DatasetError,
 )
+from briefdesk.plugins.classify.engine import _BATCH_DELIMITER
 
 logger = logging.getLogger(__name__)
 
@@ -116,6 +117,7 @@ class _StubProvider(AIProvider):
         ('{"merge"', "merge"),
         ("信息去重助手", "dedup"),
         ("重拟一个标题", "title"),
+        ('{"task":"summarize"', "summarize"),
         ('{"index"', "classify"),
     )
 
@@ -154,6 +156,9 @@ class _StubProvider(AIProvider):
             return _StubResponse('{"is_duplicate": false}')
         if feature == "title":
             return _StubResponse("stub 标题")
+        if feature == "summarize":
+            # 摘要提示也含 index，但不是分类行；仍由生产管道回退原文标题。
+            return _StubResponse('{"task":"summarize","data":[]}')
         if feature == "classify":
             return _StubResponse(json.dumps(await self._classify_payload(user)))
         raise RuntimeError(
@@ -204,42 +209,49 @@ class _StubProvider(AIProvider):
         return "stub"
 
 
-_CLASSIFY_LINE_RE = re.compile(r"^(\d+):\s+.*?\]\s*:\s*(.+)$")
+# 优先匹配完整时间锚，避免发送者名中的「: 」截断前缀。无锚时取首个分隔符，
+# 不能仅凭「]: 」推断时间锚，否则会吃掉正文里的「[公告]: 」等内容。
+_CLASSIFY_LINE_RE = re.compile(
+    r"(\d+): (?:.+? \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\]|.+?): (.*)"
+)
 
 
 def _parse_classify_items(user: str) -> list[tuple[int, str]]:
     """解析分类批 user 消息里的 (index, 原文摘录) 列表。
 
-    同时支持当前行号格式（`0: 发送者 [YYYY-MM-DD HH:MM]: 正文`）与历史 JSON 数组格式，
-    并提取原句前部作为 quote 以通过生产分类引擎的接地校验。
+    保留跨群重排后的原始行号，提取原句前部作为 quote 以通过生产分类引擎的接地校验。
     """
+    # 有群头或行号时绝不退回数组计数，避免把正文中的方括号误当成历史数据段。
+    if not re.search(r"(?m)^[ \t]*(?:群 )?\d+:", user):
+        count = _count_classify_items(user)
+        if count is not None:
+            return [(i, "") for i in range(count)]
+
     items: list[tuple[int, str]] = []
-    for line in user.splitlines():
-        m = _CLASSIFY_LINE_RE.match(line.strip())
-        if m:
-            idx = int(m.group(1))
-            body = m.group(2).strip()
-            items.append((idx, body[:24]))
-    if items:
-        return items
-    count = _count_classify_items(user)
-    return [(i, "") for i in range(count)]
+    for line_no, raw in enumerate(user.split("\n"), 1):
+        line = raw.removesuffix("\r").lstrip()
+        if line in ("", _BATCH_DELIMITER, "群聊消息开始", "群聊消息结束"):
+            continue
+        if re.match(r"群 \d+:", line):
+            continue
+        m = _CLASSIFY_LINE_RE.fullmatch(line)
+        if not m:
+            raise RuntimeError(f"AI 替身分类失败：无法识别第 {line_no} 行")
+        items.append((int(m.group(1)), m.group(2).strip()[:24]))
+    return items
 
 
-def _count_classify_items(user: str) -> int:
-    """数一下分类批里有多少条消息（替身要按 index 逐条回）。
-
-    user 消息里的数据段是 JSON 数组；解析不出来就退回 0，让调用方按空批处理。
-    """
+def _count_classify_items(user: str) -> int | None:
+    """历史 JSON 数组按位置编号；非数组不能当成合法的空批。"""
     start = user.find("[")
     end = user.rfind("]")
     if start < 0 or end <= start:
-        return 0
+        return None
     try:
         data = json.loads(user[start : end + 1])
     except json.JSONDecodeError:
-        return 0
-    return len(data) if isinstance(data, list) else 0
+        return None
+    return len(data) if isinstance(data, list) else None
 
 
 # ── 产物写入 ──

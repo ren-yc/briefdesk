@@ -420,6 +420,8 @@ Routes: `GET /api/items`, `POST /api/items/:id/verify`, `POST /api/items/:id/rec
 
 **回放配置与结果类型**：回放专属环境冻结并下传生效的 `IGNORE_SELF`、`MERGE_WINDOW_MINUTES`、`MERGE_MAX_CANDIDATES` 及连发防抖值，汇总报告以 `pipeline_settings` 记录快照。`--model` 和 `--reasoning-effort` 只覆盖回放子进程的主通道，判官和生成角色仍按各自配置逐字段解析。报告中的 `model`、`reasoning_effort` 和脱敏的 `ai_roles` 来自子进程的生效配置。报告标记为 `replay-report-v1`，目录枚举同时排除新标记和明确的旧报告结构，输出与输入同目录不会在下次运行混入报告。处理记录提示并列分类、去重、合并、附着和标题计数。回归：`test_replay_cli_overrides_reach_isolated_worker_and_preserve_roles`、`test_replay_freezes_self_and_merge_settings_and_skips_own_reports`、`test_replay_disabled_merge_matches_actual_pipeline_setting`、`test_recorded_export_toast_includes_classification_count`。
 
+**分类替身的消息行**：生产分类提示在时间戳为零时省略发送时间。`--ai-provider stub` 按原始行号提取正文，不依赖时间锚，也不按群组展示顺序重新编号。遇到无法识别的数据行时整批报错，避免只返回部分结果。回归：`test_stub_parses_production_classify_rows`、`test_stub_rejects_unknown_classify_rows_even_in_partial_batch`、`test_stub_replay_cards_with_optional_timestamps`。
+
 **当前列表导出**：`import-current` 在生产写入共用的 `storage_lock` 内读完当前视图与忽略视图的所有分页，并为卡片补齐头消息、连发和吸收成员，避免并发合并后旧正文与新归属错配。成员缺失或为空时返回 HTTP 409，不写入任何用例；快照完整后才在锁外构造、校验并写入用例。回归：`test_import_current_preserves_non_head_and_absorbed_members`、`test_import_current_keeps_snapshot_during_absorption`、`test_import_current_rejects_vanished_card_before_export`。
 
 **判重测量的两条契约**（`engine._run_dedup` + `_ProbeDedupEngine`）：基准必须与生产同路径，否则量出来的不是同一件事——

@@ -460,6 +460,41 @@ async def worker_conn(
 
 
 class TestReplayIsolationAndPipeline:
+    def test_stub_replay_cards_with_optional_timestamps(self, tmp_path: Path) -> None:
+        from briefdesk.plugins.benchmark import replay
+
+        untimed: dict[str, Any] = {
+            "msg_id": "photo", "session_id": "flow", "content": "校园摄影社招新报名通知",
+        }
+        timed: dict[str, Any] = {
+            "msg_id": "library", "session_id": "flow", "content": "图书馆开放时间调整公告",
+            "timestamp": 1770000000,
+        }
+        cases = [
+            {
+                "id": label,
+                "messages": messages,
+                "expected_cards": [
+                    {
+                        "category": "活动通知",
+                        "required_msg_ids": [m["msg_id"]],
+                        "keywords": [m["content"]],
+                    }
+                    for m in messages
+                ],
+            }
+            for label, messages in (
+                ("timed", [timed]), ("untimed", [untimed]), ("mixed", [untimed, timed]),
+            )
+        ]
+        ds = tmp_path / "replay.json"
+        ds.write_text(json.dumps({"feature": "replay", "cases": cases}), encoding="utf-8")
+        result = replay.run_replay_dataset_isolated(ds, ai_provider="stub")
+        assert [
+            (c["case_id"], c["actual_cards"], c["matched_cards"], c["error"])
+            for c in result["cases"]
+        ] == [("timed", 1, 1, None), ("untimed", 1, 1, None), ("mixed", 2, 2, None)]
+
     @pytest.mark.usefixtures("replay_process")
     async def test_live_singleton_is_untouched_and_worker_direct_call_is_rejected(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
