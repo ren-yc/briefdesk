@@ -1316,6 +1316,16 @@ class TestConversationMergeStage:
             ],
         )
 
+    def _assert_survivor_writes(self, expected_titles):
+        # 每次回写都核对，避免最终补嵌修正了标题回写期间短暂丢失的证据。
+        writes = self.dedup.add_to_cache.call_args_list
+        assert [c.args for c in writes] == [("c1", title) for title in expected_titles]
+        for write in writes:
+            assert write.kwargs["source_msg_id"] == "c1"
+            assert write.kwargs["member_msg_ids"] == ("c1", "m2")
+            assert write.kwargs["session_id"] == "s1"
+            assert write.kwargs["msg_time"] == 100
+
     async def test_gen_channel_active_defers_title_to_after_run(self):
         await self._seed_cand("c1", 100, title="旧标题", quote="旧标题")
         msg = self._msg("m2", 180, "新片段")
@@ -1346,6 +1356,7 @@ class TestConversationMergeStage:
         row = await cursor.fetchone()
         assert row["title"] == "合并后标题"
         # 嵌入禁用时，标题更新也要把最终标题与完整字段写回缓存（无 vector）。
+        self._assert_survivor_writes(["旧标题", "合并后标题"])
         add_call = self.dedup.add_to_cache.call_args_list[-1]
         assert add_call.args[1] == "合并后标题"
         assert add_call.kwargs["source_quote"] == row["source_quote"]
@@ -1439,6 +1450,7 @@ class TestConversationMergeStage:
         )
         merged_quote = (await cursor.fetchone())["source_quote"]
         assert embed.await_args.args[0] == [_embedding_text("最终标题", merged_quote)]
+        self._assert_survivor_writes(["旧标题", "最终标题", "最终标题"])
         add_call = self.dedup.add_to_cache.call_args_list[-1]
         assert add_call.args[0] == "c1"
         assert add_call.args[1] == "最终标题"
@@ -1474,6 +1486,7 @@ class TestConversationMergeStage:
         assert row["title"] == "旧标题"
         from briefdesk.plugins.dedup.engine import _embedding_text
         assert embed.await_args.args[0] == [_embedding_text("旧标题", row["source_quote"])]
+        self._assert_survivor_writes(["旧标题", "旧标题"])
         assert self.dedup.add_to_cache.call_args_list[-1].args[1] == "旧标题"
 
     @pytest.mark.parametrize(
@@ -1621,6 +1634,66 @@ class TestConversationMergeStage:
         assert ("remove", ["c1", "new-m2"]) in self.dedup_calls
         add_calls = [c for c in self.dedup_calls if c[0] == "add"]
         assert add_calls[0][1] == "c1"
+
+    async def test_updated_survivor_uses_db_session_and_judge_evidence(self):
+        from dataclasses import replace
+        from unittest.mock import call
+
+        from briefdesk.db import insert_item, storage_lock
+        from briefdesk.plugins.benchmark.recorder import build_merge_case
+
+        # 同源消息键冲突会复用已有卡 id，批次行的会话、时间与发送者可能已过期。
+        head = self._msg("head", 100, "团购原文")
+        part = self._msg("part", 160, "含运费")
+        other = replace(self._msg("other", 387, "另一笔交易"), sender_name="B")
+        stale = replace(head, session_id="old", timestamp=5000, sender_name="B", content="旧原文")
+        result = ClassifyResult(msg_index=0, category="交易", summary="团购")
+        head_id = await insert_item(build_item_input(head, result, "团购"))
+        await insert_item(build_item_input(other, result, "另售"))
+        batch = BatchContext(messages=[part, stale], client=Mock())
+        for msg, title in [(part, "运费"), (stale, "旧标题")]:
+            item_id = await insert_item(build_item_input(msg, result, title))
+            batch.inserted.append(InsertedRow(item_id, msg, result, title))
+        assert batch.inserted[1].item_id == head_id
+
+        # 先让头卡吸收片段，再遍历到头卡本身；另一笔交易只在库中，不能反向触发判定。
+        judge = AsyncMock(side_effect=[True, False])
+        with (
+            patch.object(config, "merge_window_minutes", 10),
+            patch("briefdesk.plugins.merge.plugin.judge_merge", new=judge),
+            patch(
+                "briefdesk.plugins.merge.plugin.summarize_title",
+                new=AsyncMock(return_value="含邮团购"),
+            ),
+        ):
+            async with storage_lock:
+                await MergePlugin().run(batch, self.ctx)
+
+        assert batch.item_redirects == {batch.inserted[0].item_id: head_id}
+        assert judge.await_args_list == [
+            call(
+                "团购", "团购 团购原文", "运费", "运费 含运费",
+                same_sender=True, delta_seconds=60, source="weflow-legacy",
+            ),
+            call(
+                "另售", "另售 另一笔交易", "含邮团购", "含邮团购 团购原文\n含运费",
+                same_sender=False, delta_seconds=287, source="weflow-legacy",
+            ),
+        ]
+        first, second = batch.merge_checks
+        assert (first.same, first.same_sender, first.delta_seconds) == (True, True, 60)
+        assert (second.same, second.same_sender, second.delta_seconds) == (False, False, 287)
+        assert (second.head.msg_id, second.head.sender_name, second.head.msg_time) == ("other", "B", 387)
+        assert (second.tail.msg_id, second.tail.sender_name, second.tail.msg_time) == ("head", "A", 100)
+        assert second.head.session_id == second.tail.session_id == "s1"
+        assert second.tail.member_msg_ids == ("head", "part")
+        assert second.tail.desc == judge.await_args_list[1].args[3]
+        case = build_merge_case(second)
+        assert case["same_sender"] is False and case["delta_seconds"] == 287
+        assert case["tail"]["source_msg_id"] == "head"
+        assert case["tail"]["member_msg_ids"] == ["head", "part"]
+        assert case["tail"]["session_id"] == "s1"
+        assert case["tail"]["timestamp"] == 100
 
     async def test_judge_new_desc_uses_msg_content_not_quote(self):
         # 新卡判官证据须用 msg.content（完整原文），与头卡

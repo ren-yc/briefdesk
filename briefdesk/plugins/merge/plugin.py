@@ -202,7 +202,7 @@ class MergePlugin(StagePlugin):
                 )
             candidates = await get_merge_candidates(
                 source=row.msg.source,
-                session_id=row.msg.session_id,
+                session_id=row_session_id,
                 category=row_category,
                 around_ts=row_msg_time,
                 window_seconds=window_seconds,

@@ -627,6 +627,8 @@ REST 历史回填（**按会话窗口**：`window_start_by_session` 提供各会
 
 `MergePlugin`（显式实现 StagePlugin，slot=post_insert，依赖 dedup）：run（锁内）把 `batch.inserted` 新卡与同会话近期未核实卡经 AI 判官合并（折入最早头卡、多时间点集合化、保留片段 raw 行、已设提醒卡不参与）；**余弦预筛门**：`MERGE_PREFILTER_THRESHOLD` ≥ 0 且候选对两侧向量齐备时，余弦低于阈值的候选直接判不合并不经 AI（判官减负；被拦候选记遥测 `merge.prefilter_skip`，按消息源分维度；默认 -1 关闭——门限须由余弦-真值记录的 ROC 标定产生，benchmark merge 指标不降是开启前提；未启用嵌入/向量缺失时整门跳过，照常判官）；判官返回后旁路记录余弦-真值（`_candidate_cosine` 单点计算，预筛门与标定记录共用；仅记录预筛放行的候选——被门挡下的候选没有判定真值）；去重缓存同步走 `ctx.dedup` 服务端口；生成通道激活时 run 只登记 `PendingTitleRewrite`，after_run 锁外取标题 → 持 `storage_lock` 单语句改 title → 按最终 title+quote 补嵌 → `add_to_cache` 全字段覆盖（见「合并重拟标题的锁外补写」）；未激活时 run 内即时重拟，after_run 只做原有的存活卡补嵌（`is_embedding_enabled` 门控，嵌入禁用时静默跳过）。
 
+同批再次遍历已更新的存活卡时，候选查询和判官记录使用同一份数据库快照中的会话与消息时间。按 `(source, source_msg_id)` 复用已有卡片时，批次行可能仍带旧会话。回归见 `tests/test_pipeline.py` 的 `test_updated_survivor_uses_db_session_and_judge_evidence`。
+
 合并继承 `article_url`（存活卡优先、缺失则继承被吸收卡——文章拆条同话题多卡合并后原文链接不从卡片上消失）；合并纯函数（`_merge_quote`/`_merge_key_info`/`_merge_time_points` 等）在 `plugins/merge/engine.py`。
 
 ## 插件框架

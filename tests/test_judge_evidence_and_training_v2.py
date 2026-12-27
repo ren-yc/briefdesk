@@ -8,12 +8,13 @@ import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
+from briefdesk import ai_ports, paths
 from briefdesk import db as core_db
-from briefdesk import paths
-from briefdesk.config import config
+from briefdesk.config import Settings, config
 from briefdesk.plugin.base import PluginContext
 from briefdesk.plugins.benchmark import plugin as bench_plugin_mod
 from briefdesk.plugins.benchmark import recorder as bench_recorder
@@ -290,11 +291,34 @@ class TestDedupAndMergeEvidenceChain:
         finally:
             await _teardown_temp_db(monkeypatch)
 
+    @pytest.mark.parametrize("defer_title", [True, False], ids=["deferred", "no-title-job"])
     async def test_merge_three_cards_and_after_run_preserves_members_and_latest_time(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defer_title: bool
     ) -> None:
         await _init_temp_db(tmp_path, monkeypatch)
         try:
+            merge_plugin_mod = importlib.import_module("briefdesk.plugins.merge.plugin")
+            settings = Settings.model_construct(
+                db_path=config.db_path,
+                merge_window_minutes=30,
+                ai_gen_model="stub-gen" if defer_title else "",
+            )
+            monkeypatch.setattr(merge_plugin_mod, "config", settings)
+            monkeypatch.setattr(dedup_engine_mod, "config", settings)
+            vector = [1.0, 0.0]
+            embed_calls: list[tuple[bool, list[str]]] = []
+
+            async def fake_embed(texts: list[str]) -> list[list[float]]:
+                embed_calls.append((core_db.storage_lock.locked(), texts))
+                return [vector]
+
+            # 预热和锁外补嵌走同一供应商；不手工置位引擎的向量就绪标志。
+            provider = SimpleNamespace(
+                is_embedding_enabled=lambda: True,
+                embed_model_name=lambda: "stub-embed",
+                embed_texts=fake_embed,
+            )
+            monkeypatch.setattr(ai_ports, "_ai", provider)
             engine = DedupEngine()
             await engine.ensure_cache()
 
@@ -302,7 +326,7 @@ class TestDedupAndMergeEvidenceChain:
                 return None
 
             pctx = PluginContext(
-                config=config,
+                config=settings,
                 publish_event=_noop_pub,
                 subscribe_event=lambda _e, _h: None,
                 register_source=lambda _r: None,
@@ -368,13 +392,15 @@ class TestDedupAndMergeEvidenceChain:
                 judge_calls.append((same_sender, delta_seconds))
                 return True
 
-            async def fake_title(*_args: Any, **_kwargs: Any) -> str:
-                return "笔记本团购完整标题"
+            final_title = "笔记本团购完整标题"
+            title_calls: list[tuple[bool, str]] = []
 
-            merge_plugin_mod = importlib.import_module("briefdesk.plugins.merge.plugin")
+            async def fake_title(old: str, key: str, quote: str, *, source: str) -> str:
+                title_calls.append((core_db.storage_lock.locked(), quote))
+                return final_title
+
             monkeypatch.setattr(merge_plugin_mod, "judge_merge", fake_judge_merge)
             monkeypatch.setattr(merge_plugin_mod, "summarize_title", fake_title)
-            monkeypatch.setattr(config, "merge_window_minutes", 30)
 
             bctx = BatchContext(
                 messages=msgs,
@@ -382,23 +408,106 @@ class TestDedupAndMergeEvidenceChain:
                 inserted=inserted_rows,
             )
             merge_plugin = MergePlugin()
-            await merge_plugin.run(bctx, pctx)
+            async with core_db.storage_lock:
+                await merge_plugin.run(bctx, pctx)
+            head_id = inserted_rows[0].item_id
+            quote = "\n".join(m.content for m in msgs)
+            assert [job.item_id for job in bctx.title_rewrite_queue] == (
+                [head_id] if defer_title else []
+            )
+            assert [entry[0] for entry in bctx.reembed_queue] == [head_id]
+            assert embed_calls == []
+            if defer_title:
+                assert title_calls == []
             await merge_plugin.after_run(bctx, pctx)
 
+            if defer_title:
+                assert title_calls == [(False, quote)]
+            else:
+                first_quote = f"{msgs[0].content}\n{msgs[1].content}"
+                assert title_calls == [(True, first_quote), (True, quote)]
+            expected_text = dedup_engine_mod._embedding_text(final_title, quote)
+            assert embed_calls == [(False, [expected_text])]
             assert bctx.merged == 2
             assert all(same is True for same, _d in judge_calls)
             assert all(d is not None and d > 0 for _s, d in judge_calls)
+            assert judge_calls == [(True, 60), (True, 120)]
             # MergeCheck 落盘实测元特征
             assert len(bctx.merge_checks) == 2
             assert bctx.merge_checks[0].same_sender is True
             assert bctx.merge_checks[0].delta_seconds == 60
+            assert bctx.merge_checks[1].same_sender is True
+            assert bctx.merge_checks[1].delta_seconds == 120
             # 最终存活卡在缓存中保留全部 3 条成员与会话证据
             assert len(engine._cache) == 1
             survivor = engine._cache[0]
+            assert survivor.id == head_id
+            assert survivor.title == final_title
+            assert survivor.source_quote == quote
+            assert survivor.embedding == vector
+            assert survivor.source_msg_id == "m1"
             assert set(survivor.member_msg_ids) == {"m1", "m2", "m3"}
             assert survivor.session_id == "sess-m"
+            assert survivor.msg_time == 1770000060
+            await self._check_merged_candidate(engine, pctx, head_id, monkeypatch)
         finally:
             await _teardown_temp_db(monkeypatch)
+
+    @staticmethod
+    async def _check_merged_candidate(
+        engine: DedupEngine, pctx: PluginContext, head_id: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 原文不同、标题无重叠，只有补嵌成功才会召回存活卡。由去重阶段产生真实观察记录。
+        query = InternalMessage(
+            msg_id="query",
+            content="这批文具可以一起下单了",
+            sender_name="乙",
+            sender_id="other",
+            session_id="sess-query",
+            group_name="文具群",
+            timestamp=1770000500,
+            source="weflow",
+        )
+        res = ClassifyResult(msg_index=0, category="交易", summary="文具集采")
+        batch = BatchContext(
+            messages=[query],
+            client=None,  # type: ignore[arg-type]
+            rows=[(query, res, res.summary, [1.0, 0.0])],
+        )
+        judge = AsyncMock(return_value=True)
+        monkeypatch.setattr(engine, "_ask_ai", judge)
+        dedup = DedupPlugin()
+        dedup._engine = engine
+        async with core_db.storage_lock:
+            await dedup.run(batch, pctx)
+        judge.assert_awaited_once_with(engine._cache[0], res.summary, query.content)
+        assert batch.dupes == 1 and not batch.inserted
+        (check,) = batch.dedup_checks
+        assert check.is_duplicate is True
+        candidate = check.candidate
+        assert candidate is not None
+        assert candidate.item_id == head_id
+        assert candidate.title == "笔记本团购完整标题"
+        assert candidate.source_msg_id == "m1"
+        assert candidate.member_msg_ids == ("m1", "m2", "m3")
+        assert candidate.session_id == "sess-m"
+        assert candidate.msg_time == 1770000060
+
+        case = bench_recorder.build_dedup_case(check)
+        assert case is not None
+        assert case["id"] == bench_store.stable_case_id("dedup", [head_id, "query"])
+        assert case["expected"] == {"same": True}
+        (item,) = case["items"]
+        assert item["msg_id"] == head_id
+        assert item["title"] == candidate.title
+        assert item["source_msg_id"] == "m1"
+        assert item["member_msg_ids"] == ["m1", "m2", "m3"]
+        assert item["session_id"] == "sess-m"
+        assert item["timestamp"] == 1770000060
+        assert case["query"]["source_msg_id"] == "query"
+        assert case["query"]["member_msg_ids"] == ["query"]
+        assert case["query"]["session_id"] == "sess-query"
+        assert case["query"]["timestamp"] == 1770000500
 
 
 class TestBenchmarkPluginAfterRunAndRecorder:
