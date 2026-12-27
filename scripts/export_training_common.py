@@ -1268,6 +1268,23 @@ def _case_validation_error_line(
     return f"{filename}：用例下标 {index} 字段 {location} 校验失败（{kind}）"
 
 
+def count_classify_validation_errors(error: ValidationError, skipped: dict[str, int]) -> None:
+    """扫描和构造标签共用的脱敏计数：重复按用例计，越界和类型错误按下标计。"""
+    counted = False
+    for detail in error.errors(include_input=False):
+        reason = detail["type"]
+        loc = detail["loc"]
+        if len(loc) == 3 and loc[0] == "expected" and loc[2] == "index":
+            reason = "expected_index_out_of_range" if reason == "greater_than_equal" else "invalid_expected_index"
+        elif reason not in ("duplicate_expected_index", "expected_index_out_of_range"):
+            continue
+        count = detail.get("ctx", {}).get("count", 1)
+        skipped[reason] = skipped.get(reason, 0) + count
+        counted = True
+    if not counted:
+        skipped["invalid_classify_case"] = skipped.get("invalid_classify_case", 0) + 1
+
+
 def load_cases(
     cases_dirs: Sequence[Path | str],
     *,
@@ -1354,13 +1371,8 @@ def load_cases(
                     models.append(model.model_validate(entry))
                 except ValidationError as error:
                     file_errors += 1
-                    # 分类期望在模型层即被拒绝：重复按用例计，越界仍按消息下标计。
                     if feature == "classify":
-                        for detail in error.errors(include_input=False):
-                            reason = detail["type"]
-                            if reason in ("duplicate_expected_index", "expected_index_out_of_range"):
-                                count = detail.get("ctx", {}).get("count", 1)
-                                library.skipped[reason] = library.skipped.get(reason, 0) + count
+                        count_classify_validation_errors(error, library.skipped)
                     library.error_lines.append(
                         _case_validation_error_line(path.name, index, error)
                     )
