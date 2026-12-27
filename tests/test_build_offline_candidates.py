@@ -6,7 +6,11 @@ import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
+
+import pytest
 
 from briefdesk.plugins.benchmark.schema import (
     AttachCase,
@@ -198,6 +202,82 @@ def test_build_offline_candidates_reads_enriched_and_validates_all_features(
 
     # attach 候选配对到活跃头卡 item-1（保留旧时间 start=2026-04-10 与成员证据）
     assert any(c.head.msg_id == "m1" and c.head.start == "2026-04-10" for c in att_cases)
+
+
+def test_offline_connection_rejects_writes(tmp_path: Path) -> None:
+    db_path = tmp_path / "app.sqlite"
+    _create_sample_db(db_path)
+    with (
+        closing(builder._open_ro(db_path)) as reader,
+        pytest.raises(sqlite3.OperationalError, match="readonly"),
+    ):
+        reader.execute("DELETE FROM items")
+
+
+@pytest.mark.parametrize(
+    ("commit_after", "commit_before"),
+    [("enriched_messages", "raw_messages"), ("raw_messages", "burst_members"), ("burst_members", "items")],
+)
+def test_offline_candidates_share_one_wal_snapshot(
+    tmp_path: Path, commit_after: str, commit_before: str,
+) -> None:
+    db_path = tmp_path / "app.sqlite"
+    _create_sample_db(db_path)
+    with closing(sqlite3.connect(db_path)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        # 把补充消息提前并单独成卡，后续未成卡的提问仍显式引用存活头卡。
+        with writer:
+            writer.execute(
+                "UPDATE raw_messages SET timestamp = timestamp - 25, reply_to_msg_id = '', "
+                "reply_quote = '' WHERE msg_id = 'm4'"
+            )
+            writer.execute(
+                "INSERT INTO items (id, category, title, source_quote, source, source_msg_id, session_id, msg_time) "
+                "SELECT 'item-2', '交易', content, content, source, msg_id, session_id, timestamp "
+                "FROM raw_messages WHERE msg_id = 'm4'"
+            )
+        before = builder.build_offline_candidates(db_path)
+        events: list[str] = []
+
+        def absorb_before_select(sql: str) -> None:
+            # trace 在语句执行前同步触发，写连接可在读连接的两次查询间原子提交。
+            if f" FROM {commit_after} " in sql:
+                events.append("read")
+            if f" FROM {commit_before} " not in sql:
+                return
+            with writer:
+                writer.execute(
+                    "UPDATE items SET source_quote = source_quote || '，明晚8点截团' WHERE id = 'item-1'"
+                )
+                writer.execute(
+                    "INSERT INTO burst_members VALUES ('m4', 'item-1', 'weflow', 'm4', 0, '2026-04-01')"
+                )
+                writer.execute("DELETE FROM items WHERE id = 'item-2'")
+            events.append("committed")
+
+        reader = builder._open_ro(db_path)
+        reader.set_trace_callback(absorb_before_select)
+        with patch.object(builder, "_open_ro", return_value=reader):
+            during = builder.build_offline_candidates(db_path)
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            reader.execute("SELECT 1")
+        after = builder.build_offline_candidates(db_path)
+
+    assert events == ["read", "committed"]
+    assert during == before  # 首次查询已固定快照；下一次构造才能看到合并。
+    for result, merged in ((during, False), (after, True)):
+        candidates = {c["candidate"]["msg_id"]: c for c in result["attach"]}
+        assert "m4" not in candidates
+        head = candidates["m3"]["head"]
+        assert head["msg_id"] == "m1"
+        assert ("明晚8点截团" in head["content"]) is merged
+        members = {"m1", "m2", "m4"} if merged else {"m1", "m2"}
+        assert set(head["member_msg_ids"]) == members
+        (replay,) = result["replay"]
+        assert "m4" not in replay["expected_excluded_msg_ids"]
+        assert [set(c["required_msg_ids"]) for c in replay["expected_cards"]] == (
+            [members] if merged else [members, {"m4"}]
+        )
 
 
 def test_build_offline_candidates_rejects_output_inside_repo(tmp_path: Path) -> None:

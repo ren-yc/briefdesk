@@ -43,17 +43,18 @@ from pydantic import ValidationError
 
 from briefdesk import paths
 from briefdesk.config import config
+from briefdesk.plugins.benchmark import schema
 from briefdesk.plugins.benchmark.schema import (
     CASE_ORIGINS,
     CASE_SOURCE_KINDS,
-    AttachCase,
-    ClassifyCase,
+    FEATURES,
     DatasetError,
-    DedupCase,
-    MergeCase,
-    TitleCase,
     get_case_model,
 )
+
+# 兼容经 store 引用合并和标题模型的预筛调用方。
+MergeCase = schema.MergeCase
+TitleCase = schema.TitleCase
 
 logger = logging.getLogger(__name__)
 
@@ -66,15 +67,6 @@ FROMWEB_SUFFIX = ".fromweb.json"
 def user_cases_dir() -> Path:
     """用户用例目录（网页导出 *.fromweb.json 与手写数据集）；每次调用求值。"""
     return paths.benchmark_cases_dir()
-
-
-_CASE_MODELS: dict[str, Any] = {
-    "classify": ClassifyCase,
-    "dedup": DedupCase,
-    "merge": MergeCase,
-    "attach": AttachCase,
-    "title": TitleCase,
-}
 
 
 def fromweb_path(feature: str, cases_dir: Path | None = None) -> Path:
@@ -309,7 +301,7 @@ async def list_fromweb(
     feature: str | None = None, cases_dir: Path | None = None
 ) -> list[dict[str, Any]]:
     """列出 cases/*.fromweb.json 中的用例（每项含 feature 字段；缺失/非法文件跳过）。"""
-    features = [feature] if feature else list(_CASE_MODELS)
+    features = (feature,) if feature else FEATURES
     out: list[dict[str, Any]] = []
     for f in features:
         out.extend(_read_fromweb(f, cases_dir))
@@ -318,7 +310,7 @@ async def list_fromweb(
 
 async def delete_all_fromweb(feature: str | None = None) -> int:
     """删除 cases/*.fromweb.json（?feature= 可只删某功能）；返回删除文件数。"""
-    features = [feature] if feature else list(_CASE_MODELS)
+    features = (feature,) if feature else FEATURES
     deleted = 0
     for f in features:
         path = fromweb_path(f)

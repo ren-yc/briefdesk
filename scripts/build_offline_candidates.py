@@ -29,6 +29,7 @@ import sqlite3
 import sys
 import time
 from collections.abc import Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -367,12 +368,11 @@ def build_offline_candidates(
     burst_params = burst_params_for_debounce(eff_debounce)
     ctx_limit = max(0, min(3, int(context_size)))
 
-    conn = _open_ro(db_path)
-    try:
+    with closing(_open_ro(db_path)) as conn, conn:
+        # 只读连接不会自动为多次 SELECT 固定快照；并发吸收会让新正文配上旧成员。
+        conn.execute("BEGIN")
         rows = _load_raw_messages(conn, session_ids=session_ids, since=since)
         items_by_msg, active_by_session = _load_items_index(conn)
-    finally:
-        conn.close()
 
     windows = _slice_session_windows(
         rows,

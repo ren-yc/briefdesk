@@ -437,6 +437,23 @@ class TestStore:
         assert {c["feature"] for c in remaining} == {"dedup", "title"}
         assert await bench_store.delete_all_fromweb() == 2
 
+    async def test_list_and_delete_all_schema_features(self):
+        from briefdesk.plugins.benchmark.schema import FEATURES
+
+        assert bench_store.FEATURES is FEATURES
+        for feature in (*FEATURES, "replay"):
+            bench_store.fromweb_path(feature).write_text(
+                json.dumps({"feature": feature, "cases": [{"id": feature}]}), encoding="utf-8"
+            )
+        cases = await bench_store.list_fromweb()
+        assert tuple(c["feature"] for c in cases) == FEATURES
+        assert await bench_store.delete_all_fromweb() == len(FEATURES) == 5
+        assert list(self.cases_dir.iterdir()) == [bench_store.fromweb_path("replay")]
+        # 模拟枚举变化，避免另一份恰好同序的私有列表也能通过。
+        with patch.object(bench_store, "FEATURES", ("replay",)):
+            assert [c["feature"] for c in await bench_store.list_fromweb()] == ["replay"]
+            assert await bench_store.delete_all_fromweb() == 1
+
     async def test_list_invalid_file_skipped(self):
         path = self.cases_dir / "classify.fromweb.json"
         path.write_text('{"no": "cases"}', encoding="utf-8")
