@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from briefdesk.plugins.benchmark.schema import canonical_case_digest
+from scripts import eval_denominators
 from scripts.eval_denominators import (
     acceptance_denominator,
     acceptance_denominator_detailed,
@@ -685,6 +687,35 @@ def test_comparison_output_rejects_input_alias(
                  "--training-jsonl", str(training), "--out", str(alias)]) == 2
     assert "输入文件重合" in capsys.readouterr().out
     assert alias.samefile(training) and alias.read_bytes() == training.read_bytes() == before
+
+
+@pytest.mark.parametrize("previous", [None, b"old output\r\n"])
+def test_final_disjoint_failure_never_writes_nonempty_comparison(
+    comparison_inputs: tuple[Path, Path, Path], capsys: pytest.CaptureFixture[str],
+    previous: bytes | None, tmp_path: Path,
+) -> None:
+    case, training, _ = comparison_inputs
+    out = tmp_path / "comparison.jsonl"
+    if previous is not None:
+        out.write_bytes(previous)
+    with (
+        patch.object(eval_denominators, "check_disjoint", return_value=["模拟同源冲突"]) as check,
+        patch.object(eval_denominators, "write_jsonl", wraps=eval_denominators.write_jsonl) as write,
+    ):
+        assert main([
+            "--cases-dir", str(case.parent), "--comparison-only",
+            "--training-jsonl", str(training), "--out", str(out),
+        ]) == 1
+    check.assert_called_once()
+    assert [row["id"] for row in check.call_args.args[0]] == ["evaluation"]
+    write.assert_not_called()
+    text = capsys.readouterr().out
+    assert "全证据防泄漏互斥校验失败" in text and "模拟同源冲突" in text
+    assert "清单已写入" not in text
+    if previous is None:
+        assert not out.exists()
+    else:
+        assert out.read_bytes() == previous
 
 
 @pytest.mark.parametrize("option", ["--training-jsonl", "--training-manifest"])

@@ -218,6 +218,66 @@ class TestFiveFeatureSchemaAndGate:
 
 
 class TestAttachThreeLayerMetricsAndCompat:
+    async def test_attach_writeback_keeps_all_times_and_deduplicates_in_order(self) -> None:
+        old_times = {
+            ("start", "2026-04-10"), ("end", "2026-04-11"),
+            ("start", "2026-04-12"), ("end", "2026-04-13"),
+        }
+        expected_times = old_times | {("start", "2026-04-15")}
+        case = AttachCase.model_validate({
+            "id": "attach-writeback",
+            "head": {
+                "msg_id": "head", "content": "摄影社招新\n自带相机",
+                "start": "2026-04-10", "end": "2026-04-11",
+                "extra_times": [
+                    {"type": "start", "time": "2026-04-12"},
+                    {"type": "end", "time": "2026-04-13"},
+                ],
+                "image_urls": ["poster.png", "map.png"],
+            },
+            "candidate": {
+                "msg_id": "follow-up", "timestamp": "2026-04-01 10:20",
+                "content": "自带相机\n4月15日集合\n\n带好水杯\n带好水杯",
+                "image_urls": ["map.png", "route.png", "poster.png", "route.png"],
+            },
+            "expected": {
+                "attach": True, "expected_append_quote": "4月15日集合\n带好水杯",
+                "expected_times": [
+                    {"type": kind, "time": date} for kind, date in sorted(expected_times)
+                ],
+            },
+        })
+        wb = bench_engine._simulate_attach_writeback(case.head, case.candidate)
+        assert wb["old_times"] == old_times
+        assert wb["merged_times"] == expected_times
+        assert wb["quote"] == "摄影社招新\n自带相机\n4月15日集合\n带好水杯"
+        assert wb["image_urls"] == ["poster.png", "map.png", "route.png"]
+        repeated = bench_engine._append_quote_lines(wb["quote"], case.candidate.content)
+        assert repeated.encode("utf-8") == wb["quote"].encode("utf-8")
+        with patch.object(bench_engine, "judge_attach", return_value=True):
+            ev = await bench_engine._run_attach(case)
+        assert ev.error is None and ev.predicted is True
+        assert ev.writeback_tested is True and ev.writeback_ok is True
+
+    async def test_attach_writeback_rejects_duplicate_on_second_append(self) -> None:
+        case = AttachCase.model_validate({
+            "id": "attach-repeat",
+            "head": {"msg_id": "head", "content": "摄影社招新"},
+            "candidate": {"msg_id": "follow-up", "content": "自带相机"},
+            "expected": {"attach": True, "expected_append_quote": "自带相机"},
+        })
+        # 首次追加正确，只有以写回后的引文为起点再追加才会出现重复行。
+        with (
+            patch.object(bench_engine, "judge_attach", return_value=True),
+            patch.object(
+                bench_engine, "_append_quote_lines", side_effect=lambda quote, text: f"{quote}\n{text}"
+            ) as append,
+        ):
+            ev = await bench_engine._run_attach(case)
+        append.assert_called_with("摄影社招新\n自带相机", "自带相机")
+        assert ev.error is None and ev.predicted is True
+        assert ev.writeback_tested is True and ev.writeback_ok is False
+
     async def test_attach_layer1_no_pool_patching_and_layer3_old_time_preserved(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

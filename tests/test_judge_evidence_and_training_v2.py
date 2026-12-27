@@ -6,6 +6,7 @@ import importlib
 import json
 import sqlite3
 from pathlib import Path
+from string import ascii_letters
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -692,6 +693,41 @@ class TestTrainingExportBoundaryRepairs:
         from scripts.export_training_common import assert_no_pii
 
         assert_no_pii(records, trusted=trusted)
+
+    @pytest.mark.parametrize("feature", ["dedup", "merge", "attach"])
+    @pytest.mark.parametrize("fmt", ["canonical", "sft"])
+    def test_judge_long_content_is_scrubbed_in_full_before_sft_clipping(
+        self, feature: str, fmt: str, tmp_path: Path
+    ) -> None:
+        case = self.case(feature)
+        first = case["items"][0] if feature == "dedup" else case["head"]
+        second = case[{"dedup": "query", "merge": "tail", "attach": "candidate"}[feature]]
+        # 首个长串跨过原文截断线；替换后「界内字」恰好占满前 400 字，尾标仍在界外。
+        for msg, side in ((first, "甲"), (second, "乙")):
+            msg["content"] = side * 390 + ascii_letters + f"界内字{side}侧尾标" + ascii_letters
+        cases = tmp_path / "cases"
+        self.write_cases(cases, feature + ".json", feature, [case])
+        out = tmp_path / f"{fmt}.jsonl"
+        assert judge_export.main([
+            "--cases-dir", str(cases), "--format", fmt, "--out", str(out),
+        ]) == 0
+        text = out.read_text(encoding="utf-8")
+        assert ascii_letters[:10] not in text
+        record = json.loads(text)
+        assert record["task"] == feature
+        clean = [side * 390 + f"[TOKEN]界内字{side}侧尾标[TOKEN]" for side in ("甲", "乙")]
+        if fmt == "canonical":
+            keys = {
+                "dedup": ("item_a", "item_b"), "merge": ("head", "tail"),
+                "attach": ("head", "candidate"),
+            }[feature]
+            assert [record["input"][key]["content"] for key in keys] == clean
+        else:
+            lines = record["messages"][1]["content"].splitlines()
+            assert [line for line in lines if line.startswith("内容：")] == [
+                f"内容：{content[:400]}" for content in clean
+            ]
+            assert "侧尾标" not in text
 
     @pytest.mark.parametrize("feature", ["dedup", "merge", "attach"])
     async def test_judge_alias_prefix_is_not_replaced_twice(
