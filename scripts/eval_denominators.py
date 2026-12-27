@@ -15,7 +15,7 @@
   `member_msg_ids` + `context` + `candidate_pool`）以及会话级 `session_key`（默认
   `--cluster-granularity session`）或日桶级 `session_clusters`（`--cluster-granularity day`，
   不以 `session_key` 兜底覆盖日桶）；
-- 支持 `--training-fingerprints`、`--training-ids`、`--training-manifest` 与 `--training-jsonl`；
+- `--training-manifest` 与 `--training-jsonl` 可提供全证据；单独的指纹、ID 清单仅供只读排查；
 - 严格「先校验、后写盘」：任何互斥违规立即返回退出码 1，绝不写残缺 `--out` 文件。
 """
 
@@ -40,7 +40,18 @@ from briefdesk.plugins.benchmark.schema import (
     canonical_case_digest,
     extract_case_evidence,
 )
-from scripts.export_training_common import configure_stdio
+from scripts.export_training_common import (
+    OutputLocationError,
+    TrainingExportError,
+    configure_stdio,
+    evidence_key_is_safe,
+    fingerprint_is_safe,
+    resolve_output_path,
+    safe_case_id_for_provenance,
+    session_cluster_is_safe,
+    session_key_is_safe,
+    write_jsonl,
+)
 
 
 @dataclass
@@ -88,6 +99,7 @@ def collect_cases(
     cases_dirs: list[Path],
     *,
     keep_origins: bool = False,
+    read_files: set[Path] | None = None,
 ) -> tuple[list[dict[str, Any]], int, int]:
     """扫描目录下全部 *.json 数据集，展平为用例列表并保留原始纯字典 `_raw_case`。"""
     cases: list[dict[str, Any]] = []
@@ -102,6 +114,8 @@ def collect_cases(
             if path.name.endswith(".manifest.json"):
                 continue
             seen_files += 1
+            if read_files is not None:
+                read_files.add(path)
             try:
                 raw = json.loads(path.read_text(encoding="utf-8-sig"))
             except (json.JSONDecodeError, UnicodeDecodeError, OSError):
@@ -417,6 +431,17 @@ def _case_evidence_for(case: Mapping[str, Any]) -> CaseEvidence:
     return extract_case_evidence(feature, payload)
 
 
+def _case_evidence_complete(case: Mapping[str, Any]) -> bool:
+    ev = _case_evidence_for(case)
+    # 提取结果已合并父项，主标识必须直接从用例核对。
+    return bool(
+        not ev.incomplete_evidence
+        and safe_case_id_for_provenance(case.get("id"))
+        and fingerprint_is_safe(case.get("batch_fingerprint"))
+        and ev.message_keys and ev.session_keys and ev.session_clusters
+    )
+
+
 def _evidence_conflict_reasons(
     case: Mapping[str, Any],
     training: TrainingEvidence,
@@ -517,76 +542,72 @@ def load_training_ids(raw: str) -> set[str]:
     return ids
 
 
+def _merge_training_dimensions(
+    ev: TrainingEvidence, raw: dict[str, Any], location: str, *, manifest: bool, strict: bool,
+) -> bool:
+    """按单份清单或单行判定完整性，父项和其他记录只能补充碰撞键，不能补齐主维度。"""
+    complete = True
+    for key, target, valid in (
+        ("case_ids" if manifest else "case_id", ev.case_ids, safe_case_id_for_provenance),
+        ("fingerprints" if manifest else "batch_fingerprint", ev.fingerprints, fingerprint_is_safe),
+        ("evidence_keys", ev.message_keys, evidence_key_is_safe),
+        ("session_keys", ev.session_keys, session_key_is_safe),
+        ("session_clusters", ev.session_clusters, session_cluster_is_safe),
+        ("parent_case_ids", ev.case_ids, safe_case_id_for_provenance),
+        ("parent_fingerprints", ev.fingerprints, fingerprint_is_safe),
+    ):
+        parent = key in ("parent_case_ids", "parent_fingerprints")
+        if key not in raw:
+            # JSONL 只在有父项时才写父数组；清单始终声明两个数组。
+            if manifest or not parent:
+                complete = False
+            continue
+        values = raw[key]
+        if key in ("case_id", "batch_fingerprint"):
+            if not isinstance(values, str):
+                raise TypeError(f"{location}.{key} 必须为字符串")
+            values = [values]
+        elif not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            raise TypeError(f"{location}.{key} 必须为字符串列表")
+        if not values and not parent:
+            if strict and key in ("case_ids", "fingerprints") and raw.get("records") != 0:
+                raise ValueError(f"{location}.{key} 不能为空")
+            complete = False
+        for value in values:
+            if not value.strip() or (strict and not valid(value)):
+                raise ValueError(f"{location}.{key} 包含空白或非法标识")
+            target.add(value.strip())
+    return complete
+
+
 def load_training_manifest(path: Path) -> TrainingEvidence:
     """从训练导出 `*.manifest.json` 读取全维度防泄漏证据。"""
     raw = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(raw, dict):
         raise TypeError(f"manifest 不是 JSON 对象: {path}")
     ev = TrainingEvidence()
-    required = ("fingerprints", "case_ids", "evidence_keys", "session_keys", "session_clusters", "parent_case_ids", "parent_fingerprints", "incomplete_evidence_records")
-    complete = raw.get("evidence_version") == 2 and all(key in raw for key in required)
-    if not complete:
+    for key in ("evidence_version", "records", "incomplete_evidence_records"):
+        if key in raw and (type(raw[key]) is not int or raw[key] < 0):
+            raise TypeError(f"manifest {key} 必须为非负整数：{path}")
+    current = raw.get("evidence_version") == 2
+    complete = _merge_training_dimensions(ev, raw, f"manifest {path}", manifest=True, strict=current)
+    if not current or not complete or not raw.get("records") or "incomplete_evidence_records" not in raw:
         ev.incomplete_manifests += 1
-    if "incomplete_evidence_records" in raw:
-        incomplete = raw["incomplete_evidence_records"]
-        if not isinstance(incomplete, int) or isinstance(incomplete, bool) or incomplete < 0:
-            raise TypeError(f"manifest incomplete_evidence_records 必须为非负整数：{path}")
-        ev.incomplete_evidence_records += incomplete
-    for field_name, target in (
-        ("fingerprints", ev.fingerprints),
-        ("case_ids", ev.case_ids),
-        ("evidence_keys", ev.message_keys),
-        ("session_keys", ev.session_keys),
-        ("session_clusters", ev.session_clusters),
-        ("parent_case_ids", ev.case_ids),
-        ("parent_fingerprints", ev.fingerprints),
-    ):
-        if field_name not in raw:
-            continue
-        values = raw[field_name]
-        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
-            raise TypeError(f"manifest {field_name} 必须为字符串列表：{path}")
-        target.update(v.strip() for v in values if v.strip())
-    if complete and (not ev.message_keys or not ev.session_keys or not ev.session_clusters):
-        ev.incomplete_manifests += 1
+    ev.incomplete_evidence_records = raw.get("incomplete_evidence_records", 0)
     return ev
-
-
-def _read_provenance_str(
-    prov: dict[str, Any], field_name: str, lineno: int, path: Path
-) -> str | None:
-    if field_name not in prov or prov[field_name] is None:
-        return None
-    val = prov[field_name]
-    if not isinstance(val, str):
-        raise TypeError(
-            f"训练 JSONL 第 {lineno} 行 provenance.{field_name} 必须为字符串：{path}"
-        )
-    return val.strip()
-
-
-def _read_provenance_str_list(
-    prov: dict[str, Any], field_name: str, lineno: int, path: Path
-) -> list[str] | None:
-    if field_name not in prov or prov[field_name] is None:
-        return None
-    val = prov[field_name]
-    if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
-        raise TypeError(
-            f"训练 JSONL 第 {lineno} 行 provenance.{field_name} 必须为字符串列表：{path}"
-        )
-    return [item.strip() for item in val if item.strip()]
 
 
 def load_training_jsonl(path: Path) -> TrainingEvidence:
     """从训练导出 JSONL 读取每条记录 `provenance` 的全维度防泄漏证据。"""
     ev = TrainingEvidence()
+    has_records = False
     for lineno, line in enumerate(
         path.read_text(encoding="utf-8").split("\n"), start=1
     ):
         stripped = line.strip()
         if not stripped:
             continue
+        has_records = True
         try:
             record = json.loads(stripped)
         except json.JSONDecodeError as exc:
@@ -600,40 +621,29 @@ def load_training_jsonl(path: Path) -> TrainingEvidence:
             raise TypeError(
                 f"训练 JSONL 第 {lineno} 行缺少合法 provenance 对象：{path}"
             )
-        if "incomplete_evidence" not in prov:
+        current = "incomplete_evidence" in prov
+        if not current:
             ev.legacy_jsonl_missing_completeness += 1
         elif not isinstance(prov["incomplete_evidence"], bool):
             raise TypeError(f"训练 JSONL 第 {lineno} 行 incomplete_evidence 必须为布尔值：{path}")
-        cid = _read_provenance_str(prov, "case_id", lineno, path)
-        if cid:
-            ev.case_ids.add(cid)
-        fp = _read_provenance_str(prov, "batch_fingerprint", lineno, path)
-        if fp:
-            ev.fingerprints.add(fp)
-        for pid in _read_provenance_str_list(prov, "parent_case_ids", lineno, path) or ():
-            ev.case_ids.add(pid)
-        for pfp in _read_provenance_str_list(prov, "parent_fingerprints", lineno, path) or ():
-            ev.fingerprints.add(pfp)
-        message_keys = _read_provenance_str_list(prov, "evidence_keys", lineno, path) or []
-        for ek in message_keys:
-            ev.message_keys.add(ek)
-
-        s_keys = _read_provenance_str_list(prov, "session_keys", lineno, path)
-        if s_keys is not None:
-            ev.session_keys.update(s_keys)
-        else:
+        location = f"训练 JSONL 第 {lineno} 行 provenance"
+        complete = _merge_training_dimensions(ev, prov, location, manifest=False, strict=current)
+        if "session_keys" not in prov:
             ev.legacy_jsonl_missing_session_keys += 1
-
-        s_clusters = _read_provenance_str_list(prov, "session_clusters", lineno, path)
-        if s_clusters is not None:
-            ev.session_clusters.update(s_clusters)
-        single_cluster = _read_provenance_str(prov, "session_cluster", lineno, path)
-        if single_cluster:
-            ev.session_clusters.add(single_cluster)
-        if s_clusters is None:
+        if "session_clusters" not in prov:
             ev.legacy_jsonl_missing_session_clusters += 1
-        if prov.get("incomplete_evidence") is True or (prov.get("incomplete_evidence") is False and (not message_keys or not s_keys or not s_clusters)):
+        # 导出器在没有日桶时将兼容单值写为空串；单值不能替代多日桶数组。
+        single_cluster = prov.get("session_cluster", "")
+        if not isinstance(single_cluster, str):
+            raise TypeError(f"{location}.session_cluster 必须为字符串")
+        if single_cluster:
+            if not single_cluster.strip() or (current and not session_cluster_is_safe(single_cluster)):
+                raise ValueError(f"{location}.session_cluster 非法")
+            ev.session_clusters.add(single_cluster.strip())
+        if current and (prov["incomplete_evidence"] or not complete):
             ev.incomplete_evidence_records += 1
+    if not has_records:
+        raise ValueError(f"训练 JSONL 不含记录：{path}")
     return ev
 
 
@@ -664,6 +674,16 @@ def check_disjoint(
     return violations
 
 
+def _comparison_output_path(out: str, read_files: set[Path]) -> Path:
+    """先解析目录默认文件名与符号链接，再核对文件实体，避免硬链接绕过路径比较。"""
+    target = resolve_output_path(out, "comparison_denominator.jsonl")
+    exists = target.exists()
+    for source in read_files:
+        if target == source.resolve() or (exists and target.samefile(source)):
+            raise OutputLocationError(f"输出目标与本次读入的输入文件重合，拒绝覆盖原始数据：{source}")
+    return target
+
+
 def main(argv: list[str] | None = None) -> int:
     configure_stdio()
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -675,13 +695,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--training-fingerprints",
-        default="",
-        help="入训记录的批次指纹（逗号分隔清单或 @文件路径）",
+        help="入训记录的批次指纹（逗号分隔清单或 @文件路径，仅供只读排查）",
     )
     parser.add_argument(
         "--training-ids",
-        default="",
-        help="入训记录 id 清单（逗号分隔或 @文件；纯 id 行或训练记录 JSONL）",
+        help="入训记录 id 清单（逗号分隔或 @文件；纯 id 行或训练记录 JSONL，仅供只读排查）",
     )
     parser.add_argument(
         "--training-manifest",
@@ -725,7 +743,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--out",
         default=None,
-        help="对照实验分母 JSONL 清单输出路径（文件或目录；先校验后写盘，禁止写进仓库目录）",
+        help="对照实验分母 JSONL 清单输出路径（文件或目录；认证降级时不写，禁止写进仓库或覆盖输入）",
     )
     args = parser.parse_args(argv)
 
@@ -756,8 +774,9 @@ def main(argv: list[str] | None = None) -> int:
 
         dirs = [paths.benchmark_cases_dir(), PACKAGE_CASES_DIR]
 
+    read_files: set[Path] = set()
     cases, seen_files, bad_files = collect_cases(
-        dirs, keep_origins=args.comparison_only
+        dirs, keep_origins=args.comparison_only, read_files=read_files
     )
     existing_dirs = [d for d in dirs if d.is_dir()]
     if not cases:
@@ -775,33 +794,49 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     training = TrainingEvidence()
+    partial = args.training_ids is not None or args.training_fingerprints is not None
+    for raw in (args.training_ids, args.training_fingerprints):
+        if raw and raw.startswith("@"):
+            read_files.add(Path(raw[1:]))
     if args.training_fingerprints:
         try:
             training.fingerprints.update(
                 load_training_fingerprints(args.training_fingerprints)
             )
-        except OSError as e:
+        except (OSError, UnicodeDecodeError) as e:
             print(f"指纹清单不可读：{args.training_fingerprints[1:]}（{e}）")
             return 2
     if args.training_ids:
         try:
             training.case_ids.update(load_training_ids(args.training_ids))
-        except OSError as e:
+        except (OSError, UnicodeDecodeError) as e:
             print(f"id 清单不可读：{args.training_ids[1:]}（{e}）")
             return 2
     for m_path in args.training_manifest or ():
+        read_files.add(Path(m_path))
         try:
             training.merge(load_training_manifest(Path(m_path)))
         except (OSError, TypeError, ValueError, json.JSONDecodeError) as e:
             print(f"训练 manifest 不可读：{m_path}（{e}）")
             return 2
     for j_path in args.training_jsonl or ():
+        read_files.add(Path(j_path))
         try:
             training.merge(load_training_jsonl(Path(j_path)))
         except (OSError, UnicodeDecodeError, TypeError, ValueError, json.JSONDecodeError) as e:
             print(f"训练 JSONL 不可读：{j_path}（{e}）")
             return 2
 
+    out_path = None
+    if args.out:
+        try:
+            out_path = _comparison_output_path(args.out, read_files)
+        except (OSError, RuntimeError, TrainingExportError) as error:
+            print(f"对照实验分母清单路径校验失败：{error}")
+            return 2
+
+    if partial:
+        print("警告：ID 或指纹清单仅提供局部证据，认证降级；完整校验请使用 --training-manifest 或 --training-jsonl")
     if training.legacy_jsonl_missing_session_keys:
         print(
             f"警告：入训 JSONL 中有 {training.legacy_jsonl_missing_session_keys} 条旧记录缺失 "
@@ -869,7 +904,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         if not cases:
             print(
-                "对照实验分母为空（origin=recorder 且 source_kind=real 经入训全证据剔除后为 0 条）——"
+                "对照实验分母为空（origin=recorder 且 source_kind=real 按已有证据剔除后为 0 条）——"
                 "空集不写文件"
             )
             return 2
@@ -879,20 +914,19 @@ def main(argv: list[str] | None = None) -> int:
                 "--training-manifest/--training-jsonl），对照实验分母未剔除入训同源数据"
             )
 
-    incomplete_count = sum(
-        1 for c in cases if _case_evidence_for(c).incomplete_evidence
-    )
+    incomplete_count = sum(1 for c in cases if not _case_evidence_complete(c))
     if incomplete_count:
         print(
-            f"警告：{incomplete_count} 条用例属于残缺旧记录（缺底层原始消息或会话证据），"
-            "无法保证完整消息/会话级防泄漏认证"
+            f"警告：{incomplete_count} 条用例的主 ID、指纹、消息或会话证据残缺，"
+            "无法保证完整防泄漏认证"
         )
 
     groups = summarize(cases)
     if args.acceptance_only:
         scope = "验收分母（origin=manual, source_kind=real）"
     elif args.comparison_only:
-        scope = "对照实验分母（origin=recorder, source_kind=real，已剔除入训同源）"
+        filtering = "未剔除入训同源" if training.is_empty() else "按已有证据剔除入训同源"
+        scope = f"对照实验分母（origin=recorder, source_kind=real，{filtering}）"
     else:
         scope = "全部用例"
     print(f"{scope}合计：{len(cases)}（扫描文件 {seen_files}，坏文件 {bad_files}）")
@@ -903,8 +937,14 @@ def main(argv: list[str] | None = None) -> int:
     if bad_files:
         print(f"警告：{bad_files} 个文件损坏/结构非法被跳过（不影响本次统计）")
 
-    # 严格「先校验、后写盘」：违规即返回 1，绝不写残缺 --out 文件
+    degraded = bool(
+        partial or incomplete_count or training.incomplete_manifests
+        or training.legacy_jsonl_missing_session_keys or training.legacy_jsonl_missing_session_clusters
+        or training.incomplete_evidence_records or training.legacy_jsonl_missing_completeness
+    )
+    # 降级仍须拦截已有维度的碰撞，不能提前按无泄漏返回。
     if not training.is_empty():
+        label = "局部证据防泄漏互斥校验" if degraded else "全证据防泄漏互斥校验"
         violations = check_disjoint(
             cases,
             set(),
@@ -912,28 +952,24 @@ def main(argv: list[str] | None = None) -> int:
             cluster_granularity=args.cluster_granularity,
         )
         if violations:
-            print("全证据防泄漏互斥校验失败：")
+            print(f"{label}失败：")
             for v in violations:
                 print(f"  - {v}")
             return 1
-        degraded = bool(incomplete_count or training.incomplete_manifests or training.legacy_jsonl_missing_session_keys or training.legacy_jsonl_missing_session_clusters or training.incomplete_evidence_records or training.legacy_jsonl_missing_completeness)
-        label = "已有证据互斥校验通过（认证降级" if degraded else "全证据防泄漏互斥校验通过（"
+        qualifier = "认证降级，" if degraded else ""
         print(
-            f"{label}粒度={args.cluster_granularity}，"
+            f"{label}通过（{qualifier}粒度={args.cluster_granularity}，"
             f"fp={len(training.fingerprints)} / id={len(training.case_ids)} / "
             f"msg={len(training.message_keys)} / sk={len(training.session_keys)} / "
             f"sc={len(training.session_clusters)}）"
         )
 
-    if args.comparison_only and args.out:
-        from scripts.export_training_common import (
-            TrainingExportError,
-            resolve_output_path,
-            write_jsonl,
-        )
-
+    if out_path is not None:
+        # 未指定任何训练输入时保留未剔除同源的对照基线，显式传入空清单不得走此路径。
+        if degraded and (partial or args.training_manifest or args.training_jsonl):
+            print("认证降级，仅供只读排查，不写 --out")
+            return 2
         try:
-            out_path = resolve_output_path(args.out, "comparison_denominator.jsonl")
             write_jsonl(
                 out_path,
                 [

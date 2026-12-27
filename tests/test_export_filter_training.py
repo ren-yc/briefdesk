@@ -253,7 +253,9 @@ class TestCaseSource:
                 == source_case["batch_fingerprint"]
             )
 
-    def test_merged_batch_fingerprints_exclusion(self, tmp_path: Path) -> None:
+    def test_merged_batch_fingerprints_exclusion(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
         # 合并批次：同一文件里旧批 {A,B} 与新批 {C} 各有自己的指纹；训练记录
         # 逐字节保留原指纹后，eval_denominators 传训练指纹可把三条全部剔除
         from scripts.eval_denominators import main as eval_main
@@ -270,7 +272,7 @@ class TestCaseSource:
                         "content": f"内容 {msg_id}",
                         "sender_name": "甲",
                         "sender_id": "u1",
-                        "session_id": "s1",
+                        "session_id": f"session-{fingerprint}",
                         "group_name": "测试群",
                         "timestamp": 100,
                         "source": "weflow-legacy",
@@ -329,8 +331,9 @@ class TestCaseSource:
             ]
         )
         assert rc == 2  # 全被剔除 → 对照分母为空，按错误退出（证明剔除生效）
+        assert "对照实验分母为空" in capsys.readouterr().out
         assert not (comparison_out / "comparison_denominator.jsonl").exists()
-        # 只剔除旧批时新批 C 保留
+        # 只剔除旧批时新批 C 保留；单维度清单仍能只读核对，但不能写出。
         rc = eval_main(
             [
                 "--cases-dir",
@@ -338,18 +341,11 @@ class TestCaseSource:
                 "--comparison-only",
                 "--training-fingerprints",
                 old_fp,
-                "--out",
-                str(comparison_out),
             ]
         )
         assert rc == 0
-        rows = [
-            json.loads(line)
-            for line in (comparison_out / "comparison_denominator.jsonl")
-            .read_text(encoding="utf-8")
-            .splitlines()
-        ]
-        assert [row["batch_fingerprint"] for row in rows] == [new_fp]
+        text = capsys.readouterr().out
+        assert "认证降级" in text and f"fp={new_fp}  n=1" in text and old_fp not in text
         # --training-ids 直接读训练 JSONL（load_training_ids 取 provenance.
         # case_id）：三条训练记录全传时对照分母为空；只传旧批两条时保留 C
         rc = eval_main(
@@ -364,6 +360,7 @@ class TestCaseSource:
             ]
         )
         assert rc == 2
+        assert "对照实验分母为空" in capsys.readouterr().out
         old_ids_file = tmp_path / "old-ids.jsonl"
         old_ids_file.write_text(
             "\n".join(
@@ -383,11 +380,18 @@ class TestCaseSource:
                 "--comparison-only",
                 "--training-ids",
                 f"@{old_ids_file}",
-                "--out",
-                str(comparison_out),
             ]
         )
         assert rc == 0
+        text = capsys.readouterr().out
+        assert "认证降级" in text and f"fp={new_fp}  n=1" in text and old_fp not in text
+        assert not comparison_out.exists()
+        # 同一份文件按全证据协议读取，独立会话中的新批可写出。
+        assert eval_main([
+            "--cases-dir", str(cases_dir), "--comparison-only",
+            "--training-jsonl", str(old_ids_file), "--out", str(comparison_out),
+        ]) == 0
+        assert "全证据防泄漏互斥校验通过" in capsys.readouterr().out
         kept = [
             json.loads(line)
             for line in (comparison_out / "comparison_denominator.jsonl")
