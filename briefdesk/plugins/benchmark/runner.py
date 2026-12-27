@@ -408,7 +408,7 @@ async def _run(args: argparse.Namespace, run_dir: Path, run_id: str) -> int:
             "elapsed_sec": payload.get("elapsed_sec"),
             "cases": total_cases,
             "failed": sum(
-                int(v.get("failed", 0) or 0)
+                int((v.get("summary") or {}).get("error_cases", 0) or 0)
                 for v in payload.get("features", {}).values()
             ),
         }

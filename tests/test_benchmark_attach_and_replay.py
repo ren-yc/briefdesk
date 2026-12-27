@@ -485,6 +485,11 @@ async def replay_process(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]
     from briefdesk import ai_ports, pipeline, stages
     from briefdesk.plugins.benchmark.runner import _StubProvider
 
+    old_ai = ai_ports.get_ai()
+    old_stages = stages._stages
+    old_context = stages._context
+    old_paused = pipeline._processing_paused
+    old_paused_logged_once = pipeline._paused_logged_once
     monkeypatch.setattr(core_db, "_db", None)
     monkeypatch.setattr(core_db, "_embed_db", None)
     monkeypatch.setattr(core_db, "_db_closed", False)
@@ -497,6 +502,11 @@ async def replay_process(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]
         yield
     finally:
         await core_db.close_db()
+        ai_ports.set_ai(old_ai)
+        stages._stages = old_stages
+        stages._context = old_context
+        pipeline._processing_paused = old_paused
+        pipeline._paused_logged_once = old_paused_logged_once
 
 
 @pytest.fixture
@@ -705,6 +715,8 @@ class TestReplayIsolationAndPipeline:
     def test_replay_freezes_self_and_merge_settings_and_skips_own_reports(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        import subprocess
+
         from briefdesk.plugins.benchmark import replay
 
         case = {"id": "self", "messages": [{"msg_id": "self-message", "content": "校园摄影社招新报名通知", "is_self": True, "session_id": "session", "timestamp": 1770000000}], "expected_cards": [{"category": "活动通知", "required_msg_ids": ["self-message"]}]}
@@ -712,10 +724,20 @@ class TestReplayIsolationAndPipeline:
         monkeypatch.setattr(config, "ignore_self", False)
         monkeypatch.setattr(config, "merge_window_minutes", 0)
         monkeypatch.setattr(config, "merge_max_candidates", 1)
+        captured_env: dict[str, str] = {}
+        real_run = subprocess.run
+
+        def capture_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            captured_env.update(kwargs["env"])
+            return real_run(cmd, **kwargs)
+
+        monkeypatch.setattr(replay.subprocess, "run", capture_run)
         first = replay.run_replay_dataset_isolated(tmp_path, ai_provider="stub", out_dir=tmp_path)
         second = replay.run_replay_dataset_isolated(tmp_path, ai_provider="stub", out_dir=tmp_path)
         assert first["summary"]["matched_cards"] == second["summary"]["matched_cards"] == 1
         assert second["summary"]["cases"] == 1
+        assert captured_env["MERGE_WINDOW_MINUTES"] == "0"
+        assert captured_env["MERGE_MAX_CANDIDATES"] == "1"
         assert first["pipeline_settings"]["ignore_self"] is False
         assert first["pipeline_settings"]["merge_window_minutes"] == 0
         assert first["pipeline_settings"]["merge_max_candidates"] == 1
@@ -725,7 +747,7 @@ class TestReplayIsolationAndPipeline:
         assert replay._resolve_replay_files(tmp_path) == [tmp_path / "dataset.json"]
 
     async def test_replay_disabled_merge_matches_actual_pipeline_setting(
-        self, monkeypatch: pytest.MonkeyPatch, worker_conn: aiosqlite.Connection
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker_conn: aiosqlite.Connection
     ) -> None:
         import importlib
 
@@ -749,6 +771,40 @@ class TestReplayIsolationAndPipeline:
         monkeypatch.setattr(config, "merge_window_minutes", 10)
         enabled = await replay._run_single_replay_case(case, ReplayDatasetFile(), worker_conn=worker_conn)
         assert enabled.actual_cards == 1 and calls
+
+        # 让三个独立卡片都保留，观察真实 worker 传给查询层的候选上限；同时取一次
+        # 未限流结果证明候选池确实超过上限，避免只断言配置回显。
+        monkeypatch.setattr(config, "merge_max_candidates", 1)
+        async def no_merge(*_args: Any, **_kwargs: Any) -> bool:
+            return False
+
+        monkeypatch.setattr(merge_plugin, "judge_merge", no_merge)
+        original_candidates = merge_plugin.get_merge_candidates
+        observed: list[tuple[int, int, int]] = []
+
+        async def tracked_candidates(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+            limit = int(kwargs["limit"])
+            limited = await original_candidates(*args, **kwargs)
+            unlimited_kwargs = dict(kwargs)
+            unlimited_kwargs["limit"] = 99
+            unlimited = await original_candidates(*args, **unlimited_kwargs)
+            observed.append((limit, len(limited), len(unlimited)))
+            return limited
+
+        monkeypatch.setattr(merge_plugin, "get_merge_candidates", tracked_candidates)
+        many = tmp_path / "many-candidates.json"
+        many.write_text(json.dumps({"feature": "replay", "cases": [{
+            "id": "many-candidates",
+            "messages": [
+                {"msg_id": "one", "content": "校园摄影社招新报名通知", "sender_id": "one-person", "session_id": "session", "timestamp": 1770000000},
+                {"msg_id": "two", "content": "校园摄影社报名补充材料说明", "sender_id": "two-person", "session_id": "session", "timestamp": 1770000030},
+                {"msg_id": "three", "content": "校园摄影社面试地点调整说明", "sender_id": "three-person", "session_id": "session", "timestamp": 1770000060},
+            ],
+        }]}), encoding="utf-8")
+        report = await replay._run_replay_worker(many, ai_provider="stub")
+        assert report["pipeline_settings"]["merge_max_candidates"] == 1
+        assert any(unlimited > limit for limit, _limited, unlimited in observed)
+        assert all(limited <= limit for limit, limited, _unlimited in observed)
 
     async def test_pipeline_failure_is_error_but_filtering_is_success(
         self, monkeypatch: pytest.MonkeyPatch, worker_conn: aiosqlite.Connection
@@ -1317,6 +1373,37 @@ class TestReplayIsolationAndPipeline:
         assert applied_calls == ["applied"]
         assert ai_roles.resolve_role(child_cfg, "judge").active is False
         assert ai_roles.resolve_role(child_cfg, "gen").active is False
+
+    async def test_replay_worker_restores_ai_singleton_after_success_and_exception(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker_conn: aiosqlite.Connection
+    ) -> None:
+        from briefdesk import ai_ports
+        from briefdesk.plugins.benchmark import replay as replay_mod
+
+        sentinel = object()
+        ai_ports.set_ai(sentinel)  # type: ignore[arg-type]
+        installed: list[Any] = []
+        real_set_ai = ai_ports.set_ai
+
+        def track_set_ai(provider: Any) -> None:
+            installed.append(provider)
+            real_set_ai(provider)
+
+        monkeypatch.setattr(ai_ports, "set_ai", track_set_ai)
+        empty = tmp_path / "empty-replay.json"
+        empty.write_text(json.dumps({"feature": "replay", "cases": []}), encoding="utf-8")
+
+        await replay_mod._run_replay_worker(empty, ai_provider="stub")
+        assert any(provider is not sentinel for provider in installed)
+        assert ai_ports.get_ai() is sentinel
+
+        def fail_snapshot(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("snapshot failed")
+
+        monkeypatch.setattr(replay_mod.ai_roles, "role_report_snapshot", fail_snapshot)
+        with pytest.raises(RuntimeError, match="snapshot failed"):
+            await replay_mod._run_replay_worker(empty, ai_provider="stub")
+        assert ai_ports.get_ai() is sentinel
 
     @pytest.mark.usefixtures("replay_process")
     async def test_worker_rejects_actual_config_drift_before_opening_db(

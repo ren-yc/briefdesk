@@ -424,47 +424,57 @@ async def _run_replay_worker(
 ) -> dict[str, Any]:
     """在已隔离的 worker 进程内执行整个 replay 数据集（单 DB 生命周期，例间清表）。"""
     conn = await _open_worker_connection()
-    # 与 runner._run 同口径：先应用父进程经 BRIEFDESK_BENCH_AI_PROFILE 下传的角色档案，
-    # 防止仅靠非密钥 env 显式化默认并发值导致未启用的 judge/gen 角色漂移为 active=True。
-    _apply_ai_profile()
-    dataset = load_replay_dataset_file(dataset_path)
-    cases = parse_replay_cases(dataset)
-    if ai_provider == "stub":
-        ai_ports.set_ai(_StubProvider())
-    elif ai_provider == "real":
-        from briefdesk.plugins.ai_provider.engine import Provider
+    previous_ai = ai_ports.get_ai()
+    try:
+        # 与 runner._run 同口径：先应用父进程经 BRIEFDESK_BENCH_AI_PROFILE 下传的角色档案，
+        # 防止仅靠非密钥 env 显式化默认并发值导致未启用的 judge/gen 角色漂移为 active=True。
+        _apply_ai_profile()
+        dataset = load_replay_dataset_file(dataset_path)
+        cases = parse_replay_cases(dataset)
+        if ai_provider == "stub":
+            ai_ports.set_ai(_StubProvider())
+        elif ai_provider == "real":
+            from briefdesk.plugins.ai_provider.engine import Provider
 
-        ai_ports.set_ai(Provider())
-    else:
-        raise DatasetError(f"未知 ai_provider={ai_provider!r}（仅支持 real/stub）")
+            ai_ports.set_ai(Provider())
+        else:
+            raise DatasetError(f"未知 ai_provider={ai_provider!r}（仅支持 real/stub）")
 
-    started = time.monotonic()
-    evals: list[ReplayCaseEval] = []
-    for case in cases:
-        try:
-            ev = await _run_single_replay_case(case, dataset, worker_conn=conn)
-        except Exception as exc:  # noqa: BLE001 — 单会话异常不中断其余会话
-            logger.warning("replay 用例 %s 运行失败: %s", case.id, exc)
-            ev = ReplayCaseEval(
-                case_id=case.id,
-                expected_cards=len(case.expected_cards),
-                error=f"{type(exc).__name__}: {exc}",
-            )
-        evals.append(ev)
-    elapsed = round(time.monotonic() - started, 3)
-    return {
-        "run_id": uuid.uuid4().hex[:12],
-        "feature": "replay",
-        "dataset": str(dataset_path),
-        "ai_provider": ai_provider,
-        "model": config.ai_model,
-        "reasoning_effort": config.ai_reasoning_effort,
-        "ai_roles": ai_roles.role_report_snapshot(config),
-        "realtime_burst_debounce_seconds": config.realtime_burst_debounce_seconds,
-        "elapsed_sec": elapsed,
-        "summary": aggregate_replay(evals),
-        "cases": [dataclasses.asdict(e) for e in evals],
-    }
+        started = time.monotonic()
+        evals: list[ReplayCaseEval] = []
+        for case in cases:
+            try:
+                ev = await _run_single_replay_case(case, dataset, worker_conn=conn)
+            except Exception as exc:  # noqa: BLE001 — 单会话异常不中断其余会话
+                logger.warning("replay 用例 %s 运行失败: %s", case.id, exc)
+                ev = ReplayCaseEval(
+                    case_id=case.id,
+                    expected_cards=len(case.expected_cards),
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+            evals.append(ev)
+        elapsed = round(time.monotonic() - started, 3)
+        return {
+            "run_id": uuid.uuid4().hex[:12],
+            "feature": "replay",
+            "dataset": str(dataset_path),
+            "ai_provider": ai_provider,
+            "model": config.ai_model,
+            "reasoning_effort": config.ai_reasoning_effort,
+            "ai_roles": ai_roles.role_report_snapshot(config),
+            "realtime_burst_debounce_seconds": config.realtime_burst_debounce_seconds,
+            "pipeline_settings": {
+                "realtime_burst_debounce_seconds": config.realtime_burst_debounce_seconds,
+                "ignore_self": config.ignore_self,
+                "merge_window_minutes": config.merge_window_minutes,
+                "merge_max_candidates": config.merge_max_candidates,
+            },
+            "elapsed_sec": elapsed,
+            "summary": aggregate_replay(evals),
+            "cases": [dataclasses.asdict(e) for e in evals],
+        }
+    finally:
+        ai_ports.set_ai(previous_ai)
 
 
 def _resolve_replay_files(target: str | Path) -> list[Path]:
@@ -512,12 +522,13 @@ def run_replay_dataset_isolated(
     started = time.monotonic()
 
     debounce_seconds = config.realtime_burst_debounce_seconds
-    pipeline_settings = {
+    requested_pipeline_settings = {
         "realtime_burst_debounce_seconds": debounce_seconds,
         "ignore_self": config.ignore_self,
         "merge_window_minutes": config.merge_window_minutes,
         "merge_max_candidates": config.merge_max_candidates,
     }
+    pipeline_settings: dict[str, Any] | None = None
     with tempfile.TemporaryDirectory(prefix="bench-replay-") as tmp:
         tmp_path = Path(tmp)
         isolated_data = tmp_path / "data"
@@ -556,7 +567,7 @@ def run_replay_dataset_isolated(
         env["BRIEFDESK_REPLAY_TOKEN"] = owned_token
         env["REALTIME_BURST_DEBOUNCE_SECONDS"] = str(debounce_seconds)
         for key in ("ignore_self", "merge_window_minutes", "merge_max_candidates"):
-            env[key.upper()] = str(pipeline_settings[key]).lower()
+            env[key.upper()] = str(requested_pipeline_settings[key]).lower()
 
         for idx, ds_file in enumerate(files):
             isolated_db = tmp_path / f"replay-{idx}.sqlite"
@@ -594,9 +605,18 @@ def run_replay_dataset_isolated(
             if ai_settings and ai_settings != snapshot:
                 raise RuntimeError("各回放数据集的生效 AI 配置不一致，无法合并报告")
             ai_settings = snapshot
+            worker_settings = sub_payload.get("pipeline_settings")
+            expected_settings = set(requested_pipeline_settings)
+            if not isinstance(worker_settings, dict) or set(worker_settings) != expected_settings:
+                raise RuntimeError("回放 worker 未回传完整管道设置，无法合并报告")
+            if pipeline_settings is not None and pipeline_settings != worker_settings:
+                raise RuntimeError("各回放数据集的生效管道设置不一致，无法合并报告")
+            pipeline_settings = dict(worker_settings)
             per_file_datasets.append(str(ds_file))
             all_case_dicts.extend(sub_payload.get("cases") or [])
 
+    if pipeline_settings is None:
+        raise RuntimeError("回放未返回管道设置，无法生成报告")
     eval_objs = [ReplayCaseEval(**c) for c in all_case_dicts]
     payload: dict[str, Any] = {
         "schema": "replay-report-v1",
@@ -605,7 +625,7 @@ def run_replay_dataset_isolated(
         "dataset": per_file_datasets[0] if len(per_file_datasets) == 1 else per_file_datasets,
         "ai_provider": ai_provider,
         **ai_settings,
-        "realtime_burst_debounce_seconds": debounce_seconds,
+        "realtime_burst_debounce_seconds": pipeline_settings["realtime_burst_debounce_seconds"],
         "pipeline_settings": pipeline_settings,
         "elapsed_sec": round(time.monotonic() - started, 3),
         "summary": aggregate_replay(eval_objs),

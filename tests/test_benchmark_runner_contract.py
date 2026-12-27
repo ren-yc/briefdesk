@@ -21,6 +21,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -251,6 +252,49 @@ class RunnerContractTest(unittest.TestCase):
             conn.close()
         self.assertIn("items", names)
         self.assertIn("categories", names)
+
+    def test_error_count_matches_progress_report_and_terminal_metadata(self) -> None:
+        payload = {
+            "run_id": "test-run-1",
+            "elapsed_sec": 0.01,
+            "features": {
+                "dedup": {
+                    "summary": {"cases": 2, "error_cases": 1},
+                    "cases": [],
+                }
+            },
+        }
+
+        async def fake_run(
+            _cases_by_feature: Any,
+            _categories: Any,
+            *,
+            progress: Any,
+            **_kwargs: Any,
+        ) -> tuple[dict[str, Any], dict[str, Any]]:
+            progress(SimpleNamespace(feature="dedup", done=2, total=2, failed=1, case_id="failed"))
+            return payload, {}
+
+        with (
+            patch.object(bench_runner.bench_engine, "run_benchmark_cases", new=fake_run),
+            patch.object(bench_runner, "close_db", new=AsyncMock()),
+        ):
+            rc = bench_runner.main(self._argv())
+        self.assertEqual(rc, 0)
+
+        lines = _read_lines(self.run_dir / "progress.jsonl")
+        progress = [line for line in lines if line["type"] == "progress"]
+        self.assertEqual(len(progress), 1)
+        self.assertEqual(progress[0]["failed"], 1)
+        self.assertEqual(lines[-1]["type"], "done")
+        self.assertEqual(lines[-1]["failed"], 1)
+
+        report = json.loads((self.run_dir / "report.json").read_text(encoding="utf-8"))
+        report_errors = report["features"]["dedup"]["summary"]["error_cases"]
+        self.assertEqual(report_errors, 1)
+        meta = json.loads((self.run_dir / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["terminal"]["failed"], report_errors)
+        self.assertEqual(lines[-1]["failed"], report_errors)
 
     def test_usage_exit_when_db_is_production(self) -> None:
         rc = bench_runner.main(
