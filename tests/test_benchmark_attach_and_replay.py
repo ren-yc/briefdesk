@@ -751,6 +751,60 @@ class TestReplayIsolationAndPipeline:
         filtered = await replay._run_single_replay_case(case, ReplayDatasetFile(), worker_conn=worker_conn)
         assert filtered.actual_cards == 0 and filtered.error is None
 
+    async def test_replay_incomplete_classification_excluded_from_scores(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker_conn: aiosqlite.Connection
+    ) -> None:
+        from briefdesk.plugins.benchmark import replay
+        from briefdesk.plugins.classify import engine as classify_engine
+        from briefdesk.types import ClassifyOutcome
+
+        def message(mid: str, source: str = "bench") -> dict[str, Any]:
+            return {"msg_id": mid, "source": source, "session_id": "flow", "sender_id": mid,
+                    "timestamp": 1770000000, "content": f"校园摄影社招新报名通知 {mid}"}
+
+        # 同源同会话、不同发送者，不能被连发聚合缩短；走真实字符预算。
+        large = [{**message(str(i)), "content": f"活动通知{i}".ljust(800, "文")} for i in range(60)]
+        cases = [
+            {"id": "partial", "messages": [message("first", "weflow"), message("failed", "weflow"),
+                                           message("other-source")],
+             "expected_cards": [{"category": "活动通知", "required_msg_ids": ["first", "failed"]}]},
+            {"id": "budget", "messages": large,
+             "expected_cards": [{"category": "活动通知", "required_msg_ids": ["0", "59"]}]},
+            {"id": "filtered", "messages": [message("filtered")], "expected_excluded_msg_ids": ["filtered"]},
+            {"id": "complete", "messages": [message("ok")],
+             "expected_cards": [{"category": "活动通知", "required_msg_ids": ["ok"]}]},
+        ]
+        path = tmp_path / "replay.json"
+        path.write_text(json.dumps({"feature": "replay", "cases": cases}), encoding="utf-8")
+        classify = classify_engine.classify_batch
+        outcomes: dict[str, ClassifyOutcome] = {}
+
+        async def controlled(messages: list[Any], **kwargs: Any) -> ClassifyOutcome:
+            mid = messages[0].msg_id
+            if mid == "first":
+                result = await classify(messages[:1], **kwargs)
+                result.failed.append(1)
+            elif mid == "filtered":
+                result = ClassifyOutcome(results=[], failed=[])
+            else:
+                result = await classify(messages, **kwargs)
+            outcomes[mid] = result
+            return result
+
+        monkeypatch.setattr(classify_engine, "classify_batch", controlled)
+        monkeypatch.setattr(config, "merge_window_minutes", 0)
+        report = await replay._run_replay_worker(path, ai_provider="stub")
+        partial, budget, filtered, complete = report["cases"]
+        assert outcomes["first"].results and outcomes["first"].failed == [1]
+        assert outcomes["0"].results and 59 in outcomes["0"].failed
+        assert "回放不完整" in partial["error"] and "回放不完整" in budget["error"]
+        assert "filtered" in outcomes and filtered["error"] is None and filtered["actual_cards"] == 0
+        assert complete["error"] is None and complete["matched_cards"] == 1
+        summary = report["summary"]
+        assert summary["cases"] == 4 and summary["error_cases"] == 2
+        assert summary["expected_cards"] == summary["actual_cards"] == summary["matched_cards"] == 1
+        assert summary["burst_expected"] == 0 and summary["burst_integrity_rate"] is None
+
     @pytest.mark.parametrize("failure", ["timeout", "interrupt", "exit"])
     def test_owned_worker_is_reaped_and_temp_directory_removed(
         self, failure: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -838,6 +892,44 @@ class TestReplayIsolationAndPipeline:
                     ],
                 }
             )
+
+    @pytest.mark.parametrize("required,forbidden,excluded,reason", [
+        (["m", "m"], [], [], "重复"), (["m"], ["n", "n"], [], "重复"),
+        (["m"], [], ["n", "n"], "重复"), ([" "], [], [], "空消息"),
+        (["m"], [""], [], "空消息"), (["m"], [], [" "], "空消息"),
+        (["missing"], [], [], "本例"), (["m"], ["missing"], [], "本例"),
+        (["m"], [], ["missing"], "本例"), (["m"], [], ["m"], "交叠"),
+    ])
+    def test_replay_invalid_references_rejected_by_schema_and_dry_run(
+        self, required: list[str], forbidden: list[str], excluded: list[str], reason: str,
+        tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        case = {"id": "invalid", "messages": [{"msg_id": mid, "content": "正文"} for mid in ("m", "n")],
+                "expected_cards": [{"category": "活动通知", "required_msg_ids": required,
+                                    "forbidden_msg_ids": forbidden}], "expected_excluded_msg_ids": excluded}
+        with pytest.raises(ValidationError, match=reason):
+            ReplaySessionCase.model_validate(case)
+        path = tmp_path / "replay.json"
+        path.write_text(json.dumps({"feature": "replay", "cases": [case]}), encoding="utf-8")
+        assert bench_cli.main(["--replay", str(path), "--dry-run"]) == 1
+        assert reason in capsys.readouterr().err
+
+    def test_replay_counts_unique_members_and_one_real_leak(self) -> None:
+        from briefdesk.plugins.benchmark import replay
+
+        case = ReplaySessionCase.model_validate({
+            "id": "leak", "messages": [{"msg_id": mid, "content": "正文"} for mid in ("m", "n")],
+            "expected_cards": [{"category": "活动通知", "required_msg_ids": ["m"]}],
+            "expected_excluded_msg_ids": ["n"],
+        })
+        card = replay._ActualReplayCard("item", "活动通知", "", "", "", "", frozenset({"m", "n"}))
+        ev = replay.evaluate_replay_case(case, [card])
+        assert ev.matched_cards == 1 and ev.noise_leak_count == 1
+        assert ev.burst_expected == ev.burst_intact == 0
+        # 即使调用方在校验后修改列表，度量也只按唯一 ID 计数。
+        case.expected_cards[0].required_msg_ids.append("m")
+        case.expected_excluded_msg_ids.append("n")
+        assert replay.evaluate_replay_case(case, [card]) == ev
 
     def test_replay_isolated_subprocess_with_prod_file_and_multi_source(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

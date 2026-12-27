@@ -407,6 +407,15 @@ class AttachCase(BaseCase):
         return self
 
 
+def _unique_replay_ids(field: str, ids: list[str]) -> set[str]:
+    if any(not mid.strip() for mid in ids):
+        raise ValueError(f"{field} 不得包含空消息 ID")
+    unique = set(ids)
+    if len(unique) != len(ids):
+        raise ValueError(f"{field} 存在重复消息 ID")
+    return unique
+
+
 class ReplayExpectedCard(BaseModel):
     """顺序会话流回放的一张期望终态卡片。"""
 
@@ -419,7 +428,9 @@ class ReplayExpectedCard(BaseModel):
 
     @model_validator(mode="after")
     def _validate_disjoint_members(self) -> ReplayExpectedCard:
-        overlap = set(self.required_msg_ids) & set(self.forbidden_msg_ids)
+        required = _unique_replay_ids("required_msg_ids", self.required_msg_ids)
+        forbidden = _unique_replay_ids("forbidden_msg_ids", self.forbidden_msg_ids)
+        overlap = required & forbidden
         if overlap:
             raise ValueError(
                 f"required_msg_ids 与 forbidden_msg_ids 交叠: {sorted(overlap)}"
@@ -445,9 +456,20 @@ class ReplaySessionCase(BaseCase):
                     f"早于前一条 {prev_ts}，违反正序回放契约"
                 )
             prev_ts = msg.timestamp
+            if not msg.msg_id.strip():
+                raise ValueError(f"messages[{idx}] 的 msg_id 不能为空")
             if msg.msg_id in seen_ids:
                 raise ValueError(f"messages 存在重复 msg_id: {msg.msg_id!r}")
             seen_ids.add(msg.msg_id)
+        excluded = _unique_replay_ids("expected_excluded_msg_ids", self.expected_excluded_msg_ids)
+        if not excluded <= seen_ids:
+            raise ValueError("expected_excluded_msg_ids 引用了本例消息之外的 ID")
+        for idx, card in enumerate(self.expected_cards):
+            required = set(card.required_msg_ids)
+            if not required <= seen_ids or not seen_ids.issuperset(card.forbidden_msg_ids):
+                raise ValueError(f"expected_cards[{idx}] 引用了本例消息之外的 ID")
+            if required & excluded:
+                raise ValueError(f"expected_cards[{idx}] 的 required_msg_ids 与 expected_excluded_msg_ids 交叠")
         return self
 
 

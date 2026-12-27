@@ -2389,6 +2389,41 @@ def test_unchanged_id_can_be_reapproved_without_mapping_or_ids(
     assert _manual_payload(manual, "attach")["cases"][0]["expected"]["attach"] is True
 
 
+@pytest.mark.parametrize("required,excluded,reason", [
+    (["m", "m"], [], "重复"), (["m"], ["n", "n"], "重复"),
+    (["m"], ["missing"], "本例"), (["m"], ["m"], "交叠"),
+])
+@pytest.mark.parametrize("route", ["interactive", "batch"])
+def test_invalid_replay_truth_cannot_be_approved(
+    required: list[str], excluded: list[str], reason: str, route: str, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    cases = tmp_path / "cases"
+    cases.mkdir()
+    manual = tmp_path / "data" / "manual"
+    source: dict[str, Any] = {
+        "id": "sample", "origin": "cards", "source_kind": "real",
+        "messages": [{"msg_id": mid, "content": "活动通知"} for mid in ("m", "n")],
+    }
+    cards = [{"category": "活动通知", "required_msg_ids": required}]
+    if route == "batch":
+        source.update(expected_cards=cards, expected_excluded_msg_ids=excluded)
+    path = _write_fromweb(tmp_path, "replay", [source])
+    before = path.read_bytes()
+    args = ["--cases-dir", str(cases), "--manual-dir", str(manual), "--replay-candidates", str(path)]
+    if route == "interactive":
+        _feed_input(monkeypatch, ["e", json.dumps(cards), ",".join(excluded), ""])
+        assert main([*args, "--interactive"]) == 0
+        captured = capsys.readouterr()
+        assert "修正内容校验失败" in captured.err and "修正后完整详情" not in captured.out
+    else:
+        assert main([*args, "--approve", str(_ids_file(tmp_path, ["sample"]))]) == 1
+        captured = capsys.readouterr()
+    assert reason in captured.err
+    assert path.read_bytes() == before
+    assert not manual.exists() or not list(manual.iterdir())
+
+
 @pytest.mark.parametrize("feature", ["classify", "replay"])
 @pytest.mark.parametrize("route", ["interactive", "batch"])
 def test_filtered_review_does_not_require_unrelated_attach_candidate(

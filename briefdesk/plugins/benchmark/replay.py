@@ -162,17 +162,15 @@ def evaluate_replay_case(
     burst_expected = 0
     burst_intact = 0
     for exp in case.expected_cards:
-        if len(exp.required_msg_ids) >= 2:
+        req = set(exp.required_msg_ids)
+        if len(req) >= 2:
             burst_expected += 1
-            req = set(exp.required_msg_ids)
             if any(req.issubset(act.member_msg_ids) for act in actual_cards):
                 burst_intact += 1
     all_card_members: set[str] = set()
     for act in actual_cards:
         all_card_members.update(act.member_msg_ids)
-    noise_leaks = sum(
-        1 for mid in case.expected_excluded_msg_ids if mid in all_card_members
-    )
+    noise_leaks = len(all_card_members.intersection(case.expected_excluded_msg_ids))
     return ReplayCaseEval(
         case_id=case.id,
         expected_cards=len(case.expected_cards),
@@ -323,7 +321,8 @@ async def _run_single_replay_case(
             for m in internal_msgs
             if m.image_urls or not should_drop_text_noise(m.content)
         ]
-        for src, chunk in _split_contiguous_by_source(kept):
+        chunks = _split_contiguous_by_source(kept)
+        for src, chunk in chunks:
             client = _ReplaySourceClient(src)
             succeeded = await process_all_batches(
                 chunk,
@@ -333,6 +332,10 @@ async def _run_single_replay_case(
             )
             if not succeeded:
                 raise RuntimeError("生产管道明确返回失败，不能作为正常空卡结果")
+        # 管道有产出也可能留下待回填消息。隔离库例间清表，正常过滤不会留下未处理行。
+        for src in dict.fromkeys(src for src, _ in chunks):
+            if await core_db.get_oldest_unprocessed_by_session(src):
+                raise RuntimeError("回放不完整：仍有未处理消息，不能按终态卡片计分")
         actual_cards = await _collect_actual_cards(worker_conn)
         return evaluate_replay_case(case, actual_cards)
     finally:
