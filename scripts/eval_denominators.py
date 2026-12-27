@@ -26,6 +26,7 @@ import json
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -282,11 +283,45 @@ def load_audit_digests(
     return digests, legacy_rows, corrupted_rows
 
 
-def _attach_lineage_key(case: Mapping[str, Any], case_id: str) -> tuple[str, str, str]:
-    """换头不改变附着候选消息；不把继承的其他消息血缘误判为重复核定。"""
-    raw = case.get("_raw_case")
-    candidate = (raw if isinstance(raw, Mapping) else case)["candidate"]
-    return case_id, candidate.get("source", "bench"), candidate["msg_id"]
+def _attach_lineage_exclusions(
+    verified: dict[str, tuple[Mapping[str, Any], dict[str, Any]]],
+) -> tuple[set[str], set[str]]:
+    """只在最终摘要已核验的目标间找冲突，不让扫描次序或父列表次序决定去留。"""
+    superseded: set[str] = set()
+    conflicts: set[str] = set()
+    claims: dict[str, set[str]] = {}
+    children: dict[tuple[str, str, str], set[str]] = {}
+    messages = {
+        cid: (case["candidate"].get("source", "bench"), case["candidate"]["msg_id"])
+        for cid, (case, _) in verified.items()
+    }
+    for cid, (case, row) in verified.items():
+        parents = set(case.get("parent_case_ids", [])) - {cid}
+        originals = row.get("original_ids")
+        original = originals.get(cid) if isinstance(originals, dict) else None
+        if isinstance(original, str) and original in parents:
+            claims.setdefault(original, set()).add(cid)
+        else:
+            original = None
+        actions = row.get("actions")
+        action = actions.get(cid) if isinstance(actions, dict) else None
+        if original is None and action == "approve":
+            continue
+        # 映射本身不在最终摘要中，不能据此跳过其他父项。换头保留候选消息，
+        # 因而只与同消息的父项或兄弟目标冲突，继承的其他消息血缘不受影响。
+        for parent in parents:
+            children.setdefault((parent, *messages[cid]), set()).add(cid)
+            if messages.get(parent) != messages[cid]:
+                continue
+            if len(parents) == 1 and original is None and action == "edit_approve":
+                # 兼容旧工具漏记映射后重复批准的唯一父记录。
+                superseded.add(parent)
+            else:
+                conflicts.update((cid, parent))
+    for targets in chain(claims.values(), children.values()):
+        if len(targets) > 1:
+            conflicts.update(targets)
+    return superseded - conflicts, conflicts
 
 
 def acceptance_denominator_detailed(
@@ -302,12 +337,13 @@ def acceptance_denominator_detailed(
         "unaudited_manual": 0,
         "audit_digest_mismatch": 0,
         "superseded_parents": 0,
+        "lineage_conflicts": 0,
         "legacy_audit_rows": 0,
         "corrupted_audit_rows": 0,
     }
     audited: dict[tuple[str, str], set[str]] = {}
     latest_rows: dict[tuple[str, str, str], dict[str, Any]] = {}
-    superseded: set[tuple[str, str, str]] = set()
+    verified_attach: dict[str, tuple[Mapping[str, Any], dict[str, Any]]] = {}
     if verify_audit:
         paths_to_read: list[Path] = list(audit_paths or [])
         if not paths_to_read:
@@ -346,25 +382,18 @@ def acceptance_denominator_detailed(
             if actual_digest not in expected_digests:
                 stats["audit_digest_mismatch"] += 1
                 continue
-            # 旧工具可能已把换头前的源再次批准。只有通过最终摘要校验的编辑目标
-            # 能排除同一候选消息的父记录；映射损坏时不从父列表猜选一个原始 ID。
-            row = latest_rows[feature, cid, actual_digest]
-            actions = row.get("actions")
-            if feature == "attach" and isinstance(actions, dict) and actions.get(cid) == "edit_approve":
-                parents = payload.get("parent_case_ids", [])
-                originals = row.get("original_ids")
-                original = originals.get(cid) if isinstance(originals, dict) else None
-                if isinstance(original, str) and original != cid and original in parents:
-                    parents = [original]
-                superseded.update(_attach_lineage_key(case, parent) for parent in parents if parent != cid)
+            if feature == "attach":
+                verified_attach[cid] = payload, latest_rows[feature, cid, actual_digest]
         kept.append(case)
-    if superseded:
-        filtered = [
+    superseded, conflicts = _attach_lineage_exclusions(verified_attach)
+    excluded = superseded | conflicts
+    if excluded:
+        kept = [
             case for case in kept
-            if case.get("feature") != "attach" or _attach_lineage_key(case, case["id"]) not in superseded
+            if case.get("feature") != "attach" or case["id"] not in excluded
         ]
-        stats["superseded_parents"] = len(kept) - len(filtered)
-        kept = filtered
+        stats["superseded_parents"] = len(superseded)
+        stats["lineage_conflicts"] = len(conflicts)
     return kept, stats
 
 
@@ -820,6 +849,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         if acc_stats["superseded_parents"]:
             print(f"警告：剔除 {acc_stats['superseded_parents']} 条与已核定附着目标重复的父用例")
+        if acc_stats["lineage_conflicts"]:
+            print(f"警告：隔离 {acc_stats['lineage_conflicts']} 条同源多目标或父血缘冲突的附着用例，请人工核对")
         if acc_stats["corrupted_audit_rows"]:
             print(
                 f"警告：annotations.log 存在 {acc_stats['corrupted_audit_rows']} 行损坏记录，"

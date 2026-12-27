@@ -1045,8 +1045,10 @@ def _declared_categories(meta: dict[str, Any] | None) -> list[Any] | None:
 
 def _load_source_reviews(
     manual_dir: Path,
-    candidates: dict[str, tuple[str, dict[str, Any]]] | None = None,
-    ambiguous: dict[str, list[str]] | None = None,
+    candidates: dict[str, tuple[str, dict[str, Any]]],
+    ambiguous: dict[str, list[str]],
+    *,
+    review_features: set[str],
 ) -> dict[tuple[str, str], tuple[str, str, str]]:
     """只采信有效最新规范审计，返回源 ID 到最终 ID、源摘要与最终摘要。"""
     from briefdesk.plugins.benchmark.schema import canonical_case_digest
@@ -1059,6 +1061,11 @@ def _load_source_reviews(
     _, _legacy, corrupted = load_audit_digests([path], latest_rows=latest)
     if corrupted:
         raise SafetyError("人工审计日志损坏，请检查最终 ID 集合与内容摘要是否一致，修复后重审")
+    # 整份日志仍需校验；只有本轮涉及的功能能用当前候选快照证明归属。
+    visible: dict[tuple[str, str], set[str]] = {}
+    for cid, (feature, case) in candidates.items():
+        if feature in review_features:
+            visible.setdefault((feature, case_content_digest(case)), set()).add(cid)
     result: dict[tuple[str, str], tuple[str, str, str]] = {}
     existing: dict[str, dict[str, dict[str, Any]]] = {}
     active_claims: dict[tuple[str, str], tuple[str, bool]] = {}
@@ -1077,28 +1084,42 @@ def _load_source_reviews(
             existing[feature] = {case["id"]: case for case in read_manual_cases(manual_dir, feature)}
         current = existing[feature].get(fid)
         parents = current.get("parent_case_ids", []) if current is not None else []
+        actions = row.get("actions")
+        action = actions.get(fid) if isinstance(actions, dict) else None
         if fid in originals:
             original = originals[fid]
             if not _valid_case_id(original) or original == fid:
                 raise SafetyError("最新人工审计的原始 ID 非法或指向自身，不能确认最终目标归属")
             if current is not None and original not in parents:
                 raise SafetyError("最新人工审计的原始 ID 与已核定父血缘不一致")
+            if action == "approve":
+                raise SafetyError("最新人工审计的原始 ID 映射与未编辑审批矛盾")
         else:
-            # 父血缘可能由候选继承。编辑后若有父记录，只有唯一同 ID 候选的
-            # 原始摘要仍吻合，才能证明没有改派生；不能把某个父 ID 猜作源。
-            actions = row.get("actions")
-            action = actions.get(fid) if isinstance(actions, dict) else None
-            if parents and action != "approve":
-                candidate = candidates.get(fid) if candidates else None
-                if (
-                    not candidate
-                    or (ambiguous and fid in ambiguous)
-                    or candidate[0] != feature
-                    or candidate[1].get("id") != fid
-                    or case_content_digest(candidate[1]) != source_digest
-                ):
-                    raise SafetyError("最新人工审计缺少原始 ID 映射，无法确认带父血缘的编辑目标归属")
             original = fid
+        if feature in review_features and current is not None and parents and action != "approve":
+            candidate = candidates.get(original)
+            matches = visible.get((feature, source_digest), set())
+            # 父列表保留了继承血缘，顺序不证明来源。多父或省略映射时，
+            # 必须由唯一的原候选摘要作证；单父也不得覆盖指向其他候选的摘要。
+            stale_single = not matches and original != fid and set(parents) == {original}
+            if (
+                not candidate or original in ambiguous or candidate[0] != feature
+                or candidate[1].get("id") != original
+                or candidate[1].get("feature", feature) != feature
+                or _source_kind_of(candidate[1]) != "real"
+                or (matches != {original} and not stale_single)
+            ):
+                raise SafetyError("最新人工审计的原始 ID 与源摘要无法唯一确认带父血缘的编辑目标归属")
+            # 单父的源内容允许更新，但换头不能改变附着候选消息的身份。
+            if feature == "attach":
+                message = candidate[1].get("candidate")
+                final_message = current["candidate"]
+                if (
+                    not isinstance(message, dict)
+                    or message.get("source", "bench") != final_message.get("source", "bench")
+                    or message.get("msg_id") != final_message["msg_id"]
+                ):
+                    raise SafetyError("最新人工审计的原始 ID 与最终附着候选消息不一致")
         active = current is not None and canonical_case_digest(feature, current) == digest
         key = (feature, original)
         previous_claim = active_claims.get(key)
@@ -1756,7 +1777,10 @@ def _approve_entries(
             for feat in ("classify", "replay")
             if feat in features
         }
-        source_reviews = _load_source_reviews(manual_dir, candidates, ambiguous)
+        source_reviews = _load_source_reviews(
+            manual_dir, candidates, ambiguous,
+            review_features=set(features) | {record["feature"] for record in rejection_records},
+        )
     except SafetyError as e:
         print(f"错误：{e}", file=sys.stderr)
         return 2
@@ -2310,7 +2334,9 @@ def _run_interactive(
             if feature in candidate_features
         }
         previous_rejections = load_rejections(manual_dir)
-        source_reviews = _load_source_reviews(manual_dir, candidates, ambiguous)
+        source_reviews = _load_source_reviews(
+            manual_dir, candidates, ambiguous, review_features=candidate_features,
+        )
     except SafetyError as e:
         print(f"错误：{e}", file=sys.stderr)
         return 2

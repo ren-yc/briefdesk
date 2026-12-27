@@ -879,12 +879,31 @@ class TestReviewReapprovalAndCompleteness:
         return cases, manual, source, edited
 
     @staticmethod
+    def approved_inherited_head(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> tuple[Path, Path, dict[str, Any], dict[str, Any]]:
+        cases, manual = TestManualReviewBoundaryRepairs.setup(tmp_path, monkeypatch)
+        source = TestTrainingExportBoundaryRepairs.case("attach", parent_case_ids=["earlier"])
+        source["candidate_pool"] = [{**source["head"], "msg_id": "corrected-head"}]
+        TestTrainingExportBoundaryRepairs.write_cases(cases, "attach.candidates.json", "attach", [source])
+        answers = iter(["e", "0", "y", "", "", "", "", "y"])
+        monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+        assert manual_tool.main(["--cases-dir", str(cases), "--manual-dir", str(manual), "--interactive"]) == 0
+        target = json.loads((manual / "attach.json").read_bytes())["cases"][0]
+        assert target["id"] == bench_store.stable_case_id("attach", ["corrected-head", "query"])
+        assert target["parent_case_ids"] == ["earlier", source["id"]]
+        row = json.loads((manual / "annotations.log").read_bytes())
+        assert row["original_ids"] == {target["id"]: source["id"]}
+        assert row["source_digests"] == {target["id"]: manual_tool.case_content_digest(source)}
+        return cases, manual, source, target
+
+    @staticmethod
     def snapshot(directory: Path) -> dict[str, bytes]:
-        return {path.name: path.read_bytes() for path in directory.iterdir() if path.is_file()}
+        return {str(path.relative_to(directory)): path.read_bytes() for path in directory.rglob("*") if path.is_file()}
 
     @pytest.mark.parametrize("route", ["interactive-y", "interactive-edit", "batch"])
     def test_reapproval_cannot_create_second_audited_final_id(
-        self, route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     ) -> None:
         import copy
 
@@ -902,9 +921,14 @@ class TestReviewReapprovalAndCompleteness:
                 third = copy.deepcopy(source)
                 third["head"]["msg_id"] = "third-head"
                 third["id"] = bench_store.stable_case_id("attach", ["third-head", "query"])
+                third["parent_case_ids"] = [source["id"]]
                 monkeypatch.setattr(manual_tool, "_prompt_edit_case", lambda *_args: third)
             result = manual_tool.main(["--cases-dir", str(cases), "--manual-dir", str(manual), "--interactive"])
         assert result == 1 and self.snapshot(manual) == before
+        error = capsys.readouterr().err
+        assert "不支持自动迁移" in error and edited["id"] in error
+        if route == "interactive-edit":
+            assert third["id"] in error
         cases_read, _, _ = eval_denom.collect_cases([manual])
         accepted, stats = eval_denom.acceptance_denominator_detailed(cases_read, verify_audit=True)
         assert [case["id"] for case in accepted] == [edited["id"]]
@@ -949,7 +973,7 @@ class TestReviewReapprovalAndCompleteness:
         assert self.snapshot(manual) == before
 
     def test_multiple_active_final_claims_for_one_source_are_not_automatically_chosen(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     ) -> None:
         import copy
 
@@ -974,12 +998,21 @@ class TestReviewReapprovalAndCompleteness:
         before = self.snapshot(manual)
         assert manual_tool._approve_entries([(source["id"], None)], candidates={source["id"]: ("attach", source)}, sources={}, ambiguous={}, cases_dir=cases, manual_dir=manual, dry_run=False, edited_cases={source["id"]: edited}) == 2
         assert self.snapshot(manual) == before
+        assert "同一源存在多份有效最终核定记录" in capsys.readouterr().err
+        collected, _, _ = eval_denom.collect_cases([manual])
+        assert {case["id"] for case in collected} == {edited["id"], other["id"]}
+        accepted, stats = eval_denom.acceptance_denominator_detailed(collected, verify_audit=True)
+        assert accepted == [] and stats["lineage_conflicts"] == 2
+        assert stats["audit_digest_mismatch"] == stats["unaudited_manual"] == 0
+        assert eval_denom.main(["--cases-dir", str(manual), "--acceptance-only"]) == 2
+        assert "隔离 2 条" in capsys.readouterr().out
 
     @pytest.mark.parametrize("condition", ["valid", "tampered", "other-owner", "rollback", "bad-lineage"])
     def test_same_final_update_requires_matching_audit_unique_owner_and_atomic_write(
-        self, condition: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, condition: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     ) -> None:
         cases, manual, source, edited = self.approved_changed_head(tmp_path, monkeypatch)
+        candidates = {source["id"]: ("attach", source)}
         source["note"] = "新候选备注"
         edited["note"] = "重新核定备注"
         if condition == "tampered":
@@ -987,7 +1020,9 @@ class TestReviewReapprovalAndCompleteness:
             payload["cases"][0]["note"] = "未审计手改"
             (manual / "attach.json").write_text(json.dumps(payload), encoding="utf-8")
         if condition == "other-owner":
-            source["id"] = "another-origin"
+            source = {**source, "id": "another-origin"}
+            candidates[source["id"]] = ("attach", source)
+            edited["parent_case_ids"] = [source["id"]]
         if condition == "bad-lineage":
             audit = json.loads((manual / "annotations.log").read_text(encoding="utf-8"))
             audit["source_digests"] = {}
@@ -1004,7 +1039,7 @@ class TestReviewReapprovalAndCompleteness:
 
             monkeypatch.setattr(manual_tool.os, "replace", fail_once)
         before = self.snapshot(manual)
-        result = manual_tool._approve_entries([(source["id"], None)], candidates={source["id"]: ("attach", source)}, sources={}, ambiguous={}, cases_dir=cases, manual_dir=manual, dry_run=False, edited_cases={source["id"]: edited})
+        result = manual_tool._approve_entries([(source["id"], None)], candidates=candidates, sources={}, ambiguous={}, cases_dir=cases, manual_dir=manual, dry_run=False, edited_cases={source["id"]: edited})
         if condition == "valid":
             assert result == 0
             cases_read, _, _ = eval_denom.collect_cases([manual])
@@ -1014,6 +1049,8 @@ class TestReviewReapprovalAndCompleteness:
         else:
             assert result == (2 if condition in ("rollback", "bad-lineage") else 1)
             assert self.snapshot(manual) == before
+            if condition == "other-owner":
+                assert "最终核定目标由其它源占有" in capsys.readouterr().err
 
     @pytest.mark.parametrize("limited", [False, True])
     def test_interactive_categories_only_consider_actual_review_queue(

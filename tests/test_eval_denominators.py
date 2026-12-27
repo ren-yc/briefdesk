@@ -171,6 +171,46 @@ def test_verified_changed_head_excludes_reapproved_parent_despite_damaged_mappin
     assert [c["id"] for c in acceptance_denominator(cases, verify_audit=True)] == [cid]
 
 
+@pytest.mark.parametrize("changed,minimal", [(False, False), (True, False), (True, True)])
+def test_multi_parent_conflict_quarantines_both_verified_targets(
+    changed: bool, minimal: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts.mark_benchmark_manual import build_manual_case, case_content_digest
+    from tests.test_judge_evidence_and_training_v2 import (
+        TestReviewReapprovalAndCompleteness,
+    )
+
+    _, manual, source, target = TestReviewReapprovalAndCompleteness.approved_inherited_head(tmp_path, monkeypatch)
+    log = manual / "annotations.log"
+    row = json.loads(log.read_bytes())
+    row["original_ids"][target["id"]] = "earlier"
+    if minimal:
+        row = {key: row[key] for key in ("digest_version", "case_features", "content_digests")}
+    if changed:
+        source["note"] = "重新导出后再次核定"
+    # 旧工具已再次批准源；继承来的父项是另一条候选消息，不应被隔离。
+    inherited = {
+        **source, "id": "earlier", "parent_case_ids": [],
+        "candidate": {**source["candidate"], "msg_id": "different-query"},
+    }
+    parents = [build_manual_case("attach", case) for case in (source, inherited)]
+    second = {
+        "digest_version": 2, "features": ["attach"], "ids": [c["id"] for c in parents],
+        "content_digests": {c["id"]: canonical_case_digest("attach", c) for c in parents},
+        "source_digests": {c["id"]: case_content_digest(c) for c in (source, inherited)},
+        "actions": {c["id"]: "approve" for c in parents},
+    }
+    log.write_text(json.dumps(row) + "\n" + json.dumps(second), encoding="utf-8")
+    _write_dataset(manual / "attach.json", "attach", [*parents, target])
+    cases, _, _ = collect_cases([manual])
+    assert len(cases) == 3
+    for ordered in (cases, cases[::-1]):
+        kept, stats = acceptance_denominator_detailed(ordered, verify_audit=True)
+        assert [case["id"] for case in kept] == ["earlier"]
+        assert stats["lineage_conflicts"] == 2
+        assert stats["superseded_parents"] == stats["audit_digest_mismatch"] == stats["unaudited_manual"] == 0
+
+
 def test_edited_attach_preserves_inherited_parent_with_different_candidate(tmp_path: Path) -> None:
     parent: dict[str, object] = {
         "id": "earlier", "origin": "manual", "source_kind": "real",

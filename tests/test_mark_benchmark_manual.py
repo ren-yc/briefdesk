@@ -2249,6 +2249,90 @@ def test_changed_head_requires_original_mapping_before_reapproval(
     assert [case["id"] for case in acceptance_denominator(collected, verify_audit=True)] == [edited["id"]]
 
 
+@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize("route", ["interactive", "batch"])
+def test_inherited_parent_cannot_replace_audited_source(
+    changed: bool, route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from tests.test_judge_evidence_and_training_v2 import (
+        TestReviewReapprovalAndCompleteness as Reviews,
+    )
+
+    cases, manual, source, target = Reviews.approved_inherited_head(tmp_path, monkeypatch)
+    log = manual / "annotations.log"
+    row = json.loads(log.read_bytes())
+    row["original_ids"][target["id"]] = "earlier"
+    log.write_text(json.dumps(row), encoding="utf-8")
+    if changed:
+        source["note"] = "候选内容已变"
+    # 错填的父项即使也可见、消息相同，仍然不是当时核对的源候选。
+    inherited = {**source, "id": "earlier", "parent_case_ids": []}
+    (cases / "attach.candidates.json").write_text(
+        json.dumps({"feature": "attach", "cases": [source, inherited]}), encoding="utf-8",
+    )
+    if route == "batch":
+        _write_fromweb(cases, "dedup", [_dedup_case("unrelated")])
+        args = _approve_argv(cases, manual, _ids_file(tmp_path, ["unrelated", source["id"]]))
+    else:
+        monkeypatch.setattr("builtins.input", lambda *_: pytest.fail("来源矛盾必须在展示前拒绝"))
+        args = ["--cases-dir", str(cases), "--manual-dir", str(manual), "--interactive"]
+    before = Reviews.snapshot(manual)
+    assert main(args) == 2
+    assert "源摘要" in capsys.readouterr().err
+    assert Reviews.snapshot(manual) == before
+    collected, _, _ = collect_cases([manual])
+    assert [case["id"] for case in acceptance_denominator(collected, verify_audit=True)] == [target["id"]]
+
+
+@pytest.mark.parametrize("evidence", ["changed", "ambiguous", "contradictory"])
+def test_batch_checks_all_reviewed_targets_in_selected_feature(
+    evidence: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from tests.test_judge_evidence_and_training_v2 import (
+        TestReviewReapprovalAndCompleteness as Reviews,
+    )
+
+    setup = Reviews.approved_changed_head if evidence == "contradictory" else Reviews.approved_inherited_head
+    cases, manual, source, target = setup(tmp_path, monkeypatch)
+    other = {**source, "id": "independent", "parent_case_ids": []}
+    if evidence == "changed":
+        source["note"] = "多父目标已无匹配的源摘要"
+    elif evidence == "ambiguous":
+        _write_fromweb(cases, "attach", [source])
+    else:
+        log = manual / "annotations.log"
+        row = json.loads(log.read_bytes())
+        row["source_digests"][target["id"]] = case_content_digest(other)
+        log.write_text(json.dumps(row), encoding="utf-8")
+    (cases / "attach.candidates.json").write_text(
+        json.dumps({"feature": "attach", "cases": [source, other]}), encoding="utf-8",
+    )
+    before = Reviews.snapshot(manual)
+    assert main(_approve_argv(cases, manual, _ids_file(tmp_path, [other["id"]]))) == 2
+    assert "源摘要" in capsys.readouterr().err
+    assert Reviews.snapshot(manual) == before
+
+
+def test_unique_source_digest_allows_same_target_with_inherited_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_judge_evidence_and_training_v2 import (
+        TestReviewReapprovalAndCompleteness,
+    )
+
+    cases, manual, source, target = TestReviewReapprovalAndCompleteness.approved_inherited_head(tmp_path, monkeypatch)
+    args = ["--cases-dir", str(cases), "--manual-dir", str(manual), "--interactive"]
+    monkeypatch.setattr("builtins.input", lambda *_: pytest.fail("来源未变应跳过"))
+    assert main(args) == 0
+    _feed_input(monkeypatch, ["e", "", "n", "", "", "", "", "y"])
+    assert main([*args, "--include-approved"]) == 0
+    saved, = _manual_payload(manual, "attach")["cases"]
+    assert saved["id"] == target["id"] and saved["expected"]["attach"] is False
+    first, second = (manual / "annotations.log").read_bytes().splitlines()
+    assert json.loads(first)["original_ids"] == json.loads(second)["original_ids"] == {target["id"]: source["id"]}
+
+
 @pytest.mark.parametrize("bad_id", ["", " \t", " leading", "trailing "])
 @pytest.mark.parametrize("route", ["interactive", "batch", "original", "final"])
 def test_approval_refuses_untrimmed_ids(
@@ -2303,6 +2387,57 @@ def test_unchanged_id_can_be_reapproved_without_mapping_or_ids(
     assert main([*args, "--include-approved"]) == 0
     assert len(log.read_text(encoding="utf-8").splitlines()) == 2
     assert _manual_payload(manual, "attach")["cases"][0]["expected"]["attach"] is True
+
+
+@pytest.mark.parametrize("feature", ["classify", "replay"])
+@pytest.mark.parametrize("route", ["interactive", "batch"])
+def test_filtered_review_does_not_require_unrelated_attach_candidate(
+    feature: str, route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_judge_evidence_and_training_v2 import (
+        TestTrainingExportBoundaryRepairs,
+    )
+
+    cases = tmp_path / "cases"
+    manual = tmp_path / "data" / "manual"
+    source = TestTrainingExportBoundaryRepairs.case("attach", id="unchanged", parent_case_ids=["earlier"])
+    _write_fromweb(cases, "attach", [source])
+    base = ["--cases-dir", str(cases), "--manual-dir", str(manual)]
+    _feed_input(monkeypatch, ["e", "y", "", "", "", "", "y"])
+    assert main([*base, "--interactive"]) == 0
+    log = manual / "annotations.log"
+    old_log = log.read_bytes()
+    row = json.loads(old_log)
+    assert row["actions"] == {"unchanged": "edit_approve"} and "original_ids" not in row
+    old_attach = (manual / "attach.json").read_bytes()
+
+    other = TestTrainingExportBoundaryRepairs.case("classify", id="independent")
+    if feature == "replay":
+        del other["expected"]
+        other["expected_cards"] = []
+        path = _write_fromweb(tmp_path, "replay", [other])
+        args = [*base, "--replay-candidates", str(path)]
+    else:
+        _write_fromweb(cases, "classify", [other])
+        args = [*base, "--feature", "classify"]
+    if route == "interactive":
+        _feed_input(monkeypatch, ["y"])
+        args.append("--interactive")
+    else:
+        args.extend(["--approve", str(_ids_file(tmp_path, [other["id"]]))])
+    assert main(args) == 0
+    assert (manual / "attach.json").read_bytes() == old_attach
+    assert log.read_bytes().startswith(old_log)
+    assert [case["id"] for case in _manual_payload(manual, feature)["cases"]] == [other["id"]]
+    collected, _, _ = collect_cases([manual])
+    assert {c["id"] for c in acceptance_denominator(collected, verify_audit=True)} == {"unchanged", "independent"}
+
+    # 筛选不豁免整份日志的结构校验。
+    row["source_digests"] = {}
+    log.write_bytes(json.dumps(row).encode() + b"\n" + log.read_bytes()[len(old_log):])
+    before = {p: p.read_bytes() for p in manual.iterdir()}
+    assert main(args) == 2
+    assert {p: p.read_bytes() for p in manual.iterdir()} == before
 
 
 @pytest.mark.parametrize("overrides", [
