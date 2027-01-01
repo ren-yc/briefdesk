@@ -192,7 +192,7 @@ class _StubProvider(AIProvider):
                 "include": True,
                 "category": cats[0]["name"],
                 "quote": quote,
-                "key": [quote[:6]] if quote else ["测试"],
+                "key": [quote[:6]] if quote else [],
                 "time": False,
             }
             for idx, quote in parsed_items
@@ -209,17 +209,17 @@ class _StubProvider(AIProvider):
         return "stub"
 
 
-# 优先匹配完整时间锚，避免发送者名中的「: 」截断前缀。无锚时取首个分隔符，
+# 优先匹配完整时间锚，避免发送者名中的「: 」截断前缀。
 # 不能仅凭「]: 」推断时间锚，否则会吃掉正文里的「[公告]: 」等内容。
 _CLASSIFY_LINE_RE = re.compile(
-    r"(\d+): (?:.+? \[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\]|.+?): (.*)"
+    r"(\d+): (?:.+? (?P<anchor>\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\])|.+?): (?P<content>.*)"
 )
 
 
 def _parse_classify_items(user: str) -> list[tuple[int, str]]:
     """解析分类批 user 消息里的 (index, 原文摘录) 列表。
 
-    保留跨群重排后的原始行号，提取原句前部作为 quote 以通过生产分类引擎的接地校验。
+    保留跨群重排后的原始行号，仅在正文边界明确时提取原句前部作为 quote。
     """
     # 有群头或行号时绝不退回数组计数，避免把正文中的方括号误当成历史数据段。
     if not re.search(r"(?m)^[ \t]*(?:群 )?\d+:", user):
@@ -237,7 +237,13 @@ def _parse_classify_items(user: str) -> list[tuple[int, str]]:
         m = _CLASSIFY_LINE_RE.fullmatch(line)
         if not m:
             raise RuntimeError(f"AI 替身分类失败：无法识别第 {line_no} 行")
-        items.append((int(m.group(1)), m.group(2).strip()[:24]))
+        quote = m.group("content")
+        # 无时间锚且分隔符不唯一时，无法区分昵称与正文中的冒号；保留 index，
+        # 留空摘录，避免昵称尾部触发生产引文漂移重试。回归：
+        # test_stub_omits_ambiguous_untimed_quote_and_key。
+        if m.group("anchor") is None and ": " in quote:
+            quote = ""
+        items.append((int(m.group(1)), quote.strip()[:24]))
     return items
 
 

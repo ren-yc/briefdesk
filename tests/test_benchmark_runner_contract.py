@@ -421,9 +421,52 @@ def test_stub_parses_production_classify_rows(timestamps: tuple[int, int, int]) 
     prompt, dropped = _build_user_message_ex(_group_messages(messages))
     assert not dropped
     # 按会话分组会改变行序，不能用行的位置重编号。
+    # 无时间锚时，正文中的分隔符也可能来自昵称，不能猜测边界后摘录。
     assert bench_runner._parse_classify_items(prompt) == [
-        (0, bodies[0]), (2, bodies[2]), (1, bodies[1][:24]),
+        (0, bodies[0]),
+        (2, bodies[2] if timestamps[2] else ""),
+        (1, bodies[1][:24] if timestamps[1] else ""),
     ]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "校园摄影社招新报名通知",
+        "迎新晚会安排: 报名后请到礼堂签到",
+        "[公告]: 图书馆开放时间调整为上午九点至下午五点，请提前预约",
+    ],
+    ids=["plain", "body-separator", "bracketed-body-separator"],
+)
+async def test_stub_omits_ambiguous_untimed_quote_and_key(body: str) -> None:
+    from briefdesk.plugins.benchmark.schema import MessageIn
+    from briefdesk.plugins.classify.engine import (
+        _build_user_message_ex,
+        _group_messages,
+    )
+
+    messages = [
+        MessageIn(msg_id="first", session_id="甲", content="校园活动报名通知").to_internal(),
+        MessageIn(
+            msg_id="target", session_id="乙", content=body,
+            sender_name="值班: " + "Z" * 30,
+        ).to_internal(),
+        MessageIn(msg_id="last", session_id="甲", content="食堂开放时间调整").to_internal(),
+    ]
+    prompt, dropped = _build_user_message_ex(_group_messages(messages))
+    assert not dropped
+    assert bench_runner._parse_classify_items(prompt) == [
+        (0, "校园活动报名通知"), (2, "食堂开放时间调整"), (1, ""),
+    ]
+    with patch(
+        "briefdesk.db.get_enabled_categories",
+        new=AsyncMock(return_value=[{"name": "活动通知"}]),
+    ):
+        payload = await bench_runner._StubProvider()._classify_payload(prompt)
+    assert [item["index"] for item in payload["data"]] == [0, 2, 1]
+    target = payload["data"][2]
+    assert target["include"] is True and target["category"] == "活动通知"
+    assert target["quote"] == "" and target["key"] == []
 
 
 @pytest.mark.parametrize("bad_row", ["无法识别的消息行", "7: 缺少正文分隔符 [0]"])

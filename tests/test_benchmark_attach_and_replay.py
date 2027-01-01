@@ -607,13 +607,33 @@ class TestReplayIsolationAndPipeline:
                 ("timed", [timed]), ("untimed", [untimed]), ("mixed", [untimed, timed]),
             )
         ]
+        separator_bodies = (
+            "校园摄影社招新报名通知",
+            "迎新晚会安排: 报名后请到礼堂签到",
+            "[公告]: 图书馆开放时间调整为上午九点至下午五点，请提前预约",
+        )
+        for i, body in enumerate(separator_bodies):
+            cases.append({
+                "id": f"untimed-name-separator-{i}",
+                "messages": [{
+                    **untimed, "sender_name": "值班: " + "Z" * 30, "content": body,
+                }],
+                "expected_cards": [{
+                    "category": "活动通知", "required_msg_ids": ["photo"],
+                    "keywords": [body],
+                }],
+            })
         ds = tmp_path / "replay.json"
         ds.write_text(json.dumps({"feature": "replay", "cases": cases}), encoding="utf-8")
         result = replay.run_replay_dataset_isolated(ds, ai_provider="stub")
         assert [
             (c["case_id"], c["actual_cards"], c["matched_cards"], c["error"])
             for c in result["cases"]
-        ] == [("timed", 1, 1, None), ("untimed", 1, 1, None), ("mixed", 2, 2, None)]
+        ] == [
+            ("timed", 1, 1, None), ("untimed", 1, 1, None), ("mixed", 2, 2, None),
+            *((f"untimed-name-separator-{i}", 1, 1, None) for i in range(3)),
+        ]
+        assert result["summary"]["error_cases"] == 0
 
     @pytest.mark.usefixtures("replay_process")
     async def test_live_singleton_is_untouched_and_worker_direct_call_is_rejected(
