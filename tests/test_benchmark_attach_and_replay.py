@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import AsyncIterator
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 from unittest.mock import patch
 
@@ -518,6 +518,52 @@ class TestAttachFailureLayersAndReport:
         html = html_report.build_html_report(legacy)
         assert "附着判定" not in html
         assert all(html_report._FEATURE_TITLES[feature] in html for feature in legacy["features"])
+
+
+def _assert_replay_env_paths(env: dict[str, str]) -> None:
+    root = Path(env["BRIEFDESK_REPLAY_ROOT"]).resolve(strict=True)
+    for key, name in (
+        ("BRIEFDESK_DATA_DIR", "data"),
+        ("BRIEFDESK_CACHE_DIR", "cache"),
+        ("BRIEFDESK_SETTINGS_FILE", "settings.env"),
+    ):
+        assert Path(env[key]).resolve(strict=True) == root / name
+
+
+@pytest.mark.parametrize(
+    ("parent", "contained"),
+    [
+        ("C:/Users/REPLAY~1/AppData/Local/Temp/bench-replay", True),
+        ("c:/users/replayrunner/appdata/local/temp/BENCH-REPLAY", True),
+        ("C:/Users/ReplayRunner/AppData/Local/Temp/bench-replay-other", False),
+    ],
+    ids=["short-alias", "case-alias", "sibling-prefix"],
+)
+def test_replay_env_paths_resolve_windows_aliases(
+    parent: str, contained: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = PureWindowsPath("C:/Users/ReplayRunner/AppData/Local/Temp/bench-replay")
+    env = {"BRIEFDESK_REPLAY_ROOT": str(root)}
+    resolved = {Path(str(root)): root}
+    canonical_parent = PureWindowsPath(str(root).lower()) if contained else root.with_name("bench-replay-other")
+    for key, name in (
+        ("BRIEFDESK_DATA_DIR", "data"),
+        ("BRIEFDESK_CACHE_DIR", "cache"),
+        ("BRIEFDESK_SETTINGS_FILE", "settings.env"),
+    ):
+        env[key] = str(PureWindowsPath(parent) / name)
+        resolved[Path(env[key])] = canonical_parent / name
+
+    # 模拟系统解析短名的结果，在任何平台都不依赖真实的 Windows 短名设置。
+    def resolve_alias(path: Path, strict: bool = False) -> PureWindowsPath:
+        return resolved[path]
+
+    monkeypatch.setattr(Path, "resolve", resolve_alias)
+    if contained:
+        _assert_replay_env_paths(env)
+    else:
+        with pytest.raises(AssertionError):
+            _assert_replay_env_paths(env)
 
 
 def _authorize_replay_worker(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1395,6 +1441,8 @@ class TestReplayIsolationAndPipeline:
 
         def capture_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
             captured_env.update(kwargs["env"])
+            # 临时目录仍存在时解析短名；回放返回后目录已被清理，无法再可靠解析。
+            _assert_replay_env_paths(captured_env)
             return real_run(cmd, **kwargs)
 
         monkeypatch.setattr(replay_mod.subprocess, "run", capture_run)
@@ -1406,10 +1454,6 @@ class TestReplayIsolationAndPipeline:
         assert captured_env["AI_API_BASE"] == "http://127.0.0.1:11434/v1"
         assert captured_env["AI_PSEUDONYMIZE_NAMES"] == "off"
         assert "DB_PATH" not in captured_env
-        assert captured_env["BRIEFDESK_CACHE_DIR"].startswith(captured_env["BRIEFDESK_REPLAY_ROOT"])
-        assert captured_env["BRIEFDESK_SETTINGS_FILE"].startswith(
-            captured_env["BRIEFDESK_REPLAY_ROOT"]
-        )
         assert "BRIEFDESK_BENCH_AI_PROFILE" in captured_env
         (report_path,) = out.glob("replay-*.json")
         raw = report_path.read_text(encoding="utf-8")
