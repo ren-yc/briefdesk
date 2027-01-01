@@ -394,11 +394,16 @@ class RunnerSpawnTest(unittest.TestCase):
 
 
 @pytest.mark.parametrize(
+    "sender_name", ["虚构社团", "虚构社团: 值班员"], ids=["plain-name", "separator-name"],
+)
+@pytest.mark.parametrize(
     "timestamps",
     [(1770000000,) * 3, (0, 0, 0), (0, 1770000000, 1770000060)],
     ids=["timed", "untimed", "mixed"],
 )
-def test_stub_parses_production_classify_rows(timestamps: tuple[int, int, int]) -> None:
+def test_stub_parses_production_classify_rows(
+    timestamps: tuple[int, int, int], sender_name: str
+) -> None:
     from briefdesk.plugins.benchmark.schema import MessageIn
     from briefdesk.plugins.classify.engine import (
         _build_user_message_ex,
@@ -414,21 +419,26 @@ def test_stub_parses_production_classify_rows(timestamps: tuple[int, int, int]) 
     messages = [
         MessageIn(
             msg_id=str(i), content=body, session_id=session, timestamp=ts,
-            sender_name="虚构社团: 值班员" if ts else "",
+            sender_name=sender_name,
         ).to_internal()
         for i, (body, session, ts) in enumerate(rows)
     ]
     prompt, dropped = _build_user_message_ex(_group_messages(messages))
     assert not dropped
     # 按会话分组会改变行序，不能用行的位置重编号。
-    # 无时间锚时，正文中的分隔符也可能来自昵称，不能猜测边界后摘录。
+    # 正文中的分隔符也可能来自昵称，日期样式不能消除这种歧义。
     assert bench_runner._parse_classify_items(prompt) == [
-        (0, bodies[0]),
-        (2, bodies[2] if timestamps[2] else ""),
-        (1, bodies[1][:24] if timestamps[1] else ""),
+        (0, bodies[0] if sender_name == "虚构社团" else ""),
+        (2, ""),
+        (1, ""),
     ]
 
 
+@pytest.mark.parametrize(
+    "sender_name",
+    ["值班: " + "Z" * 30, "值班 [2026-04-01 09:00]: " + "Z" * 30],
+    ids=["separator-name", "date-name"],
+)
 @pytest.mark.parametrize(
     "body",
     [
@@ -438,7 +448,9 @@ def test_stub_parses_production_classify_rows(timestamps: tuple[int, int, int]) 
     ],
     ids=["plain", "body-separator", "bracketed-body-separator"],
 )
-async def test_stub_omits_ambiguous_untimed_quote_and_key(body: str) -> None:
+async def test_stub_omits_ambiguous_untimed_quote_and_key(
+    body: str, sender_name: str
+) -> None:
     from briefdesk.plugins.benchmark.schema import MessageIn
     from briefdesk.plugins.classify.engine import (
         _build_user_message_ex,
@@ -449,7 +461,7 @@ async def test_stub_omits_ambiguous_untimed_quote_and_key(body: str) -> None:
         MessageIn(msg_id="first", session_id="甲", content="校园活动报名通知").to_internal(),
         MessageIn(
             msg_id="target", session_id="乙", content=body,
-            sender_name="值班: " + "Z" * 30,
+            sender_name=sender_name,
         ).to_internal(),
         MessageIn(msg_id="last", session_id="甲", content="食堂开放时间调整").to_internal(),
     ]

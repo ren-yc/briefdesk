@@ -209,11 +209,8 @@ class _StubProvider(AIProvider):
         return "stub"
 
 
-# 优先匹配完整时间锚，避免发送者名中的「: 」截断前缀。
-# 不能仅凭「]: 」推断时间锚，否则会吃掉正文里的「[公告]: 」等内容。
-_CLASSIFY_LINE_RE = re.compile(
-    r"(\d+): (?:.+? (?P<anchor>\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\])|.+?): (?P<content>.*)"
-)
+# 先验证行号与发送者分隔符，日期样式也可能属于昵称，不能据此确定正文边界。
+_CLASSIFY_LINE_RE = re.compile(r"(\d+): .+?: (?P<content>.*)")
 
 
 def _parse_classify_items(user: str) -> list[tuple[int, str]]:
@@ -238,10 +235,10 @@ def _parse_classify_items(user: str) -> list[tuple[int, str]]:
         if not m:
             raise RuntimeError(f"AI 替身分类失败：无法识别第 {line_no} 行")
         quote = m.group("content")
-        # 无时间锚且分隔符不唯一时，无法区分昵称与正文中的冒号；保留 index，
+        # 分隔符不唯一时，无法区分昵称与正文中的冒号；保留 index，
         # 留空摘录，避免昵称尾部触发生产引文漂移重试。回归：
         # test_stub_omits_ambiguous_untimed_quote_and_key。
-        if m.group("anchor") is None and ": " in quote:
+        if ": " in quote:
             quote = ""
         items.append((int(m.group(1)), quote.strip()[:24]))
     return items

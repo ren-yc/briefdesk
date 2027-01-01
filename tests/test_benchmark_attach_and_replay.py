@@ -623,6 +623,16 @@ class TestReplayIsolationAndPipeline:
                     "keywords": [body],
                 }],
             })
+        cases.append({
+            "id": "untimed-date-name-separator",
+            "messages": [{
+                **untimed, "sender_name": "值班 [2026-04-01 09:00]: " + "Z" * 30,
+            }],
+            "expected_cards": [{
+                "category": "活动通知", "required_msg_ids": ["photo"],
+                "keywords": [untimed["content"]],
+            }],
+        })
         ds = tmp_path / "replay.json"
         ds.write_text(json.dumps({"feature": "replay", "cases": cases}), encoding="utf-8")
         result = replay.run_replay_dataset_isolated(ds, ai_provider="stub")
@@ -632,6 +642,7 @@ class TestReplayIsolationAndPipeline:
         ] == [
             ("timed", 1, 1, None), ("untimed", 1, 1, None), ("mixed", 2, 2, None),
             *((f"untimed-name-separator-{i}", 1, 1, None) for i in range(3)),
+            ("untimed-date-name-separator", 1, 1, None),
         ]
         assert result["summary"]["error_cases"] == 0
 
