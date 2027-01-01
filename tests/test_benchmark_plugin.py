@@ -1122,6 +1122,55 @@ class TestImportCurrent:
                 assert set(message["member_msg_ids"]) == {"m5", "m5-tail", "absorbed-message"}
                 assert message["session_id"] == "s2" and message["source"] == "bench"
 
+    @pytest.mark.parametrize(
+        "merge_expected", [True, False], ids=["same-subject", "different-subject"]
+    )
+    async def test_import_current_pairs_merge_only_within_source(self, merge_expected):
+        templates = self._FIXTURE[4:6] if merge_expected else self._FIXTURE[6:8]
+        sources = ("qqflow", "weflow")
+        expected_contents = {}
+        # 时间交错时，漏掉来源的分组会把跨源卡配在一起，并漏掉合法同源对。
+        for source_index, source in enumerate(sources):
+            for part, template in enumerate(templates):
+                msg_id = f"{source}-part-{part}"
+                content = f"{source} 示例：{template['source_quote']}"
+                expected_contents[msg_id] = content
+                item_id = await insert_item({
+                    **template, "source": source, "source_msg_id": msg_id,
+                    "session_id": "shared-session", "source_group": "配对测试群",
+                    "msg_time": 4000 + part * 200 + source_index * 100,
+                    "source_quote": content, "content_hash": f"{source}-hash-{part}",
+                })
+                await self.conn.executemany(
+                    "INSERT INTO burst_members (burst_id,item_id,source,msg_id,member_idx,created_at) VALUES (?,?,?,?,?,?)",
+                    [(msg_id, item_id, source, f"{msg_id}-{suffix}", index, "2026-01-01")
+                     for index, suffix in enumerate(("burst", "absorbed"), 1)],
+                )
+        await self.conn.commit()
+
+        with patch.object(config, "merge_window_minutes", 10):
+            result = await bench_router.import_current_list(
+                category=None, verified="unverified", q=None, source_group="配对测试群",
+                min_msg_time=None, hide_expired=False, filter_now=None,
+            )
+        payload = json.loads(Path(result["paths"]["merge"]).read_text(encoding="utf-8"))
+        cases = payload["cases"]
+        for case in cases:
+            assert case["head"]["source"] == case["tail"]["source"]
+            assert case["expected"] == {"merge": merge_expected}
+            assert case["source_kind"] == "real" and case["origin"] == "cards"
+            for message in (case["head"], case["tail"]):
+                msg_id = message["source_msg_id"]
+                assert message["content"] == expected_contents[msg_id]
+                assert message["session_id"] == "shared-session"
+                assert message["member_msg_ids"] == [msg_id, f"{msg_id}-burst", f"{msg_id}-absorbed"]
+                assert message["burst_msg_ids"] == message["member_msg_ids"]
+                assert message["is_burst"] is True
+        assert result["cards"] == 4 and result["counts"]["merge"] == len(cases) == 2
+        assert {(case["head"]["source_msg_id"], case["tail"]["source_msg_id"]) for case in cases} == {
+            (f"{source}-part-0", f"{source}-part-1") for source in sources
+        }
+
     async def test_import_current_keeps_snapshot_during_absorption(self, monkeypatch):
         common = {
             "source": "bench", "session_id": "demo", "source_group": "示例群",

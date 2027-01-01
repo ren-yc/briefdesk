@@ -602,14 +602,14 @@ def _merge_window_seconds() -> int:
 
 
 def build_merge_cases_from_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """把卡片列表构造成 merge 用例（同会话同类别、时间窗内的相邻卡片对）：
+    """把卡片列表构造成 merge 用例（同源同会话同类别、时间窗内的相邻卡片对）：
 
     - merge=true：主体相同且发送者相同 → 同一话题的前后片段；
     - merge=false：主体均非空且不同 → 不同话题卡片；
     - 同 content_hash 对（去重场景）与主体缺失的歧义对跳过。
     """
     cases: list[dict[str, Any]] = []
-    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for row in rows:
         if _is_noise(row):
             continue  # 忽略卡片 = 噪声，不作合并期望
@@ -618,7 +618,7 @@ def build_merge_cases_from_rows(rows: list[dict[str, Any]]) -> list[dict[str, An
             continue
         session = (row.get("session_id") or "").strip()
         if session:
-            groups.setdefault((session, category), []).append(row)
+            groups.setdefault((row.get("source") or "", session, category), []).append(row)
     window = _merge_window_seconds()
     for group in groups.values():
         group.sort(key=_time_key)
