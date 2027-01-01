@@ -2108,6 +2108,38 @@ def test_interactive_keyboard_interrupt_saves_confirmed(
     assert [case["id"] for case in payload["cases"]] == ["case-a"]
 
 
+@pytest.mark.parametrize("interruption", [EOFError, KeyboardInterrupt])
+def test_interactive_edit_interruption_saves_confirmed_and_discards_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], interruption: type[BaseException],
+) -> None:
+    cases = tmp_path / "cases"
+    source = _write_fromweb(
+        cases, "classify", [_classify_case(f"case-{letter}") for letter in "abcd"],
+    )
+    before = source.read_bytes()
+    manual = tmp_path / "data" / "manual"
+    answers = iter(["y", "n", "41", "正文缺失", "e", "ctx_rescue", "c"])
+
+    def interrupted_input(_prompt: str = "") -> str:
+        try:
+            return next(answers)
+        except StopIteration as exc:
+            raise interruption from exc
+
+    monkeypatch.setattr("builtins.input", interrupted_input)
+    assert main(["--interactive", "--cases-dir", str(cases), "--manual-dir", str(manual)]) == 0
+    out = capsys.readouterr().out
+    assert "保存已确认的用例与不通过记录" in out and "[4/4]" not in out
+    assert [case["id"] for case in _manual_payload(manual, "classify")["cases"]] == ["case-a"]
+    audit = [json.loads(line) for line in (manual / "annotations.log").read_text(encoding="utf-8").splitlines()]
+    assert len(audit) == 1 and audit[0]["ids"] == ["case-a"]
+    rejections = [json.loads(line) for line in (manual / "rejections.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(rejections) == 1 and rejections[0]["id"] == "case-b"
+    assert rejections[0]["codes"] == [41] and rejections[0]["note"] == "正文缺失"
+    assert source.read_bytes() == before
+
+
 def test_interactive_invalid_input_reprompts_and_empty_skips(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

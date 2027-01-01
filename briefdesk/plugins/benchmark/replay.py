@@ -59,7 +59,7 @@ from briefdesk.plugins.benchmark.schema import (
 )
 from briefdesk.plugins.benchmark.supervisor import _child_env
 from briefdesk.sources_base import ConnectionStatus, SourceClient
-from briefdesk.types import InternalMessage
+from briefdesk.types import ClassifyOutcome, InternalMessage
 
 logger = logging.getLogger(__name__)
 
@@ -255,6 +255,37 @@ def _split_contiguous_by_source(
     return chunks
 
 
+async def _classify_replay_batch(
+    messages: list[InternalMessage],
+    vision_images: dict[tuple[str, str], list[bytes]] | None = None,
+) -> ClassifyOutcome:
+    """在生产管道完成连发聚合后，按条数和真实提示预算顺序分类全部单元。"""
+    from briefdesk.plugins.classify import engine as classify_engine
+
+    combined = ClassifyOutcome([], [])
+    offset = 0
+    while offset < len(messages):
+        batch = messages[offset : offset + 50]
+        _, dropped = classify_engine._build_user_message_ex(classify_engine._group_messages(batch))
+        if dropped:
+            # 从首个超预算单元处切开，后续单元下一批处理；单条仍超限则保留
+            # 生产失败语义，不以无限重试掩盖无法完成的回放。回归：
+            # test_replay_long_source_finishes_budgeted_batches_without_splitting_bursts。
+            batch = batch[:max(1, min(dropped))]
+        outcome = await classify_engine.classify_batch(batch, vision_images=vision_images)
+        combined.results.extend(
+            dataclasses.replace(result, msg_index=result.msg_index + offset) for result in outcome.results
+        )
+        combined.failed.extend(index + offset for index in outcome.failed)
+        combined.time_indexes.extend(index + offset for index in outcome.time_indexes)
+        combined.observations.extend(
+            dataclasses.replace(observation, msg_index=observation.msg_index + offset)
+            for observation in outcome.observations
+        )
+        offset += len(batch)
+    return combined
+
+
 async def _run_single_replay_case(
     case: ReplaySessionCase,
     dataset: ReplayDatasetFile,
@@ -264,7 +295,6 @@ async def _run_single_replay_case(
     if worker_conn is None:
         raise RuntimeError("逐例回放必须提供已校验的 worker 连接")
 
-    from briefdesk.plugins.classify import engine as classify_engine
     from briefdesk.plugins.classify.plugin import ClassifyPlugin
     from briefdesk.plugins.dedup.engine import DedupEngine
     from briefdesk.plugins.dedup.plugin import DedupPlugin
@@ -306,7 +336,7 @@ async def _run_single_replay_case(
     stages.set_context(pctx)
 
     classify_plugin = ClassifyPlugin()
-    classify_plugin._classify_batch = classify_engine.classify_batch
+    classify_plugin._classify_batch = _classify_replay_batch
     classify_plugin._ctx = pctx
     dedup_plugin = DedupPlugin()
     dedup_plugin._engine = dedup_engine
@@ -329,6 +359,7 @@ async def _run_single_replay_case(
             succeeded = await process_all_batches(
                 chunk,
                 client,
+                # 整段先参与生产连发聚合；分类大小由 _classify_replay_batch 限制。
                 batch_size=max(len(chunk), 50),
                 origin="replay",
             )

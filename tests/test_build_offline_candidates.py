@@ -294,6 +294,34 @@ def test_build_offline_candidates_rejects_output_inside_repo(tmp_path: Path) -> 
     assert rc == 2
 
 
+@pytest.mark.parametrize("entrypoint", ["writer", "cli"])
+def test_offline_candidates_expand_home_before_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str,
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    db_path = tmp_path / "app.sqlite"
+    _create_sample_db(db_path)
+    expected = (home / "out").resolve()
+
+    if entrypoint == "cli":
+        with patch.object(builder, "write_offline_candidates", wraps=builder.write_offline_candidates) as writer:
+            assert builder.main(["--db-path", str(db_path), "--out-dir", "~/out"]) == 0
+        assert writer.call_args.args[0] == expected
+    else:
+        candidates = builder.build_offline_candidates(db_path)
+        written = builder.write_offline_candidates(Path("~/out"), candidates)
+        assert set(written) == {"classify", "attach", "replay"}
+        assert all(path.parent == expected for path in written.values())
+    assert len(list(expected.glob("*.candidates.json"))) == 3
+    assert not (repo / "~").exists()
+
+
 def test_build_offline_candidates_runs_directly_without_pythonpath(
     tmp_path: Path,
 ) -> None:

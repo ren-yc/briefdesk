@@ -994,6 +994,92 @@ class TestReplayIsolationAndPipeline:
         filtered = await replay._run_single_replay_case(case, ReplayDatasetFile(), worker_conn=worker_conn)
         assert filtered.actual_cards == 0 and filtered.error is None
 
+    async def test_replay_classify_batches_preserve_result_and_failure_indexes(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from briefdesk.plugins.benchmark import replay
+        from briefdesk.plugins.classify import engine as classify_engine
+        from briefdesk.types import ClassifyObservation, ClassifyOutcome, ClassifyResult
+
+        case = ReplaySessionCase.model_validate({
+            "id": "batch-indexes", "messages": [
+                {"msg_id": str(i), "session_id": "flow", "content": "校园摄影社招新报名通知"}
+                for i in range(52)
+            ],
+        })
+        outcomes: list[ClassifyOutcome] = []
+
+        async def classified(messages: list[Any], **_kwargs: Any) -> ClassifyOutcome:
+            last = len(messages) - 1
+            outcome = ClassifyOutcome(
+                [ClassifyResult(msg_index=0, category="活动通知")], [last], [0],
+                [ClassifyObservation(msg_index=0, outcome="include"),
+                 ClassifyObservation(msg_index=last, outcome="error")],
+            )
+            outcomes.append(outcome)
+            return outcome
+
+        monkeypatch.setattr(classify_engine, "classify_batch", classified)
+        result = await replay._classify_replay_batch([m.to_internal() for m in case.messages])
+        assert [row.msg_index for row in result.results] == [0, 50]
+        assert result.failed == [49, 51] and result.time_indexes == [0, 50]
+        assert [row.msg_index for row in result.observations] == [0, 49, 50, 51]
+        assert [row.results[0].msg_index for row in outcomes] == [0, 0]
+
+    async def test_replay_long_source_finishes_budgeted_batches_without_splitting_bursts(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker_conn: aiosqlite.Connection,
+    ) -> None:
+        from briefdesk.plugins.benchmark import replay
+        from briefdesk.plugins.classify import engine as classify_engine
+
+        messages: list[dict[str, Any]] = [{
+            "msg_id": str(i), "session_id": "flow", "sender_id": str(i),
+            "timestamp": 1770000000 + i,
+            "content": f"校园活动报名通知{i}号".ljust(800, "文"),
+        } for i in range(60)]
+        # 原始条数切在这里会把两条同人补充分开；分类切批必须在聚合之后。
+        burst: list[dict[str, Any]] = [{
+            "msg_id": f"burst-{i}", "session_id": "flow", "sender_id": "burst-person",
+            "timestamp": 1770000049, "content": content,
+        } for i, content in enumerate(("校园摄影社报名材料补充说明", "签到地点在图书馆门口"))]
+        messages[49:49] = burst
+        expected: list[dict[str, Any]] = [{
+            "category": "活动通知", "required_msg_ids": [str(i)],
+            "keywords": [f"校园活动报名通知{i}号"],
+        } for i in range(60)]
+        expected.append({
+            "category": "活动通知", "required_msg_ids": ["burst-0", "burst-1"],
+            "keywords": [m["content"] for m in burst],
+        })
+        dataset = ReplayDatasetFile.model_validate({
+            "feature": "replay", "cases": [{"id": "long-flow", "messages": messages, "expected_cards": expected}],
+        })
+        parsed = ReplaySessionCase.model_validate(dataset.cases[0])
+        internal = [m.to_internal() for m in parsed.messages]
+        assert classify_engine._build_user_message_ex(classify_engine._group_messages(internal))[1]
+        path = tmp_path / "long-replay.json"
+        path.write_text(dataset.model_dump_json(), encoding="utf-8")
+        classify = classify_engine.classify_batch
+        calls: list[list[Any]] = []
+
+        async def tracked(messages: list[Any], **kwargs: Any) -> Any:
+            calls.append(messages)
+            return await classify(messages, **kwargs)
+
+        monkeypatch.setattr(classify_engine, "classify_batch", tracked)
+        monkeypatch.setattr(config, "merge_window_minutes", 0)
+        report = await replay._run_replay_worker(path, ai_provider="stub")
+        (case,) = report["cases"]
+        assert case["error"] is None
+        assert case["actual_cards"] == case["matched_cards"] == 61
+        assert report["summary"]["error_cases"] == 0
+        assert report["summary"]["burst_integrity_rate"] == 1.0
+        assert len(calls) >= 2 and sum(map(len, calls)) == 61
+        assert all(len(batch) <= 50 for batch in calls)
+        assert all(not classify_engine._build_user_message_ex(classify_engine._group_messages(batch))[1] for batch in calls)
+        combined = [m for batch in calls for m in batch if m.msg_id == "burst-0"]
+        assert len(combined) == 1 and all(m["content"] in combined[0].content for m in burst)
+
     async def test_replay_incomplete_classification_excluded_from_scores(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker_conn: aiosqlite.Connection
     ) -> None:
@@ -1012,7 +1098,7 @@ class TestReplayIsolationAndPipeline:
                                            message("other-source")],
              "expected_cards": [{"category": "活动通知", "required_msg_ids": ["first", "failed"]}]},
             {"id": "budget", "messages": large,
-             "expected_cards": [{"category": "活动通知", "required_msg_ids": ["0", "59"]}]},
+             "expected_cards": [{"category": "活动通知", "required_msg_ids": [str(i)]} for i in range(60)]},
             {"id": "filtered", "messages": [message("filtered")], "expected_excluded_msg_ids": ["filtered"]},
             {"id": "complete", "messages": [message("ok")],
              "expected_cards": [{"category": "活动通知", "required_msg_ids": ["ok"]}]},
@@ -1039,13 +1125,14 @@ class TestReplayIsolationAndPipeline:
         report = await replay._run_replay_worker(path, ai_provider="stub")
         partial, budget, filtered, complete = report["cases"]
         assert outcomes["first"].results and outcomes["first"].failed == [1]
-        assert outcomes["0"].results and 59 in outcomes["0"].failed
-        assert "回放不完整" in partial["error"] and "回放不完整" in budget["error"]
+        assert outcomes["0"].results and not outcomes["0"].failed
+        assert "回放不完整" in partial["error"]
+        assert budget["error"] is None and budget["actual_cards"] == budget["matched_cards"] == 60
         assert "filtered" in outcomes and filtered["error"] is None and filtered["actual_cards"] == 0
         assert complete["error"] is None and complete["matched_cards"] == 1
         summary = report["summary"]
-        assert summary["cases"] == 4 and summary["error_cases"] == 2
-        assert summary["expected_cards"] == summary["actual_cards"] == summary["matched_cards"] == 1
+        assert summary["cases"] == 4 and summary["error_cases"] == 1
+        assert summary["expected_cards"] == summary["actual_cards"] == summary["matched_cards"] == 61
         assert summary["burst_expected"] == 0 and summary["burst_integrity_rate"] is None
 
     @pytest.mark.parametrize("failure", ["timeout", "interrupt", "exit"])

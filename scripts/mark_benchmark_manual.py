@@ -2498,6 +2498,10 @@ def _run_interactive(
             note = ""
             if choice == "n":
                 codes, note = _prompt_rejection_details(show_table=not code_table_shown)
+            elif choice == "e":
+                review = source_reviews.get((feature, case_id))
+                edit_base = existing_by_key[(feature, review[0])] if already and not stale and review else case
+                edited = _prompt_edit_case(feature, edit_base)
         except KeyboardInterrupt:
             if approved and rejection_records:
                 print("\n收到中断，结束本轮并保存已确认的用例与不通过记录。")
@@ -2526,9 +2530,6 @@ def _run_interactive(
                 edited_cases[case_id] = existing_by_key[(feature, review[0])]
             approved.append((case_id, f"sha256:{case_content_digest(case)}"))
         elif choice == "e":
-            review = source_reviews.get((feature, case_id))
-            edit_base = existing_by_key[(feature, review[0])] if already and not stale and review else case
-            edited = _prompt_edit_case(feature, edit_base)
             if edited is not None:
                 print("修正后完整详情：")
                 print(render_case_detail(feature, edited))

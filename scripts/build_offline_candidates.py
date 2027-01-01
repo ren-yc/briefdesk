@@ -602,14 +602,14 @@ def write_offline_candidates(
     out_dir: Path, candidates: dict[str, list[dict[str, Any]]]
 ) -> dict[str, Path]:
     """将离线候选原子写入 `<out_dir>/<feature>.candidates.json`（禁止写进仓库目录）。"""
-    ensure_outside_repo(out_dir)
+    out_dir = ensure_outside_repo(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     written: dict[str, Path] = {}
     for feature, cases in candidates.items():
         if not cases:
             continue
         target = out_dir / f"{feature}.candidates.json"
-        ensure_outside_repo(target)
+        target = ensure_outside_repo(target)
         payload = {
             "feature": feature,
             "description": (
@@ -695,7 +695,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         since_ts = _parse_since(args.since)
         out_dir = Path(args.out_dir) if args.out_dir else paths.benchmark_cases_dir()
-        ensure_outside_repo(out_dir)
+        out_dir = ensure_outside_repo(out_dir)
         db_path = Path(args.db_path) if args.db_path else Path(config.db_path)
         candidates = build_offline_candidates(
             db_path,

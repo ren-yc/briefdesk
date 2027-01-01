@@ -398,6 +398,8 @@ Routes: `GET /api/items`, `POST /api/items/:id/verify`, `POST /api/items/:id/rec
 
 生产管道返回 `True` 不保证整例处理完成。回放在评分前按源检查已落库但未标记处理的消息；只要仍有待回填消息，或管道明确返回 `False`，整例计入 `error_cases`，不参与终态计分。正常过滤仍为空卡成功。回归：`test_replay_incomplete_classification_excluded_from_scores`、`test_actual_pipeline_classification_failure_and_disabled_session_contrast`。
 
+连续同源片段先完成生产连发聚合，再按每批至多 50 个分类单元与真实提示字符预算顺序分类；预算超限的后续单元滚动到下一批处理，避免长流把延迟消息留到评分时误计错误，单条自身超限仍保留生产失败语义。回归：`test_replay_classify_batches_preserve_result_and_failure_indexes`、`test_replay_long_source_finishes_budgeted_batches_without_splitting_bursts`。
+
 回放真值中的必含、禁含和全局排除列表只能引用本例消息，各列表内的 ID 非空且唯一。必含成员不得同时被本卡禁含或全局排除；连发基数和噪声泄漏数按唯一消息 ID 计算。回归：`test_replay_invalid_references_rejected_by_schema_and_dry_run`、`test_invalid_replay_truth_cannot_be_approved`、`test_replay_counts_unique_members_and_one_real_leak`。
 
 **训练来源与脱敏边界**：两导出器在占用去重键前排除 `*.candidates.json` 待审占位标签与 `manual` 用例，并显式记录跳过计数；观察通道兼容无来源字段的原生 recorder 行，但显式 `manual` 或矛盾来源在 join 前拒绝。判官仅用原输入对判定，却从全部 `items`、`query`、`head`、`candidate` 和 `candidate_pool` 收集同例实体；完整正文净化后才派生缺省标题。显式日桶簇、父用例 ID 与父指纹须通过各自形状和内容闸门，否则整例拒导。回归：`test_pending_candidates_do_not_occupy_training_dedup_keys`、`test_observation_manual_and_conflicting_sources_never_relabel_or_hide_valid`、`test_all_candidate_entities_are_scrubbed_before_title_fallback`、`test_explicit_invalid_provenance_rejects_entire_case`。
