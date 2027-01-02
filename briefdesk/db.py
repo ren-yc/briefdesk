@@ -7,7 +7,7 @@ import logging
 import re
 import sqlite3
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -333,6 +333,10 @@ class ItemText(TypedDict):
     image_urls: str
     source_quote: str
     allow_image_shortcut: NotRequired[bool]
+    source_msg_id: NotRequired[str]
+    member_msg_ids: NotRequired[tuple[str, ...]]
+    session_id: NotRequired[str]
+    msg_time: NotRequired[int]
 
 
 class ItemsPage(TypedDict):
@@ -2933,6 +2937,67 @@ async def merge_source_group(item_id: str, new_group: str) -> None:
         await db.commit()
 
 
+def _is_missing_burst_table_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "no such table" in msg and "burst_members" in msg
+
+
+async def _load_item_member_msg_ids(
+    db: aiosqlite.Connection,
+    item_ids: Sequence[str],
+    head_map: Mapping[str, str] | None = None,
+) -> dict[str, tuple[str, ...]]:
+    """按卡片 ID 批量读取底层全部原始 msg_id（items.source_msg_id + burst_members）。"""
+    unique_ids = list(dict.fromkeys(str(i) for i in item_ids if i))
+    if not unique_ids:
+        return {}
+    members: dict[str, list[str]] = {iid: [] for iid in unique_ids}
+    if head_map is None:
+        rows = await _execute_chunked(
+            db,
+            "SELECT id, COALESCE(source_msg_id, '') AS source_msg_id "
+            "FROM items WHERE id IN ({placeholders})",
+            unique_ids,
+            chunk_size=_SQL_VARS_CHUNK,
+        )
+        for row in rows:
+            iid = str(row["id"])
+            mid = str(row["source_msg_id"] or "")
+            if mid and iid in members:
+                members[iid].append(mid)
+    else:
+        for iid in unique_ids:
+            mid = str(head_map.get(iid) or "")
+            if mid:
+                members[iid].append(mid)
+    try:
+        bm_rows = await _execute_chunked(
+            db,
+            "SELECT item_id, msg_id FROM burst_members "
+            "WHERE item_id IN ({placeholders}) ORDER BY member_idx ASC, rowid ASC",
+            unique_ids,
+            chunk_size=_SQL_VARS_CHUNK,
+        )
+    except sqlite3.OperationalError as exc:
+        if not _is_missing_burst_table_error(exc):
+            raise
+        bm_rows = []
+    for bm in bm_rows:
+        iid = str(bm["item_id"] or "")
+        mid = str(bm["msg_id"] or "")
+        if iid in members and mid:
+            members[iid].append(mid)
+    return {iid: tuple(dict.fromkeys(mids)) for iid, mids in members.items()}
+
+
+async def get_item_member_msg_ids(item_ids: Sequence[str]) -> dict[str, tuple[str, ...]]:
+    """只读批量查询卡片对应的全部底层原始 msg_id（含单条头卡、连发成员与合并吸收成员）。"""
+    if not item_ids:
+        return {}
+    db = await get_db()
+    return await _load_item_member_msg_ids(db, item_ids)
+
+
 async def _attach_image_shortcut_flags(
     db: aiosqlite.Connection, raw_rows: list[dict[str, Any]]
 ) -> list[ItemText]:
@@ -3004,13 +3069,24 @@ async def _attach_image_shortcut_flags(
                     break
 
     cand_id_set = {str(r["id"]) for r in candidates}
+    all_ids = [str(r["id"]) for r in raw_rows]
+    head_map = {str(r["id"]): str(r.get("source_msg_id") or "") for r in raw_rows}
+    member_map = await _load_item_member_msg_ids(db, all_ids, head_map=head_map)
     out: list[ItemText] = []
     for r in raw_rows:
         item_id = str(r["id"])
         r["allow_image_shortcut"] = (
             item_id in cand_id_set and item_id not in non_pure_items
         )
-        r.pop("source_msg_id", None)
+        r["source_msg_id"] = str(r.get("source_msg_id") or "")
+        r["member_msg_ids"] = member_map.get(item_id, ())
+        r["session_id"] = str(r.get("session_id") or "")
+        raw_ts = r.get("msg_time")
+        r["msg_time"] = (
+            int(raw_ts)
+            if isinstance(raw_ts, int) and not isinstance(raw_ts, bool)
+            else 0
+        )
         out.append(cast(ItemText, r))
     return out
 
@@ -3027,7 +3103,9 @@ async def get_all_item_texts() -> list[ItemText]:
         db,
         "SELECT id, source, COALESCE(source_msg_id, '') as source_msg_id, title, "
         "COALESCE(content_hash, '') as content_hash, COALESCE(image_urls, '') as image_urls, "
-        "COALESCE(source_quote, '') as source_quote "
+        "COALESCE(source_quote, '') as source_quote, "
+        "COALESCE(session_id, '') as session_id, "
+        "COALESCE(msg_time, 0) as msg_time "
         "FROM items WHERE is_verified >= 0",
     )
     return await _attach_image_shortcut_flags(db, [dict(row) for row in rows])
@@ -3044,7 +3122,9 @@ async def get_item_texts_by_ids(item_ids: list[str]) -> list[ItemText]:
         "SELECT id, source, COALESCE(source_msg_id, '') as source_msg_id, title, "
         "COALESCE(content_hash, '') as content_hash, "
         "COALESCE(image_urls, '') as image_urls, "
-        "COALESCE(source_quote, '') as source_quote "
+        "COALESCE(source_quote, '') as source_quote, "
+        "COALESCE(session_id, '') as session_id, "
+        "COALESCE(msg_time, 0) as msg_time "
         "FROM items WHERE id IN ({placeholders})",
         item_ids,
         chunk_size=_SQL_VARS_CHUNK,

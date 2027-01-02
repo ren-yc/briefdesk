@@ -1,22 +1,28 @@
-"""classify 用例与观察记录 → 规范筛选训练记录（`filter-record-v1`）。
+"""把 classify 用例与观察记录导出为 filter-record-v2 canonical JSONL（含上下文、连发与切片模式）。
 
 筛选判定器（「筛选」阶段：一条消息该不该入简报）的训练数据由导出器只产出
 **canonical 数据**，不渲染 prompt：判定器的 prompt 契约由生产筛选模块定义，
 在导出脚本里另抄一份模板只会立刻与生产漂移。因此每条记录带
-`"schema": "filter-record-v1"` 与固定结构，manifest 的 `prompt_template_id`
+`"schema": "filter-record-v2"` 与固定结构，manifest 的 `prompt_template_id`
 标注 `pending.stage4`——训练侧据此知道 prompt 尚未绑定。
 
 记录结构：
 
-    {"schema": "filter-record-v1", "task": "filter",
-     "input": {"content", "sender_name", "group_name", "source", "timestamp"},
+    {"schema": "filter-record-v2", "task": "filter",
+     "input": {"content", "sender_name", "group_name", "source", "timestamp",
+               "context", "burst_count", "is_burst", "mode"},
      "label": {"include", "category", "key", "quote"},
-     "provenance": {"case_id", "origin", "batch_fingerprint", "feature"}}
+     "provenance": {"case_id", "origin", "source_kind", "batch_fingerprint", "feature",
+                    "session_keys", "session_clusters", "session_cluster", "evidence_keys",
+                    "incomplete_evidence"}}
+
+有父血缘时 `provenance` 另含 `parent_case_ids` 或 `parent_fingerprints`。
 
 两类来源：
 
-- classify 用例文件（`--source cases|both`）：`expected` 里出现的 index 标
-  `include=true`（category 取期望），其余消息标 `include=false`；
+- classify 用例文件（`--source cases|both`）：拒绝待审候选及 `manual` 验收用例；
+  `expected` 里的 index 标 `include=true`（category 取期望），未列出的消息仅在
+  `cards` / `synthetic` 用例中标 `include=false`；
 - classify 观察落盘（`--source observations|both`，由 recorder 节律导出写到
   用户数据目录 `training/`）：只读 join 本地 `raw_messages` 取完整正文、
   发送者与群名。join 缺失计入 manifest 的 `missing_content`，不静默丢；
@@ -30,9 +36,10 @@ join）；观察自带 case_id 必须匹配派生形状（无长数字段），�
 `unsafe_observation_id`——保留原值、不改写标识。recorder 来源的
 classify 用例 `expected` 只保留 include，其余条目可能是 exclude 也可能是
 uncertain/error，无法从用例文件区分——这类条目跳过并计数，不改标负样本；
-正确标签走观察落盘通道。`both` 模式下同一条 recorder 判定只写一次：按
-`(case_id, source, msg_id)` 识别重叠，优先保留 join 成功的观察记录（带
-key/quote），观察不可用时保留用例记录；同批 exclude 只走观察通道。
+正确标签走观察落盘通道。同批同例的 recorder 消息和成功观察共享实体替换表，
+不互相追加正文。`both` 模式按批次指纹、用例 ID 与 `(source, msg_id)` 识别
+重叠，优先保留 join 成功的观察及双方证据，观察不可用时保留用例记录；
+同批 exclude 只走观察通道。
 观察文件的路径与 sha256 也写进 manifest（只导出观察时 `source_files` 为空，
 没有这份摘要就无从追溯输入）。观察文件与训练记录都只按 LF 拆行：正文里的
 U+2028/U+2029/U+0085 不是记录分隔符，按 `splitlines()` 拆会把完整记录切成
@@ -53,8 +60,11 @@ import asyncio
 import json
 import sqlite3
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from pydantic import ValidationError
 
 # 源码直跑引导：`python scripts/export_filter_training.py` 时 sys.path[0] 是
 # scripts/，仓库根既提供 `scripts` 包、也决定导入哪一份 `briefdesk`（editable
@@ -64,27 +74,37 @@ if __package__ in (None, "") and str(_REPO_ROOT) not in sys.path:
     # 仅源码直跑时引导；作为 scripts.* 包导入时不改搜索路径（不污染库内导入）
     sys.path.insert(0, str(_REPO_ROOT))
 
-from briefdesk.plugins.benchmark.schema import ClassifyCase
-from briefdesk.plugins.benchmark.store import stable_case_id
+from briefdesk.plugins.benchmark.schema import (
+    ClassifyCase,
+    compute_session_cluster,
+    compute_session_key,
+    extract_case_evidence,
+    safe_prefixed_hash,
+)
+from briefdesk.plugins.benchmark.store import classify_case_identity, stable_case_id
 from briefdesk.pseudonym import PseudonymError
 from scripts.export_training_common import (
     FILTER_RECORD_SCHEMA_VERSION,
+    TRAINING_EVIDENCE_HELP,
     CaseLibrary,
+    CaseSanitizeContext,
     TrainingExportError,
     TrainingSanitizer,
     TrustedIdentifiers,
     assert_no_pii,
     build_manifest,
     configure_stdio,
+    count_classify_validation_errors,
     default_cases_dirs,
     default_training_dir,
     derived_case_id_is_safe,
     fingerprint_is_safe,
     load_cases,
     manual_case_id_is_safe,
+    provenance_validation_reason,
     report_case_library,
     resolve_output_path,
-    scrub_text,
+    scrub_text_with_context,
     sha256_bytes,
     write_export_pair,
 )
@@ -102,28 +122,83 @@ class ObservationJoinError(TrainingExportError):
     """观察记录与本地原文库 join 失败（库缺失/表缺失）；按错误退出，不猜内容。"""
 
 
+@dataclass
+class _JoinedObservation:
+    """已通过 join 和成员校验的一条观察。仅自身成员和显式上下文可用于正文。"""
+
+    identity: tuple[str, str, str]
+    fingerprint: str
+    observation: dict[str, Any]
+    raw: dict[str, Any]
+    context_rows: list[dict[str, Any]]
+    burst_member_rows: list[dict[str, Any]]
+    trusted: TrustedIdentifiers
+    incomplete: bool
+
+
+@dataclass
+class _ObservationGroup:
+    """同批同例只准备一次替换表；证据则按源消息逐条匹配。"""
+
+    members: dict[tuple[str, str], _JoinedObservation] = field(default_factory=dict)
+    context: CaseSanitizeContext | None = None
+
+    async def prepare_context(
+        self, sanitizer: TrainingSanitizer, case_messages: list[dict[str, Any]]
+    ) -> CaseSanitizeContext:
+        if self.context is None:
+            entities = list(case_messages)
+            for row in self.members.values():
+                entities.extend(row.context_rows)
+                entities.extend(row.burst_member_rows)
+            self.context = await sanitizer.prepare_case_context(entities)
+        return self.context
+
+
 def _provenance(
     *,
     case_id: str,
     origin: str,
     batch_fingerprint: str,
     feature: str = "classify",
-) -> dict[str, str]:
-    return {
+    source_kind: str = "unknown",
+    trusted: TrustedIdentifiers,
+    incomplete_evidence: bool,
+) -> dict[str, Any]:
+    s_clusters = sorted(trusted.session_clusters)
+    out: dict[str, Any] = {
         "case_id": case_id,
         "origin": origin,
+        "source_kind": source_kind,
         "batch_fingerprint": batch_fingerprint,
         "feature": feature,
+        "session_keys": sorted(trusted.session_keys),
+        "session_clusters": s_clusters,
+        "session_cluster": s_clusters[0] if s_clusters else "",
+        "evidence_keys": sorted(trusted.evidence_keys),
+        "incomplete_evidence": incomplete_evidence,
     }
+    if trusted.parent_case_ids:
+        out["parent_case_ids"] = sorted(trusted.parent_case_ids)
+    if trusted.parent_fingerprints:
+        out["parent_fingerprints"] = sorted(trusted.parent_fingerprints)
+    return out
 
 
-def _label(*, include: bool, category: str, key: str, quote: str) -> dict[str, Any]:
+def _label(
+    *,
+    include: bool,
+    category: str,
+    key: str,
+    quote: str,
+    case_ctx: CaseSanitizeContext | None = None,
+) -> dict[str, Any]:
     """规范标签四字段；文本字段同过脱敏，防止 AI 摘录里夹带 PII。"""
     return {
         "include": include,
-        "category": scrub_text(category) if include else "",
-        "key": scrub_text(key),
-        "quote": scrub_text(quote),
+        "category": scrub_text_with_context(category, case_ctx) if include else "",
+        "key": scrub_text_with_context(key, case_ctx),
+        "quote": scrub_text_with_context(quote, case_ctx),
     }
 
 
@@ -131,7 +206,7 @@ def _record(
     *,
     input_fields: dict[str, Any],
     label: dict[str, Any],
-    provenance: dict[str, str],
+    provenance: dict[str, Any],
 ) -> dict[str, Any]:
     return {
         "schema": FILTER_RECORD_SCHEMA_VERSION,
@@ -146,6 +221,8 @@ async def build_case_records(
     library: CaseLibrary,
     sanitizer: TrainingSanitizer,
     skipped: dict[str, int],
+    *,
+    _groups: dict[tuple[str, str], _ObservationGroup] | None = None,
 ) -> tuple[list[dict[str, Any]], TrustedIdentifiers, list[tuple[str, str, str]]]:
     """classify 用例 → 规范记录 + 可信白名单（expected index 即 include 真值）。
 
@@ -157,29 +234,47 @@ async def build_case_records(
     来源文件派生的稳定值）：包内示例/手写用例没有戳记，直读原始字段会把
     它们全部计成 `unsafe_fingerprint` 并让命令返回 2；非空但不安全的显式
     指纹仍原样进闸门被拒绝。
-    第三态纪律按来源区分：manual/cards 用例 expected 之外的 index 是数据集
+    第三态纪律按来源区分：cards/synthetic 用例 expected 之外的 index 是数据集
     语义里的「非入选」；recorder 用例的 expected 只收 include，非 expected
     条目可能是 exclude 或 uncertain/error，一律跳过并计数（正确标签走观察
     落盘通道）。
 
-    同一消息出现多条期望时整例拒绝并计 `duplicate_expected_index`：字典化
-    期望会保留最后一条，交换 entries 顺序就改变训练真值；schema 的文件入口
-    同样拒绝重复 index（单点校验没覆盖到导出路径）。
+    在字典化期望之前重新校验可变模型：重复下标会覆盖先前标签，越界会把
+    正例变成负例，布尔值和浮点数还可能误匹配整数键。任何非法期望整例拒绝。
     回归：`tests/test_export_filter_training.py` 的
     `test_unstamped_case_uses_loader_derived_fingerprint` 与
     `test_duplicate_expected_index_rejected_and_counted`。
 
-    第三个返回值是与记录逐条对齐的来源身份 `(case_id, source, msg_id)`，
-    供 `both` 模式按「源消息 + recorder 用例身份」合并同一条判定。
+    第三个返回值是与记录逐条对齐的来源身份 `(case_id, source, msg_id)`。
+    混合导出时先向同批同例的已关联观察传递证据，再仅为未覆盖的消息生成记录。
     """
     records: list[dict[str, Any]] = []
     identities: list[tuple[str, str, str]] = []
     trusted = TrustedIdentifiers()
+    for key, count in library.skipped.items():
+        skipped[key] = skipped.get(key, 0) + count
     for item in library.for_feature("classify"):
-        case = item.case
-        assert isinstance(case, ClassifyCase)
+        try:
+            case = ClassifyCase.model_validate(item.case)
+        except ValidationError as error:
+            count_classify_validation_errors(error, skipped)
+            continue
+        if case.origin == "manual":
+            # 黄金验收集（origin=manual）永不入训：硬拒并显式计数，无绕过开关
+            skipped["acceptance_case_forbidden"] = (
+                skipped.get("acceptance_case_forbidden", 0) + 1
+            )
+            continue
+        if reason := provenance_validation_reason(case):
+            skipped[reason] = skipped.get(reason, 0) + 1
+            continue
+        raw_case_dict = case.model_dump(exclude_none=True)
         expected_id = stable_case_id(
-            "classify", sorted(msg.msg_id for msg in case.messages)
+            "classify",
+            classify_case_identity(
+                raw_case_dict.get("messages") or [],
+                raw_case_dict.get("context") or [],
+            ),
         )
         # 先过形状闸门（含无长数字段），再比对重算值：重算相等不能绕过闸门
         if derived_case_id_is_safe(case.id):
@@ -201,28 +296,54 @@ async def build_case_records(
                 skipped.get("unsafe_fingerprint", 0) + 1
             )
             continue
-        indexes = [entry.index for entry in case.expected]
-        if len(indexes) != len(set(indexes)):
-            skipped["duplicate_expected_index"] = (
-                skipped.get("duplicate_expected_index", 0) + 1
-            )
-            continue
         expected = {entry.index: entry for entry in case.expected}
-        out_of_range = sum(
-            1 for index in expected if index >= len(case.messages)
+        evidence = extract_case_evidence("classify", case)
+        case_trusted = TrustedIdentifiers().with_case_id(case.id).with_fingerprint(fingerprint)
+        case_trusted = case_trusted.with_provenance_evidence(
+            session_keys=evidence.session_keys,
+            session_clusters=evidence.session_clusters,
+            evidence_keys=evidence.message_keys,
+            parent_case_ids=case.parent_case_ids,
+            parent_fingerprints=case.parent_fingerprints,
         )
-        if out_of_range:
-            skipped["expected_index_out_of_range"] = (
-                skipped.get("expected_index_out_of_range", 0) + out_of_range
+        incomplete = evidence.incomplete_evidence or not evidence.session_keys or not evidence.session_clusters
+        group = _groups.get((fingerprint, case.id)) if _groups and case.origin == "recorder" else None
+        all_case_msgs = [*raw_case_dict["context"], *raw_case_dict["messages"]]
+        case_ctx = (
+            await group.prepare_context(sanitizer, all_case_msgs)
+            if group else await sanitizer.prepare_case_context(all_case_msgs)
+        )
+        sanitized_context: list[dict[str, Any]] = []
+        for ctx_msg in case.context:
+            sanitized_context.append(
+                await sanitizer.canonical_input(
+                    content=ctx_msg.content,
+                    sender_name=ctx_msg.sender_name,
+                    sender_id=ctx_msg.sender_id,
+                    session_id=ctx_msg.session_id,
+                    group_name=ctx_msg.group_name,
+                    source=ctx_msg.source,
+                    timestamp=ctx_msg.timestamp,
+                    case_ctx=case_ctx,
+                )
             )
+        resolved_mode = case.resolved_mode()
         for index, msg in enumerate(case.messages):
             expected_entry = expected.get(index)
             include = expected_entry is not None
+            joined = group.members.get((msg.source, msg.msg_id)) if group else None
+            if joined is not None:
+                # 双方可各自带有独占成员、日桶或父血缘；一侧证据残缺不能被另一侧补成完整。
+                joined.trusted = joined.trusted.merge(case_trusted)
+                joined.incomplete = joined.incomplete or incomplete
             if not include and case.origin == "recorder":
                 # 第三态不可从 recorder 用例文件区分：不入训、不猜负标签
                 skipped["unconfirmed_recorder_outcome"] = (
                     skipped.get("unconfirmed_recorder_outcome", 0) + 1
                 )
+                continue
+            if joined is not None:
+                skipped["overlapped_by_observation"] = skipped.get("overlapped_by_observation", 0) + 1
                 continue
             input_fields = await sanitizer.canonical_input(
                 content=msg.content,
@@ -232,12 +353,20 @@ async def build_case_records(
                 group_name=msg.group_name,
                 source=msg.source,
                 timestamp=msg.timestamp,
+                case_ctx=case_ctx,
             )
+            burst_ids = msg.burst_msg_ids or msg.member_msg_ids
+            burst_count = max(1, len(burst_ids)) if (msg.is_burst or len(burst_ids) >= 2) else 1
+            input_fields["context"] = list(sanitized_context)
+            input_fields["burst_count"] = burst_count
+            input_fields["is_burst"] = bool(msg.is_burst or burst_count >= 2)
+            input_fields["mode"] = resolved_mode
             label = _label(
                 include=include,
                 category=expected_entry.category if expected_entry else "",
                 key="",
                 quote="",
+                case_ctx=case_ctx,
             )
             if not label["key"]:
                 skipped["missing_key"] = skipped.get("missing_key", 0) + 1
@@ -251,12 +380,14 @@ async def build_case_records(
                         case_id=case.id,
                         origin=case.origin,
                         batch_fingerprint=fingerprint,
+                        source_kind=case.source_kind,
+                        trusted=case_trusted,
+                        incomplete_evidence=incomplete,
                     ),
                 )
             )
             identities.append((case.id, msg.source, msg.msg_id))
-            trusted = trusted.with_case_id(case.id)
-            trusted = trusted.with_fingerprint(fingerprint)
+            trusted = trusted.merge(case_trusted)
     return records, trusted, identities
 
 
@@ -329,6 +460,9 @@ def load_observations(
                 if not isinstance(raw, dict):
                     file_invalid += 1
                     continue
+                if reason := _observation_source_reason(raw):
+                    stats[reason] = stats.get(reason, 0) + 1
+                    continue
                 if not raw.get("source") or not raw.get("msg_id"):
                     file_invalid += 1
                     continue
@@ -363,6 +497,17 @@ def load_observations(
                 }
             )
     return observations, files, stats
+
+
+def _observation_source_reason(observation: dict[str, Any]) -> str | None:
+    """原生无来源观察兼容 recorder/real；显式矛盾来源在 join/去重前拒绝。"""
+    if observation.get("origin") == "manual":
+        return "acceptance_case_forbidden"
+    if "origin" in observation and observation["origin"] != "recorder":
+        return "invalid_observation_source"
+    if "source_kind" in observation and observation["source_kind"] != "real":
+        return "invalid_observation_source"
+    return None
 
 
 def _database_path(explicit: str | None) -> Path:
@@ -501,15 +646,25 @@ async def build_observation_records(
     uncertain/error 不入训；join 缺失计 `missing_content`。
 
     第三个返回值是与记录逐条对齐的来源身份 `(case_id, source, msg_id)`：
-    只有 join 成功的观察才写入它，`both` 模式据此优先保留观测记录。
+    只有 join 成功的观察才写入它。
     回归：`tests/test_export_filter_training.py` 的
     `test_source_both_prefers_joined_observation_over_case_record`。
     """
-    records: list[dict[str, Any]] = []
-    identities: list[tuple[str, str, str]] = []
-    trusted = TrustedIdentifiers()
+    joined, groups = _join_observations(observations, reader, skipped)
+    return await _render_observations(joined, groups, sanitizer, skipped)
+
+
+def _join_observations(
+    observations: list[dict[str, Any]], reader: RawMessageReader, skipped: dict[str, int]
+) -> tuple[list[_JoinedObservation], dict[tuple[str, str], _ObservationGroup]]:
+    """只将成功关联的观察纳入实体组；独立的有序列表保持跨组的输入顺序。"""
+    joined: list[_JoinedObservation] = []
+    groups: dict[tuple[str, str], _ObservationGroup] = {}
     seen_keys: set[tuple[str, str, str]] = set()
     for observation in observations:
+        if reason := _observation_source_reason(observation):
+            skipped[reason] = skipped.get(reason, 0) + 1
+            continue
         outcome = str(observation.get("outcome") or "")
         if outcome in _TRAINING_OUTCOME_COUNT:
             skipped[outcome] = skipped.get(outcome, 0) + 1
@@ -551,6 +706,7 @@ async def build_observation_records(
             )
             continue
         raw: dict[str, Any] | None
+        burst_member_ids: list[str] = [msg_id]
         if "burst_msg_ids" in observation:
             # 按键存在性严格分流：显式带 burst_msg_ids（含空列表等坏形态）绝不降级单条路径
             raw_burst = observation["burst_msg_ids"]
@@ -607,6 +763,8 @@ async def build_observation_records(
                 **head_raw,
                 "content": "\n".join(str(m["content"]) for m in member_rows),
             }
+            burst_member_rows = [{**m, "source": source} for m in member_rows]
+            burst_member_ids = list(raw_burst)
         else:
             if reader.is_multi_member_burst(source, msg_id):
                 # 历史/残缺多成员观察缺少 burst_msg_ids：拒绝按单条头消息错配导出
@@ -619,8 +777,122 @@ async def build_observation_records(
                 # join 缺失可能是原文已删/换库：只计数，不拿观察里的残缺字段凑一条
                 skipped["missing_content"] = skipped.get("missing_content", 0) + 1
                 continue
+            burst_member_rows = [{**raw, "source": source}]
+
+        context_rows: list[dict[str, Any]] = []
+        context_ids: list[str] = []
+        if "context_msg_ids" in observation:
+            raw_ctx = observation["context_msg_ids"]
+            if (
+                not isinstance(raw_ctx, list)
+                or not raw_ctx
+                or any(
+                    not isinstance(cid, str) or not cid or cid != cid.strip()
+                    for cid in raw_ctx
+                )
+                or len(set(raw_ctx)) != len(raw_ctx)
+                or bool(set(raw_ctx) & set(burst_member_ids))
+            ):
+                skipped["invalid_context_members"] = (
+                    skipped.get("invalid_context_members", 0) + 1
+                )
+                continue
+            ctx_missing = False
+            ctx_invalid = False
+            raw_session = str(raw.get("session_id") or "").strip()
+            for cid in raw_ctx:
+                craw = reader.lookup(source, cid)
+                if craw is None:
+                    ctx_missing = True
+                    break
+                if (
+                    not raw_session
+                    or str(craw.get("session_id") or "").strip() != raw_session
+                ):
+                    ctx_invalid = True
+                    break
+                context_rows.append({**craw, "source": source})
+            if ctx_missing:
+                skipped["missing_context_content"] = (
+                    skipped.get("missing_context_content", 0) + 1
+                )
+                continue
+            if ctx_invalid:
+                skipped["invalid_context_members"] = (
+                    skipped.get("invalid_context_members", 0) + 1
+                )
+                continue
+            context_rows.sort(key=lambda r: int(r.get("timestamp") or 0))
+            context_ids = list(raw_ctx)
+
         # 仅在成员与基础元数据校验全部通过后才占去重键，防止前序坏记录挡掉同键合法观察
         seen_keys.add(dedupe_key)
+        obs_s_keys: set[str] = set()
+        obs_s_clusters: set[str] = set()
+        incomplete = False
+        for row_item in (*context_rows, *burst_member_rows):
+            rsid = str(row_item.get("session_id") or "")
+            rts = int(row_item.get("timestamp") or 0)
+            if not rsid or rts <= 0:
+                incomplete = True
+            if rsid:
+                sk = compute_session_key(source, rsid)
+                if sk:
+                    obs_s_keys.add(sk)
+                if rts > 0:
+                    sc = compute_session_cluster(source, rsid, rts)
+                    if sc:
+                        obs_s_clusters.add(sc)
+        obs_trusted = TrustedIdentifiers().with_case_id(claimed_case_id).with_fingerprint(batch_fingerprint)
+        obs_trusted = obs_trusted.with_provenance_evidence(
+            session_keys=obs_s_keys,
+            session_clusters=obs_s_clusters,
+            evidence_keys=(
+                safe_prefixed_hash("mid-", f"{source}|{mid}", hex_len=16)
+                for mid in (*burst_member_ids, *context_ids) if mid
+            ),
+        )
+        row = _JoinedObservation(
+            identity=(claimed_case_id, source, msg_id), fingerprint=batch_fingerprint,
+            observation=observation, raw=raw, context_rows=context_rows,
+            burst_member_rows=burst_member_rows, trusted=obs_trusted,
+            incomplete=incomplete or not obs_s_keys or not obs_s_clusters,
+        )
+        joined.append(row)
+        group = groups.setdefault((batch_fingerprint, claimed_case_id), _ObservationGroup())
+        group.members[source, msg_id] = row
+    return joined, groups
+
+
+async def _render_observations(
+    joined: list[_JoinedObservation],
+    groups: dict[tuple[str, str], _ObservationGroup],
+    sanitizer: TrainingSanitizer,
+    skipped: dict[str, int],
+) -> tuple[list[dict[str, Any]], TrustedIdentifiers, list[tuple[str, str, str]]]:
+    records: list[dict[str, Any]] = []
+    identities: list[tuple[str, str, str]] = []
+    trusted = TrustedIdentifiers()
+    for row in joined:
+        claimed_case_id, source, _ = row.identity
+        observation = row.observation
+        raw = row.raw
+        group = groups[row.fingerprint, claimed_case_id]
+        case_ctx = await group.prepare_context(sanitizer, [])
+        sanitized_context: list[dict[str, Any]] = []
+        for craw in row.context_rows:
+            sanitized_context.append(
+                await sanitizer.canonical_input(
+                    content=craw["content"],
+                    sender_name=craw["sender_name"],
+                    sender_id=craw["sender_id"],
+                    session_id=craw["session_id"],
+                    group_name=craw["group_name"],
+                    source=source,
+                    timestamp=craw["timestamp"],
+                    case_ctx=case_ctx,
+                )
+            )
         input_fields = await sanitizer.canonical_input(
             content=raw["content"],
             sender_name=raw["sender_name"],
@@ -629,13 +901,26 @@ async def build_observation_records(
             group_name=raw["group_name"],
             source=source,
             timestamp=raw["timestamp"],
+            case_ctx=case_ctx,
         )
-        include = outcome == "include"
+        include = observation["outcome"] == "include"
+        burst_count = len(row.burst_member_rows)
+        input_fields["context"] = sanitized_context
+        input_fields["burst_count"] = burst_count
+        input_fields["is_burst"] = burst_count >= 2
+        if burst_count >= 2:
+            obs_mode = "burst"
+        elif sanitized_context:
+            obs_mode = "ctx_rescue" if include else "ctx_distractor"
+        else:
+            obs_mode = "standalone"
+        input_fields["mode"] = obs_mode
         label = _label(
             include=include,
             category=str(observation.get("category") or ""),
             key=str(observation.get("key") or ""),
             quote=str(observation.get("quote") or ""),
+            case_ctx=case_ctx,
         )
         if not label["key"]:
             skipped["missing_key"] = skipped.get("missing_key", 0) + 1
@@ -648,13 +933,15 @@ async def build_observation_records(
                 provenance=_provenance(
                     case_id=claimed_case_id,
                     origin="recorder",
-                    batch_fingerprint=batch_fingerprint,
+                    batch_fingerprint=row.fingerprint,
+                    source_kind="real",
+                    trusted=row.trusted,
+                    incomplete_evidence=row.incomplete,
                 ),
             )
         )
-        identities.append((claimed_case_id, source, msg_id))
-        trusted = trusted.with_case_id(claimed_case_id)
-        trusted = trusted.with_fingerprint(batch_fingerprint)
+        identities.append(row.identity)
+        trusted = trusted.merge(row.trusted)
     return records, trusted, identities
 
 
@@ -668,64 +955,27 @@ async def build_records(
 ) -> tuple[list[dict[str, Any]], dict[str, int], TrustedIdentifiers]:
     """构造全部规范记录；返回 (记录, 按来源条数, 写入侧可信白名单)。
 
-    `both` 模式合并同一条 recorder 判定：同一次 recorder `include` 既进用例
-    文件的 `expected`，也写进观察落盘。原文库 join 成功时两条通道会各生成
-    一条记录，其中用例记录缺 `key`/`quote`。这里按「来源消息 + recorder 用例
-    身份」`(case_id, source, msg_id)` 识别重叠，优先保留 join 成功的观察记录；
-    观察不可用（join 失败/被过滤）时用例记录照常保留。同批 `exclude` 只走
-    观察通道，不受影响。
+    先关联观察，再与同批 recorder 用例共享脱敏上下文。覆盖发生在生成标签和
+    登记白名单之前，只有最终输出行的已验证证据进入清单；关联失败时保留用例行。
     回归：`tests/test_export_filter_training.py` 的
     `test_source_both_prefers_joined_observation_over_case_record`。
     """
-    case_records: list[dict[str, Any]] = []
-    case_identities: list[tuple[str, str, str]] = []
-    trusted = TrustedIdentifiers()
-    if library.total:
-        case_records, trusted, case_identities = await build_case_records(
-            library, sanitizer, skipped
-        )
-    observation_records: list[dict[str, Any]] = []
-    observation_identities: list[tuple[str, str, str]] = []
-    if observations:
-        (
-            observation_records,
-            observation_trusted,
-            observation_identities,
-        ) = await build_observation_records(
-            observations, reader, sanitizer, skipped
-        )
-        trusted = TrustedIdentifiers(
-            case_ids=trusted.case_ids | observation_trusted.case_ids,
-            batch_fingerprints=(
-                trusted.batch_fingerprints
-                | observation_trusted.batch_fingerprints
-            ),
-        )
-    joined = set(observation_identities)
-    if joined:
-        kept_records: list[dict[str, Any]] = []
-        for record, identity in zip(case_records, case_identities):
-            if (
-                record["provenance"]["origin"] == "recorder"
-                and identity in joined
-            ):
-                skipped["overlapped_by_observation"] = (
-                    skipped.get("overlapped_by_observation", 0) + 1
-                )
-                continue
-            kept_records.append(record)
-        case_records = kept_records
+    joined, groups = _join_observations(observations, reader, skipped)
+    case_records, case_trusted, _ = await build_case_records(library, sanitizer, skipped, _groups=groups)
+    observation_records, observation_trusted, _ = await _render_observations(joined, groups, sanitizer, skipped)
     records = case_records + observation_records
     counts = {
         "cases": len(case_records),
         "observations": len(observation_records),
     }
-    return records, counts, trusted
+    return records, counts, case_trusted.merge(observation_trusted)
 
 
 def main(argv: list[str] | None = None) -> int:
     configure_stdio()
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(
+        description=__doc__.splitlines()[0], epilog=TRAINING_EVIDENCE_HELP
+    )
     parser.add_argument(
         "--out",
         default=None,
@@ -808,8 +1058,16 @@ def main(argv: list[str] | None = None) -> int:
             skipped["missing_fingerprint"] = obs_stats["missing_fingerprint"]
         if obs_stats["unsafe_fingerprint"]:
             skipped["unsafe_fingerprint"] = obs_stats["unsafe_fingerprint"]
+        for key in ("acceptance_case_forbidden", "invalid_observation_source"):
+            if obs_stats.get(key):
+                skipped[key] = skipped.get(key, 0) + obs_stats[key]
 
     if not library.total and not observations:
+        rejected = dict(skipped)
+        for key, count in library.skipped.items():
+            rejected[key] = rejected.get(key, 0) + count
+        if rejected:
+            print("跳过/缺失：" + "、".join(f"{key} {count}" for key, count in sorted(rejected.items())))
         print(
             "未扫描到任何 classify 用例或观察记录——请核对 --cases-dir /"
             " --observations-dir（空集导出按错误退出，不写空文件）"
@@ -889,10 +1147,18 @@ def main(argv: list[str] | None = None) -> int:
             bad_files=library.bad_files,
             case_errors=library.case_errors,
             extra={
+                "evidence_version": 2,
+                "incomplete_evidence_records": sum(bool(record["provenance"]["incomplete_evidence"]) for record in records),
                 "filter_record_schema": FILTER_RECORD_SCHEMA_VERSION,
                 "missing_key": int(skipped.get("missing_key", 0)),
                 "missing_quote": int(skipped.get("missing_quote", 0)),
                 "observation_files": observation_files,
+                "case_ids": sorted(trusted.case_ids),
+                "evidence_keys": sorted(trusted.evidence_keys),
+                "session_keys": sorted(trusted.session_keys),
+                "session_clusters": sorted(trusted.session_clusters),
+                "parent_case_ids": sorted(trusted.parent_case_ids),
+                "parent_fingerprints": sorted(trusted.parent_fingerprints),
             },
         )
         _data_written, manifest_written = write_export_pair(

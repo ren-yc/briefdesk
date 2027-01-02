@@ -17,7 +17,9 @@ from typing import Any
 import pytest
 
 from briefdesk import paths
+from briefdesk.plugins.benchmark.schema import ClassifyCase, safe_prefixed_hash
 from briefdesk.plugins.benchmark.store import stable_case_id
+from scripts import eval_denominators as eval_denom
 from scripts import export_filter_training as filter_export
 
 
@@ -49,6 +51,8 @@ def _write_classify_cases(cases_dir: Path) -> None:
         "cases": [
             {
                 "id": _classify_id(["m1", "m2"]),
+                "origin": "cards",
+                "source_kind": "real",
                 "batch_fingerprint": "a1b2c3d4e5f60718",
                 "messages": [
                     {
@@ -178,7 +182,7 @@ class TestCaseSource:
         records = _read_records(out)
         assert len(records) == 2
         for record in records:
-            assert record["schema"] == "filter-record-v1"
+            assert record["schema"] == "filter-record-v2"
             assert record["task"] == "filter"
             assert set(record["input"]) == {
                 "content",
@@ -186,13 +190,23 @@ class TestCaseSource:
                 "group_name",
                 "source",
                 "timestamp",
+                "context",
+                "burst_count",
+                "is_burst",
+                "mode",
             }
             assert set(record["label"]) == {"include", "category", "key", "quote"}
             assert set(record["provenance"]) == {
                 "case_id",
                 "origin",
+                "source_kind",
                 "batch_fingerprint",
                 "feature",
+                "session_keys",
+                "session_clusters",
+                "session_cluster",
+                "evidence_keys",
+                "incomplete_evidence",
             }
         include, exclude = records
         assert include["label"]["include"] is True
@@ -241,7 +255,9 @@ class TestCaseSource:
                 == source_case["batch_fingerprint"]
             )
 
-    def test_merged_batch_fingerprints_exclusion(self, tmp_path: Path) -> None:
+    def test_merged_batch_fingerprints_exclusion(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
         # 合并批次：同一文件里旧批 {A,B} 与新批 {C} 各有自己的指纹；训练记录
         # 逐字节保留原指纹后，eval_denominators 传训练指纹可把三条全部剔除
         from scripts.eval_denominators import main as eval_main
@@ -250,6 +266,7 @@ class TestCaseSource:
             return {
                 "id": case_id,
                 "origin": "recorder",
+                "source_kind": "real",
                 "batch_fingerprint": fingerprint,
                 "messages": [
                     {
@@ -257,7 +274,7 @@ class TestCaseSource:
                         "content": f"内容 {msg_id}",
                         "sender_name": "甲",
                         "sender_id": "u1",
-                        "session_id": "s1",
+                        "session_id": f"session-{fingerprint}",
                         "group_name": "测试群",
                         "timestamp": 100,
                         "source": "weflow-legacy",
@@ -316,8 +333,9 @@ class TestCaseSource:
             ]
         )
         assert rc == 2  # 全被剔除 → 对照分母为空，按错误退出（证明剔除生效）
+        assert "对照实验分母为空" in capsys.readouterr().out
         assert not (comparison_out / "comparison_denominator.jsonl").exists()
-        # 只剔除旧批时新批 C 保留
+        # 只剔除旧批时新批 C 保留；单维度清单仍能只读核对，但不能写出。
         rc = eval_main(
             [
                 "--cases-dir",
@@ -325,18 +343,11 @@ class TestCaseSource:
                 "--comparison-only",
                 "--training-fingerprints",
                 old_fp,
-                "--out",
-                str(comparison_out),
             ]
         )
         assert rc == 0
-        rows = [
-            json.loads(line)
-            for line in (comparison_out / "comparison_denominator.jsonl")
-            .read_text(encoding="utf-8")
-            .splitlines()
-        ]
-        assert [row["batch_fingerprint"] for row in rows] == [new_fp]
+        text = capsys.readouterr().out
+        assert "认证降级" in text and f"fp={new_fp}  n=1" in text and old_fp not in text
         # --training-ids 直接读训练 JSONL（load_training_ids 取 provenance.
         # case_id）：三条训练记录全传时对照分母为空；只传旧批两条时保留 C
         rc = eval_main(
@@ -351,6 +362,7 @@ class TestCaseSource:
             ]
         )
         assert rc == 2
+        assert "对照实验分母为空" in capsys.readouterr().out
         old_ids_file = tmp_path / "old-ids.jsonl"
         old_ids_file.write_text(
             "\n".join(
@@ -370,11 +382,18 @@ class TestCaseSource:
                 "--comparison-only",
                 "--training-ids",
                 f"@{old_ids_file}",
-                "--out",
-                str(comparison_out),
             ]
         )
         assert rc == 0
+        text = capsys.readouterr().out
+        assert "认证降级" in text and f"fp={new_fp}  n=1" in text and old_fp not in text
+        assert not comparison_out.exists()
+        # 同一份文件按全证据协议读取，独立会话中的新批可写出。
+        assert eval_main([
+            "--cases-dir", str(cases_dir), "--comparison-only",
+            "--training-jsonl", str(old_ids_file), "--out", str(comparison_out),
+        ]) == 0
+        assert "全证据防泄漏互斥校验通过" in capsys.readouterr().out
         kept = [
             json.loads(line)
             for line in (comparison_out / "comparison_denominator.jsonl")
@@ -395,6 +414,7 @@ class TestCaseSource:
             "cases": [
                 {
                     "id": valid_id,
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "messages": [
                         {
@@ -412,6 +432,7 @@ class TestCaseSource:
                 },
                 {
                     "id": mismatch_id,
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "messages": [
                         {
@@ -467,6 +488,7 @@ class TestCaseSource:
             "cases": [
                 {
                     "id": normal_id,
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "messages": [
                         {
@@ -479,6 +501,7 @@ class TestCaseSource:
                 },
                 {
                     "id": long_id,
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "messages": [
                         {
@@ -544,6 +567,7 @@ class TestCaseSource:
             "cases": [
                 {
                     "id": valid_id,
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "messages": [
                         {
@@ -561,6 +585,7 @@ class TestCaseSource:
                 },
                 {
                     "id": spoof_id,
+                    "origin": "cards",
                     "messages": [
                         {
                             "msg_id": "vm2",
@@ -608,6 +633,7 @@ class TestCaseSource:
             "cases": [
                 {
                     "id": case_id,
+                    "origin": "cards",
                     # 不提供 batch_fingerprint
                     "messages": [
                         {
@@ -663,6 +689,7 @@ class TestCaseSource:
             "cases": [
                 {
                     "id": bad_id,
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "messages": [
                         {"msg_id": "m1", "content": "甲", "source": "weflow-legacy"},
@@ -675,6 +702,7 @@ class TestCaseSource:
                 },
                 {
                     "id": good_id,
+                    "origin": "cards",
                     "batch_fingerprint": "a1b2c3d4e5f60718",
                     "messages": [
                         {"msg_id": "m3", "content": "丙", "source": "weflow-legacy"}
@@ -701,6 +729,60 @@ class TestCaseSource:
         records = _read_records(out)
         assert [record["provenance"]["case_id"] for record in records] == [good_id]
         assert _read_manifest(out)["skipped"]["duplicate_expected_index"] == 1
+
+    def test_out_of_range_expected_indexes_reject_case_and_count_each(self, tmp_path: Path) -> None:
+        case = {
+            "id": _classify_id(["only"]), "origin": "cards",
+            "messages": [{"msg_id": "only", "content": "活动"}],
+            "expected": [{"index": i, "category": "活动通知"} for i in (0, 1, 2)],
+        }
+        (tmp_path / "classify.json").write_text(
+            json.dumps({"feature": "classify", "cases": [case]}), encoding="utf-8"
+        )
+        library = filter_export.load_cases([tmp_path], features=("classify",))
+        assert library.total == 0
+        assert library.skipped["expected_index_out_of_range"] == 2
+
+    @pytest.mark.parametrize("indexes,reason", [
+        ([1], "expected_index_out_of_range"), ([1, 2], "expected_index_out_of_range"),
+        ([-1], "expected_index_out_of_range"), ([False], "invalid_expected_index"),
+        ([True], "invalid_expected_index"), (["0"], "invalid_expected_index"),
+        ([0.0], "invalid_expected_index"), ([0, 0], "duplicate_expected_index"),
+    ])
+    async def test_builder_revalidates_mutated_expected_indexes(
+        self, tmp_path: Path, indexes: list[object], reason: str
+    ) -> None:
+        bad = {
+            "id": "bad", "origin": "cards", "batch_fingerprint": "abcdefabcdefabcd",
+            "parent_case_ids": ["bad-parent"],
+            "messages": [{"msg_id": "bad-message", "content": "不应导出", "session_id": "bad-room", "timestamp": 100}],
+            "expected": [{"index": 0, "category": "活动通知"}],
+        }
+        good = {
+            "id": "valid", "origin": "cards", "batch_fingerprint": "abcdabcdabcdabcd",
+            "messages": [{"msg_id": mid, "content": mid} for mid in ("first", "last")],
+            "expected": [{"index": 1, "category": "学术"}],
+        }
+        path = tmp_path / "classify.json"
+        path.write_text(json.dumps({"feature": "classify", "cases": [bad, good]}), encoding="utf-8")
+        library = filter_export.load_cases([tmp_path])
+        case = library.cases[0].case
+        assert isinstance(case, ClassifyCase)
+        case.expected = [case.expected[0].model_copy(update={"index": i}) for i in indexes]
+        skipped: dict[str, int] = {}
+        rows, trusted, identities = await filter_export.build_case_records(
+            library, filter_export.TrainingSanitizer(pseudonymize_names=False), skipped
+        )
+        assert [row["label"]["include"] for row in rows] == [False, True]
+        assert identities == [("valid", "bench", "first"), ("valid", "bench", "last")]
+        assert trusted.case_ids == {"valid"} and trusted.batch_fingerprints == {good["batch_fingerprint"]}
+        assert not trusted.parent_case_ids and not trusted.session_keys and not trusted.session_clusters
+        assert trusted.evidence_keys == set(rows[0]["provenance"]["evidence_keys"])
+        bad["expected"] = [{"index": i, "category": "活动通知"} for i in indexes]
+        path.write_text(json.dumps({"feature": "classify", "cases": [bad]}), encoding="utf-8")
+        scanned = filter_export.load_cases([tmp_path])
+        assert scanned.total == 0
+        assert skipped[reason] == scanned.skipped[reason] == (1 if reason == "duplicate_expected_index" else len(indexes))
 
 
 class TestObservationSource:
@@ -1031,6 +1113,7 @@ class TestObservationSource:
                         {
                             "id": case_id,
                             "origin": "recorder",
+                            "source_kind": "real",
                             "batch_fingerprint": fingerprint,
                             "messages": [{"msg_id": msg_id, "content": "内容"}],
                             "expected": [],
@@ -1992,8 +2075,177 @@ class TestObservationSource:
         assert hashlib.sha256(db_path.read_bytes()).hexdigest() == before
 
 
+def _recorder_message(msg_id: str, name: str, content: str) -> dict[str, Any]:
+    return {
+        "source": "weflow-legacy", "msg_id": msg_id, "session_id": "room", "group_name": "虚构测试群",
+        "sender_id": "person-" + msg_id, "sender_name": name, "content": content, "timestamp": 100,
+    }
+
+
+def _export_recorder(
+    tmp_path: Path, messages: list[dict[str, Any]], raw: list[dict[str, Any]],
+    observations: list[dict[str, Any]], *, source: str = "both", case_fields: dict[str, Any] | None = None,
+) -> Path:
+    cases = tmp_path / "cases"
+    cases.mkdir()
+    case_id = _classify_id([msg["msg_id"] for msg in messages])
+    fingerprint = "a1b2c3d4e5f60718"
+    case = {
+        "id": case_id, "origin": "recorder", "source_kind": "real", "batch_fingerprint": fingerprint,
+        "messages": messages, "expected": [{"index": i, "category": "活动通知"} for i in range(len(messages))],
+        **(case_fields or {}),
+    }
+    (cases / "classify.fromweb.json").write_text(json.dumps({"feature": "classify", "cases": [case]}), encoding="utf-8")
+    obs_dir = tmp_path / "observations"
+    _write_observations(obs_dir, [
+        {**_observation(msg_id=row["msg_id"], outcome="include", category="活动通知",
+                        case_id=case_id, batch_fingerprint=fingerprint), **row}
+        for row in observations
+    ])
+    db = tmp_path / "raw.sqlite"
+    _make_raw_db(db, raw)
+    out = tmp_path / "out"
+    args = ["--cases-dir", str(cases), "--observations-dir", str(obs_dir), "--db-path", str(db), "--out", str(out)]
+    if source != "both":
+        args.extend(["--source", source])
+    assert filter_export.main(args) == 0
+    return out
+
+
+def _assert_manifest_evidence(records: list[dict[str, Any]], manifest: dict[str, Any]) -> None:
+    provenance = [record["provenance"] for record in records]
+    assert manifest["records"] == len(records)
+    assert manifest["case_ids"] == sorted({p["case_id"] for p in provenance})
+    assert manifest["fingerprints"] == sorted({p["batch_fingerprint"] for p in provenance})
+    assert manifest["incomplete_evidence_records"] == sum(p["incomplete_evidence"] for p in provenance)
+    for field in ("parent_case_ids", "parent_fingerprints", "session_keys", "session_clusters", "evidence_keys"):
+        assert manifest[field] == sorted({item for p in provenance for item in p.get(field, [])})
+
+
 class TestMixedSourcesAndSafety:
     """both 来源合并、PII 自检中止、空集退出码。"""
+
+    @pytest.mark.parametrize("source", ["both", "observations"])
+    @pytest.mark.parametrize("ambiguous", [False, True])
+    def test_independent_observations_share_case_entities_only(
+        self, tmp_path: Path, source: str, ambiguous: bool
+    ) -> None:
+        mention = "@虚构乙名"
+        messages = [
+            _recorder_message("first", "虚构乙名" if ambiguous else "虚构甲名", "甲段请找" + mention),
+            _recorder_message("last", "虚构乙名", "乙段独立正文"),
+        ]
+        out = _export_recorder(
+            tmp_path, [{**msg, "sender_id": ""} for msg in messages], messages,
+            [{"msg_id": "first", "key": mention, "quote": "请找" + mention}, {"msg_id": "last"}], source=source,
+        )
+        first, last = _read_records(out)
+        assert first["input"]["sender_name"] != last["input"]["sender_name"]
+        replacement = "[PERSON]" if ambiguous else last["input"]["sender_name"]
+        assert first["input"]["content"] == "甲段请找@" + replacement
+        assert first["label"]["key"] == "@" + replacement
+        assert first["label"]["quote"] == "请找@" + replacement
+        assert last["input"]["content"] == "乙段独立正文"
+        assert first["input"]["context"] == last["input"]["context"] == []
+        assert "虚构乙名" not in json.dumps([first, last], ensure_ascii=False)
+        manifest = _read_manifest(out)
+        _assert_manifest_evidence([first, last], manifest)
+        assert manifest["counts"] == {"cases": 0, "observations": 2}
+        assert manifest["skipped"].get("overlapped_by_observation", 0) == (2 if source == "both" else 0)
+
+    def test_only_valid_same_batch_and_case_observations_share_entities(self, tmp_path: Path) -> None:
+        primary = _recorder_message("primary", "虚构甲名", "请找@虚构甲名")
+        raw = [primary] + [
+            _recorder_message(mid, "虚构甲名", "独立正文")
+            for mid in ("other-case", "other-batch", "invalid", "untrusted")
+        ]
+        raw.append({**_recorder_message("foreign", "虚构甲名", "不同会话"), "session_id": "another"})
+        out = _export_recorder(tmp_path, [primary], raw, [
+            {"msg_id": "other-case", "case_id": _classify_id(["other-case"])},
+            {"msg_id": "invalid", "context_msg_ids": ["foreign"]},
+            {"msg_id": "untrusted", "origin": "manual"},
+            {"msg_id": "primary"},
+            {"msg_id": "other-batch", "batch_fingerprint": "abcdefabcdefabcd"},
+        ], case_fields={"parent_case_ids": ["parent-sample"]})
+        records = _read_records(out)
+        other_case, current, other_batch = records
+        assert current["input"]["content"] == "请找@" + current["input"]["sender_name"]
+        assert current["provenance"]["parent_case_ids"] == ["parent-sample"]
+        assert all("parent_case_ids" not in row["provenance"] for row in (other_case, other_batch))
+        manifest = _read_manifest(out)
+        assert manifest["skipped"]["invalid_context_members"] == 1
+        assert manifest["skipped"]["acceptance_case_forbidden"] == 1
+        _assert_manifest_evidence(records, manifest)
+
+    def test_case_fallback_and_join_share_entities_in_both_directions(self, tmp_path: Path) -> None:
+        messages = [
+            _recorder_message("first", "", "用例甲段"),
+            _recorder_message("last", "虚构乙名", "乙段@虚构甲名"),
+        ]
+        raw = [_recorder_message("first", "虚构甲名", "甲段@虚构乙名")]
+        out = _export_recorder(tmp_path, messages, raw, [
+            {"msg_id": "first", "key": "虚构乙名", "quote": "@虚构乙名"}, {"msg_id": "last"},
+        ])
+        fallback, joined = _read_records(out)
+        assert fallback["input"]["content"] == "乙段@" + joined["input"]["sender_name"]
+        assert joined["input"]["content"] == "甲段@" + fallback["input"]["sender_name"]
+        assert joined["label"]["quote"] == "@" + fallback["input"]["sender_name"]
+        assert joined["label"]["key"] == fallback["input"]["sender_name"]
+        assert fallback["input"]["context"] == joined["input"]["context"] == []
+        assert _read_manifest(out)["skipped"]["missing_content"] == 1
+
+    @pytest.mark.parametrize("collision", ["parent_case_ids", "parent_fingerprints", "case-member", "observation-member"])
+    def test_joined_evidence_matches_manifest_and_disjoint_cli(
+        self, tmp_path: Path, collision: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        primary = _recorder_message("primary", "虚构甲名", "活动消息")
+        case_msg = dict(primary)
+        observation: dict[str, Any] = {"msg_id": "primary", "key": "活动", "quote": "活动消息"}
+        raw = [primary]
+        fields: dict[str, list[str]] = {}
+        evaluation: dict[str, Any] = {
+            "id": "independent", "origin": "cards", "source_kind": "real", "batch_fingerprint": "abcdefabcdefabcd",
+            "messages": [{**primary, "msg_id": "independent", "session_id": "independent-room"}],
+        }
+        incomplete = collision.endswith("-member")
+        if incomplete:
+            case_msg.update(member_msg_ids=["primary", "case-member"], is_burst=True)
+            extra = _recorder_message("observation-member", "虚构乙名", "观察上下文")
+            raw.append(extra)
+            observation["context_msg_ids"] = ["observation-member"]
+            # 两个方向各有一侧缺时间戳；合并后即使另一侧有日桶，也不能宣称完整。
+            (case_msg if collision == "case-member" else extra)["timestamp"] = 0
+            evaluation["messages"][0]["msg_id"] = collision
+        else:
+            fields[collision] = [evaluation["id" if collision == "parent_case_ids" else "batch_fingerprint"]]
+        out = _export_recorder(tmp_path, [case_msg], raw, [observation], case_fields=fields)
+        records = _read_records(out)
+        assert len(records) == 1 and records[0]["label"]["key"] == "活动"
+        prov = records[0]["provenance"]
+        manifest = _read_manifest(out)
+        assert manifest["counts"] == {"cases": 0, "observations": 1}
+        assert manifest["skipped"]["overlapped_by_observation"] == 1
+        _assert_manifest_evidence(records, manifest)
+        for field, values in fields.items():
+            assert prov[field] == values
+        if incomplete:
+            assert set(prov["evidence_keys"]) == {
+                safe_prefixed_hash("mid-", "weflow-legacy|" + mid, hex_len=16)
+                for mid in ("primary", "case-member", "observation-member")
+            }
+        assert prov["incomplete_evidence"] is incomplete
+        eval_dir = tmp_path / "evaluation"
+        eval_dir.mkdir()
+        eval_file = eval_dir / "classify.json"
+        for expected in (1, 0):
+            eval_file.write_text(json.dumps({"feature": "classify", "cases": [evaluation]}), encoding="utf-8")
+            for option, path in (("--training-jsonl", out / "filter_training.jsonl"),
+                                 ("--training-manifest", out / "filter_training.jsonl.manifest.json")):
+                capsys.readouterr()
+                assert eval_denom.main(["--cases-dir", str(eval_dir), option, str(path)]) == expected
+                assert ("认证降级" in capsys.readouterr().out) is incomplete
+            evaluation.update(id="unrelated", batch_fingerprint="dcbaabcdefabcdef")
+            evaluation["messages"][0]["msg_id"] = "unrelated"
 
     def test_source_both_combines(self, tmp_path: Path) -> None:
         cases_dir = tmp_path / "cases"

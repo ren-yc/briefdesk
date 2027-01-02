@@ -446,6 +446,10 @@ async def _resync_dedup_cache(ids: list[str], verified: int) -> None:
             source=row["source"] or "",
             source_quote=row["source_quote"] or "",
             allow_image_shortcut=row.get("allow_image_shortcut"),
+            source_msg_id=row.get("source_msg_id", ""),
+            member_msg_ids=row.get("member_msg_ids", ()),
+            session_id=row.get("session_id", ""),
+            msg_time=row.get("msg_time", 0),
         )
 
 

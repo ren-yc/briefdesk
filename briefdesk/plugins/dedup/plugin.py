@@ -133,6 +133,9 @@ class DedupPlugin(StagePlugin):
                 if unit is not None
                 else [(msg.source, msg.msg_id, msg.content)]
             )
+            query_member_ids = tuple(
+                dict.fromkeys(mid for _source, mid, _content in member_rows if mid)
+            )
             burst_id = unit.unit_id if unit is not None else msg.msg_id
             image_urls = (
                 list(unit.merged_image_urls)
@@ -165,6 +168,7 @@ class DedupPlugin(StagePlugin):
                         is_duplicate=dedup_result.is_duplicate,
                         candidate=candidate,
                         judgment_known=dedup_result.judgment_known,
+                        query_member_msg_ids=query_member_ids,
                     )
                 )
             if dedup_result.is_duplicate:
@@ -204,7 +208,7 @@ class DedupPlugin(StagePlugin):
                     msg.msg_id,
                     msg.content,
                 )
-            # 内存同步追加（含预计算向量、图片集合、源名、原文与纯图短路资格）；向量落库由 after_run 批量完成
+            # 内存同步追加（含预计算向量、图片集合、源名、原文、纯图短路资格与底层证据）；向量落库由 after_run 批量完成
             self._engine.add_to_cache(
                 item_id,
                 title,
@@ -213,6 +217,10 @@ class DedupPlugin(StagePlugin):
                 source=msg.source,
                 source_quote=msg.content,
                 allow_image_shortcut=allow_shortcut,
+                source_msg_id=msg.msg_id,
+                member_msg_ids=query_member_ids,
+                session_id=msg.session_id,
+                msg_time=msg.timestamp,
             )
             batch.inserted.append(
                 InsertedRow(
@@ -220,7 +228,7 @@ class DedupPlugin(StagePlugin):
                     msg=msg,
                     result=result,
                     title=title,
-                    member_msg_ids=tuple(mid for _s, mid, _c in member_rows),
+                    member_msg_ids=query_member_ids,
                     is_pure_image_only=allow_shortcut,
                 )
             )

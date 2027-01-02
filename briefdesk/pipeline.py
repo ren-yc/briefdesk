@@ -21,9 +21,8 @@ from datetime import UTC, datetime
 
 from briefdesk import announcements
 from briefdesk.burst import (
-    BURST_MAX_GAP_SECONDS,
-    BURST_MAX_SPAN_SECONDS,
     build_burst_units,
+    burst_params_for_debounce,
     is_article_message,
 )
 from briefdesk.config import config
@@ -588,15 +587,14 @@ async def process_all_batches(
             for stage in enrich_stages:
                 await stage.run(bctx, ctx)
 
-            debounce = int(config.realtime_burst_debounce_seconds)
-            max_gap = max(BURST_MAX_GAP_SECONDS, debounce)
-            max_span = max(BURST_MAX_SPAN_SECONDS, debounce * 2)
+            burst_params = burst_params_for_debounce(
+                int(config.realtime_burst_debounce_seconds)
+            )
             units, unit_vision_images = build_burst_units(
                 bctx.messages,
                 vision_images=bctx.vision_images,
                 raw_pure_image_flags=raw_pure_image_flags,
-                max_gap_seconds=max_gap,
-                max_span_seconds=max_span,
+                **burst_params,
                 vision_max_images=config.ai_vision_max_images,
             )
             bctx.classify_units = units

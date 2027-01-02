@@ -14,6 +14,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from briefdesk.plugins.benchmark.store import stable_case_id
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +28,8 @@ def _write_cases(cases_dir: Path) -> None:
         "cases": [
             {
                 "id": stable_case_id("dedup", ["a", "b"]),
+                "origin": "cards",
+                "source_kind": "real",
                 "batch_fingerprint": "a1b2c3d4e5f60718",
                 "items": [{"msg_id": "a", "content": "甲内容"}],
                 "query": {"msg_id": "b", "content": "乙内容"},
@@ -38,6 +42,8 @@ def _write_cases(cases_dir: Path) -> None:
         "cases": [
             {
                 "id": stable_case_id("merge", ["h", "t"]),
+                "origin": "cards",
+                "source_kind": "real",
                 "batch_fingerprint": "a1b2c3d4e5f60718",
                 "head": {"msg_id": "h", "content": "头内容"},
                 "tail": {"msg_id": "t", "content": "尾内容"},
@@ -50,7 +56,8 @@ def _write_cases(cases_dir: Path) -> None:
         "cases": [
             {
                 "id": stable_case_id("classify", ["m"]),
-                "origin": "manual",
+                "origin": "cards",
+                "source_kind": "real",
                 "batch_fingerprint": "a1b2c3d4e5f60718",
                 "messages": [
                     {
@@ -69,6 +76,7 @@ def _write_cases(cases_dir: Path) -> None:
             {
                 "id": "c-recorder",
                 "origin": "recorder",
+                "source_kind": "real",
                 "batch_fingerprint": "0123456789abcdef",
                 "messages": [{"msg_id": "m2", "content": "内容"}],
                 "expected": [],
@@ -111,6 +119,46 @@ def _run(
         timeout=180,
         check=False,
     )
+
+
+@pytest.mark.parametrize("exporter,fmt", [("filter", None), ("judge", "sft"), ("judge", "canonical")])
+def test_export_help_matches_records_and_manifest(
+    exporter: str, fmt: str | None, tmp_path: Path
+) -> None:
+    cases_dir = tmp_path / "cases"
+    _write_cases(cases_dir)
+    script = REPO_ROOT / "scripts" / f"export_{exporter}_training.py"
+    env = _clean_env(tmp_path)
+    help_result = _run(script, ["--help"], cwd=tmp_path, env=env)
+    assert help_result.returncode == 0, help_result.stderr
+    help_text = "".join(help_result.stdout.split())
+    assert "全证据互斥" in help_text and "JSONL或manifest" in help_text
+    out = tmp_path / "training.jsonl"
+    args = ["--cases-dir", str(cases_dir), "--out", str(out)]
+    args.extend(["--format", fmt] if fmt else ["--source", "cases"])
+    result = _run(script, args, cwd=tmp_path, env=env)
+    assert result.returncode == 0, result.stderr + result.stdout
+    rows = [json.loads(line) for line in out.read_bytes().split(b"\n") if line]
+    manifest = json.loads((tmp_path / "training.jsonl.manifest.json").read_bytes())
+    assert manifest["records"] == len(rows) > 0
+    assert manifest["masking_policy_version"] == "training-export-v2"
+    assert manifest["evidence_version"] == 2
+    if fmt is None:
+        assert manifest["filter_record_schema"] == "filter-record-v2"
+        assert "filter-record-v1" not in help_text and "canonical" in help_text
+        assert all(row["schema"] == manifest["filter_record_schema"] for row in rows)
+        assert manifest["filter_record_schema"] in help_text
+    else:
+        assert manifest["format"] == fmt
+        assert "--format{sft,canonical}" in help_text
+        assert "预留attach采集" in help_text
+        assert set(manifest["counts"]) == {"dedup", "merge", "attach"}
+        assert "dedup/merge/attach" in help_text
+        if fmt == "canonical":
+            assert all(row["schema"] == "judge-canonical-v1" for row in rows)
+            assert rows[0]["schema"] in help_text
+        else:
+            assert all("messages" in row and "schema" not in row for row in rows)
 
 
 def test_judge_export_runs_directly_without_pythonpath(tmp_path: Path) -> None:
@@ -184,6 +232,7 @@ def test_package_import_does_not_mutate_sys_path(tmp_path: Path) -> None:
         "import scripts.export_judge_training\n"
         "import scripts.export_filter_training\n"
         "import scripts.eval_denominators\n"
+        "import scripts.build_offline_candidates\n"
         "assert sys.path == before, (before, sys.path)\n"
         "print('ok')\n"
     )

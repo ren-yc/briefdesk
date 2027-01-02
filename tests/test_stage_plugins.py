@@ -506,11 +506,23 @@ class TestMergeAfterRunReembed:
         ), patch(
             "briefdesk.db.get_item_title_snapshot",
             AsyncMock(return_value=("合并后标题", "", "合并后原文", "", 0)),
+        ), patch(
+            "briefdesk.db.get_item_texts_by_ids",
+            AsyncMock(return_value=[{
+                "source_msg_id": "head",
+                "member_msg_ids": ("head", "part"),
+                "session_id": "session",
+                "msg_time": 120,
+            }]),
         ):
             await MergePlugin().after_run(batch, SimpleNamespace(dedup=engine))
         assert engine._cache[0].title == "合并后标题"
         assert engine._cache[0].source_quote == "合并后原文"
         assert engine._cache[0].embedding == vec
+        assert engine._cache[0].source_msg_id == "head"
+        assert engine._cache[0].member_msg_ids == ("head", "part")
+        assert engine._cache[0].session_id == "session"
+        assert engine._cache[0].msg_time == 120
 
     async def test_after_run_noop_without_queue_or_service(self):
         from types import SimpleNamespace

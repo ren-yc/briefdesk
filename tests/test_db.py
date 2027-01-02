@@ -963,12 +963,15 @@ class TestUpsertSession:
 
     async def test_concurrent_upserts_same_session_no_error(self):
         # 多源并发刷新同一会话：UPSERT 原子执行，不抛主键冲突、不产生重复行
-        async def run():
-            await self._upsert("weflow-legacy", "s1", f"群{id(self)}", True)
-
         import asyncio
 
-        await asyncio.gather(run(), run(), run())
+        # 并发协程不能各自重入 patch("briefdesk.db.get_db")，否则退出交错会把
+        # briefdesk.db.get_db 永久留在已关闭的 :memory: 连接桩上污染后续用例
+        async def run():
+            await upsert_session("weflow-legacy", "s1", f"群{id(self)}", True)
+
+        with patch("briefdesk.db.get_db", new=AsyncMock(return_value=self.db)):
+            await asyncio.gather(run(), run(), run())
         rows = await self._all()
         assert len(rows) == 1
 

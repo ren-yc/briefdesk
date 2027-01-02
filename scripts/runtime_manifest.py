@@ -13,7 +13,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 
-#: 必须随包分发的运行时资源（相对仓库根）：核心 SPA 3 + 插件前端 8 + 示例用例 4
+#: 必须随包分发的运行时资源（相对仓库根）：核心 SPA 3 + 插件前端 8 + 示例用例 5
 REQUIRED = [
     "briefdesk/ui/index.html",
     "briefdesk/ui/app.js",
@@ -29,6 +29,7 @@ REQUIRED = [
     "briefdesk/plugins/benchmark/cases/classify.example.json",
     "briefdesk/plugins/benchmark/cases/dedup.example.json",
     "briefdesk/plugins/benchmark/cases/merge.example.json",
+    "briefdesk/plugins/benchmark/cases/attach.example.json",
     "briefdesk/plugins/benchmark/cases/title.example.json",
 ]
 

@@ -10,6 +10,7 @@ from briefdesk.logger import fmt_dur
 from briefdesk.plugins.benchmark.metrics import (
     DEDUP_CHANNELS,
     TITLE_SOFT_RATIO,
+    AttachCaseEval,
     BinaryCaseEval,
     ClassifyCaseEval,
     TitleCaseEval,
@@ -19,6 +20,7 @@ _FEATURE_TITLES = {
     "classify": "分类",
     "dedup": "去重",
     "merge": "合并",
+    "attach": "附着",
     "title": "标题",
 }
 
@@ -48,6 +50,16 @@ _FEATURE_METRIC_LABELS: dict[str, list[tuple[str, str]]] = {
         ("recall", "召回率(合并)"),
         ("f1", "F1"),
     ],
+    "attach": [
+        ("accuracy", "准确率"),
+        ("precision", "精确率(附着)"),
+        ("recall", "召回率(附着)"),
+        ("f1", "F1"),
+        ("false_positive_rate", "误附着率(FPR)"),
+        ("retrieval_positive_recall", "候选正例召回率"),
+        ("retrieval_decision_accuracy", "候选检索准确率"),
+        ("writeback_accuracy", "写回正确率"),
+    ],
     "title": [
         ("keyword_hit_rate", "关键词命中率"),
         ("char_similarity_mean", "字符相似度均值"),
@@ -68,6 +80,10 @@ _RATE_KEYS = {
     "time_point_recall_clock_ex_echo",
     "failure_rate", "summary_fill_rate",
     "accuracy", "precision", "recall", "f1", "ai_judged_rate",
+    "false_positive_rate",
+    "retrieval_positive_recall",
+    "retrieval_decision_accuracy",
+    "writeback_accuracy",
     "keyword_hit_rate",
     # 字符相似度是 0~1 的比值，按比例显示才与同表的其它比率可比
     "char_similarity_mean", "char_similarity_p50",
@@ -135,6 +151,18 @@ def render_case_lines(feature: str, evals: list[Any]) -> list[str]:
             # 指标归因需要区分「判官判不合并」与「门直接拦下」两种不合并
             skip = "（预筛跳过，未触发 AI）" if e.skipped else ""
             detail = f"判定 {e.predicted}，期望 {e.expected}{skip}"
+        elif feature == "attach":
+            assert isinstance(e, AttachCaseEval)
+            mark = "✔" if e.predicted == e.expected else "✘"
+            extras: list[str] = []
+            if e.retrieval_decision_tested:
+                extras.append(
+                    "检索=" + ("命中" if e.retrieval_decision_hit else "失配")
+                )
+            if e.writeback_tested:
+                extras.append("写回=" + ("通过" if e.writeback_ok else "失败"))
+            suffix = f"（{'，'.join(extras)}）" if extras else ""
+            detail = f"判定 {e.predicted}，期望 {e.expected}{suffix}"
         elif feature == "title":
             assert isinstance(e, TitleCaseEval)
             if e.output is None:
@@ -325,6 +353,40 @@ def feature_extra_rows(feature: str, summary: dict[str, Any]) -> list[tuple[str,
                 rows.append(
                     ("余弦链路跑通", f"{summary.get('cosine_cases', 0)} 条（配置与实走不一致时核对）")
                 )
+        return rows
+    if feature == "attach":
+        rows = [
+            (
+                "混淆矩阵",
+                (
+                    f"TP {_count_text(summary, 'tp', unit='')}"
+                    f" / FP {_count_text(summary, 'fp', unit='')}"
+                    f" / TN {_count_text(summary, 'tn', unit='')}"
+                    f" / FN {_count_text(summary, 'fn', unit='')}"
+                ),
+            )
+        ]
+        if summary.get("retrieval_positive_tested"):
+            rows.append(
+                (
+                    "候选正例召回",
+                    f"{summary.get('retrieval_positive_hits', 0)}/{summary['retrieval_positive_tested']} 条",
+                )
+            )
+        if summary.get("retrieval_decision_tested"):
+            rows.append(
+                (
+                    "候选检索判定",
+                    f"{summary.get('retrieval_decision_hits', 0)}/{summary['retrieval_decision_tested']} 条",
+                )
+            )
+        if summary.get("writeback_tested"):
+            rows.append(
+                (
+                    "模拟写回校验",
+                    f"{summary.get('writeback_ok', 0)}/{summary['writeback_tested']} 条通过",
+                )
+            )
         return rows
     if feature != "title":
         # 未知功能不猜模板：静默落进 title 分支会印出「用例构成 关键词 …」这种

@@ -154,10 +154,10 @@ class TestPluginSetup:
         assert "/api/benchmark/export-recorded" in paths
         assert assets == [("benchmark", str(BenchmarkPlugin().asset_dir()))]
         assert BenchmarkPlugin.dependencies == ("ai_provider",)
-        # 同时注册为阶段插件（slot=post_insert，priority=1，在 merge 阶段之后）
+        # 同时注册为阶段插件（slot=post_insert，priority=100，排在全部业务后置阶段之后）
         assert len(stages) == 1
         assert stages[0].slot == "post_insert"
-        assert stages[0].priority == 1
+        assert stages[0].priority == 100
 
 
 class TestStore:
@@ -436,6 +436,23 @@ class TestStore:
         remaining = await bench_store.list_fromweb()
         assert {c["feature"] for c in remaining} == {"dedup", "title"}
         assert await bench_store.delete_all_fromweb() == 2
+
+    async def test_list_and_delete_all_schema_features(self):
+        from briefdesk.plugins.benchmark.schema import FEATURES
+
+        assert bench_store.FEATURES is FEATURES
+        for feature in (*FEATURES, "replay"):
+            bench_store.fromweb_path(feature).write_text(
+                json.dumps({"feature": feature, "cases": [{"id": feature}]}), encoding="utf-8"
+            )
+        cases = await bench_store.list_fromweb()
+        assert tuple(c["feature"] for c in cases) == FEATURES
+        assert await bench_store.delete_all_fromweb() == len(FEATURES) == 5
+        assert list(self.cases_dir.iterdir()) == [bench_store.fromweb_path("replay")]
+        # 模拟枚举变化，避免另一份恰好同序的私有列表也能通过。
+        with patch.object(bench_store, "FEATURES", ("replay",)):
+            assert [c["feature"] for c in await bench_store.list_fromweb()] == ["replay"]
+            assert await bench_store.delete_all_fromweb() == 1
 
     async def test_list_invalid_file_skipped(self):
         path = self.cases_dir / "classify.fromweb.json"
@@ -975,6 +992,22 @@ class BuildCasesTest(unittest.TestCase):
         assert falses[0]["tail"]["msg_id"] == "msg-t2"
 
 
+def test_recorded_export_toast_includes_classification_count() -> None:
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("JavaScript 运行时不可用")
+    source = (Path(__file__).resolve().parent.parent / "briefdesk/plugins/benchmark/ui/ui.js").read_text(encoding="utf-8")
+    assert "recordedCountsText(data.counts || {})" in source
+    start = source.index("  function recordedCountsText(c)")
+    end = source.index("\n  }", start) + len("\n  }")
+    code = source[start:end] + "\nprocess.stdout.write(recordedCountsText({classify:3}));"
+    result = subprocess.run([node, "-e", code], capture_output=True, text=True, encoding="utf-8", errors="replace", check=True)
+    assert result.stdout == "分类3 / 去重0 / 合并0 / 附着0 / 标题0"
+
+
 class TestImportCurrent:
     """POST /api/benchmark/import-current：导出四类 cases/*.fromweb.json（内存连接）。"""
 
@@ -1052,6 +1085,172 @@ class TestImportCurrent:
         await self.conn.close()
         store_patcher.stop()
         self._tmp.cleanup()
+
+    async def test_import_current_preserves_non_head_and_absorbed_members(self, monkeypatch):
+        row = await briefdesk_db._fetchone(self.conn, "SELECT id FROM items WHERE source_msg_id='m5'")
+        assert row is not None
+        await self.conn.executemany(
+            "INSERT INTO burst_members (burst_id,item_id,source,msg_id,member_idx,created_at) VALUES (?,?,?,?,?,?)",
+            [("fixture-burst", row["id"], "bench", mid, index, "2026-01-01") for index, mid in enumerate(("m5-tail", "absorbed-message"), 1)],
+        )
+        await self.conn.commit()
+
+        def build_classify(rows):
+            assert not briefdesk_db.storage_lock.locked()
+            return bench_store.build_classify_cases_from_rows(rows)
+
+        monkeypatch.setitem(bench_store.CASE_BUILDERS, "classify", build_classify)
+        with patch.object(config, "merge_window_minutes", 10):
+            result = await bench_router.import_current_list(
+                category=None, verified="unverified", q=None, source_group=None,
+                min_msg_time=None, hide_expired=False, filter_now=None,
+            )
+        features = ("classify", "dedup", "merge", "title")
+        assert set(result["paths"]) == set(features)
+        for feature in features:
+            path = self.cases_dir / f"{feature}.fromweb.json"
+            assert Path(result["paths"][feature]) == path
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            assert payload["feature"] == feature
+            found = []
+            for case in payload["cases"]:
+                assert case["source_kind"] == "real" and case["origin"] == "cards"
+                messages = case.get("messages", []) if feature == "classify" else case.get("items", []) + ([case["query"]] if "query" in case else []) if feature == "dedup" else [case["head"], case["tail"]] if feature == "merge" else [case["message"]]
+                found.extend(message for message in messages if message.get("source_msg_id") == "m5")
+            assert found, feature
+            for message in found:
+                assert set(message["member_msg_ids"]) == {"m5", "m5-tail", "absorbed-message"}
+                assert message["session_id"] == "s2" and message["source"] == "bench"
+
+    @pytest.mark.parametrize(
+        "merge_expected", [True, False], ids=["same-subject", "different-subject"]
+    )
+    async def test_import_current_pairs_merge_only_within_source(self, merge_expected):
+        templates = self._FIXTURE[4:6] if merge_expected else self._FIXTURE[6:8]
+        sources = ("qqflow", "weflow")
+        expected_contents = {}
+        # 时间交错时，漏掉来源的分组会把跨源卡配在一起，并漏掉合法同源对。
+        for source_index, source in enumerate(sources):
+            for part, template in enumerate(templates):
+                msg_id = f"{source}-part-{part}"
+                content = f"{source} 示例：{template['source_quote']}"
+                expected_contents[msg_id] = content
+                item_id = await insert_item({
+                    **template, "source": source, "source_msg_id": msg_id,
+                    "session_id": "shared-session", "source_group": "配对测试群",
+                    "msg_time": 4000 + part * 200 + source_index * 100,
+                    "source_quote": content, "content_hash": f"{source}-hash-{part}",
+                })
+                await self.conn.executemany(
+                    "INSERT INTO burst_members (burst_id,item_id,source,msg_id,member_idx,created_at) VALUES (?,?,?,?,?,?)",
+                    [(msg_id, item_id, source, f"{msg_id}-{suffix}", index, "2026-01-01")
+                     for index, suffix in enumerate(("burst", "absorbed"), 1)],
+                )
+        await self.conn.commit()
+
+        with patch.object(config, "merge_window_minutes", 10):
+            result = await bench_router.import_current_list(
+                category=None, verified="unverified", q=None, source_group="配对测试群",
+                min_msg_time=None, hide_expired=False, filter_now=None,
+            )
+        payload = json.loads(Path(result["paths"]["merge"]).read_text(encoding="utf-8"))
+        cases = payload["cases"]
+        for case in cases:
+            assert case["head"]["source"] == case["tail"]["source"]
+            assert case["expected"] == {"merge": merge_expected}
+            assert case["source_kind"] == "real" and case["origin"] == "cards"
+            for message in (case["head"], case["tail"]):
+                msg_id = message["source_msg_id"]
+                assert message["content"] == expected_contents[msg_id]
+                assert message["session_id"] == "shared-session"
+                assert message["member_msg_ids"] == [msg_id, f"{msg_id}-burst", f"{msg_id}-absorbed"]
+                assert message["burst_msg_ids"] == message["member_msg_ids"]
+                assert message["is_burst"] is True
+        assert result["cards"] == 4 and result["counts"]["merge"] == len(cases) == 2
+        assert {(case["head"]["source_msg_id"], case["tail"]["source_msg_id"]) for case in cases} == {
+            (f"{source}-part-0", f"{source}-part-1") for source in sources
+        }
+
+    async def test_import_current_keeps_snapshot_during_absorption(self, monkeypatch):
+        common = {
+            "source": "bench", "session_id": "demo", "source_group": "示例群",
+            "category": "活动通知",
+        }
+        survivor = await insert_item({
+            **common, "source_msg_id": "original", "title": "读书会", "msg_time": 4000,
+            "source_quote": "读书会报名",
+        })
+        quote = "地点调整\n改在图书馆"
+        absorbed, inserted = await briefdesk_db.insert_item_with_burst_markers(
+            {**common, "source_msg_id": "head", "title": "地点调整", "msg_time": 4100,
+             "source_quote": quote},
+            [("bench", "head", "地点调整"), ("bench", "tail", "改在图书馆")],
+            burst_id="head",
+        )
+        assert inserted
+        lock = briefdesk_db.storage_lock
+        # 竞争会把全局锁绑定到当前测试的事件循环，结束时还原。
+        monkeypatch.setattr(lock, "_loop", None)
+        ready = asyncio.Event()
+
+        async def absorb():
+            # 持锁时让导出继续读；未持锁时先完成吸收，确定性复现旧正文配空成员。
+            if lock.locked():
+                ready.set()
+            async with lock:
+                await briefdesk_db.merge_absorbed_item(
+                    survivor, absorbed, absorb_source="bench", absorb_msg_id="head",
+                    title="读书会地点调整", key_info="", source_quote="读书会报名\n" + quote,
+                    subject="", start="", end="", msg_time=4100, image_urls="",
+                )
+            ready.set()
+
+        async def read_page(**kwargs):
+            kwargs["limit"] = 2  # 首页恰好读到两张待合并卡，后续仍须翻页并查询忽略视图。
+            page = await briefdesk_db.get_items_page(**kwargs)
+            if kwargs["verified"] == "unverified" and kwargs["offset"] == 0:
+                assert page["items"][0]["id"] == absorbed
+                writers.create_task(absorb())
+                await ready.wait()
+            return page
+
+        monkeypatch.setattr(bench_router, "get_items_page", read_page)
+        async with asyncio.TaskGroup() as writers:
+            result = await bench_router.import_current_list(
+                category=None, verified="unverified", q=None, source_group=None,
+                min_msg_time=None, hide_expired=False, filter_now=None,
+            )
+        members = await briefdesk_db.get_item_member_msg_ids([absorbed, survivor])
+        assert members[absorbed] == ()
+        assert set(members[survivor]) == {"original", "head", "tail"}
+        assert result["cards"] == 10 and result["noise"] == 1
+        titles = json.loads(Path(result["paths"]["title"]).read_text(encoding="utf-8"))
+        messages = {c["message"]["source_msg_id"]: c["message"] for c in titles["cases"]}
+        assert messages["head"]["content"] == quote
+        assert messages["head"]["member_msg_ids"] == ["head", "tail"]
+        assert messages["head"]["is_burst"] is True
+        assert messages["original"]["content"] == "读书会报名"
+        assert messages["original"]["member_msg_ids"] == ["original"]
+
+    async def test_import_current_rejects_vanished_card_before_export(self, monkeypatch):
+        from fastapi import HTTPException
+
+        # 模拟绕过应用锁的删除，真实查询仍会为已消失的忽略卡返回空元组。
+        async def delete_before_lookup(item_ids):
+            ignored = await briefdesk_db.get_items(verified="ignored")
+            assert await briefdesk_db.delete_items([ignored[0]["id"]]) == 1
+            return await briefdesk_db.get_item_member_msg_ids(item_ids)
+
+        monkeypatch.setattr(bench_router, "get_item_member_msg_ids", delete_before_lookup)
+        with pytest.raises(HTTPException) as exc:
+            await bench_router.import_current_list(
+                category=None, verified="unverified", q=None, source_group=None,
+                min_msg_time=None, hide_expired=False, filter_now=None,
+            )
+        assert exc.value.status_code == 409
+        assert not briefdesk_db.storage_lock.locked()
+        assert not list(self.cases_dir.iterdir())
+
     async def test_import_current_exports_four_features(self):
         # 直接调用 handler：Query 默认值需显式传 None（FastAPI 层会注入真实值）
         # 合并配对窗固定 10 分钟（m5→m6 差 300s、m7→m8 差 500s，均在窗内）

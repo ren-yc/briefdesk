@@ -6,7 +6,7 @@
     python -m briefdesk.plugins.benchmark.cli --charts
     python -m briefdesk.plugins.benchmark.cli --feature title --reasoning-effort low
 
-基准运行会真实调用 AI（读 .env 的 AI_API_KEY/AI_API_BASE/AI_MODEL）。隔离方式是
+普通模式会真实调用 AI（读 .env 的 AI_API_KEY/AI_API_BASE/AI_MODEL）。隔离方式是
 **自建临时库**：本进程把 config.db_path 改指到临时目录、建表换类别、注入 AI 端口，
 结束关闭连接并删目录——全程不碰生产库（见 _run_isolated）。文件数据集在 cases/ 目录
 （<feature>.json 优先，其次网页导出的 <feature>.fromweb.json，示例为
@@ -41,6 +41,8 @@ from briefdesk.plugins.benchmark.schema import (
     BaseCase,
     CategoryDef,
     DatasetError,
+    DatasetFile,
+    parse_cases,
 )
 from briefdesk.plugins.benchmark.store import FROMWEB_SUFFIX, PACKAGE_CASES_DIR
 
@@ -103,15 +105,27 @@ def _resolve_dataset(feature: str, cases_dirs: list[Path], dataset: str | None) 
     )
 
 
+def _load_file_feature(
+    feature: str, cases_dirs: list[Path], dataset: str | None
+) -> tuple[Path, DatasetFile, list[BaseCase]]:
+    """用同一次读取的功能声明校验请求并解析用例，避免按错误的功能分派。"""
+    path = _resolve_dataset(feature, cases_dirs, dataset)
+    ds = bench_engine.load_file_dataset(path)
+    if ds.feature != feature:
+        raise DatasetError(
+            f"请求功能 {feature!r} 与数据集 {path} 声明的功能 {ds.feature!r} 不一致"
+        )
+    return path, ds, parse_cases(ds)
+
+
 def _load_file_features(
     features: list[str], cases_dirs: list[Path], dataset: str | None
 ) -> dict[str, tuple[list[BaseCase], list[CategoryDef] | None, Path]]:
     """返回 {feature: (cases, categories, path)}；categories 来自 classify 数据集声明。"""
     out: dict[str, tuple[list[BaseCase], list[CategoryDef] | None, Path]] = {}
     for f in features:
-        path = _resolve_dataset(f, cases_dirs, dataset)
-        ds = bench_engine.load_file_dataset(path)
-        out[f] = (bench_engine.load_file_cases(path), ds.categories, path)
+        path, ds, cases = _load_file_feature(f, cases_dirs, dataset)
+        out[f] = (cases, ds.categories, path)
     return out
 
 
@@ -120,11 +134,17 @@ def _load_file_features(
 
 def _dry_stats(feature: str, cases: list) -> dict:
     from briefdesk.plugins.benchmark.schema import (
+        AttachCase,
         ClassifyCase,
         DedupCase,
         MergeCase,
         TitleCase,
     )
+
+    source_kinds: dict[str, int] = {}
+    for c in cases:
+        sk = str(getattr(c, "source_kind", "unknown") or "unknown")
+        source_kinds[sk] = source_kinds.get(sk, 0) + 1
 
     if feature == "classify":
         cls_cases = [c for c in cases if isinstance(c, ClassifyCase)]
@@ -137,9 +157,11 @@ def _dry_stats(feature: str, cases: list) -> dict:
             modes[key] = modes.get(key, 0) + 1
         return {
             "cases": len(cases),
+            "source_kinds": source_kinds,
             "messages": messages,
             "expected": expected,
             "noise": messages - expected,
+            "with_context": sum(1 for c in cls_cases if c.context),
             "categories": cats,
             # 预检把两件"跑完 45 分钟才发现"的事提到调 AI 之前：mode 分布决定
             # 报告能否按切片读数（全是 oov 的一批不能当生产能力看）；纯占位符
@@ -154,6 +176,7 @@ def _dry_stats(feature: str, cases: list) -> dict:
         dd_cases = [c for c in cases if isinstance(c, DedupCase)]
         return {
             "cases": len(cases),
+            "source_kinds": source_kinds,
             "items": sum(len(c.items) for c in dd_cases),
             "same_true": sum(1 for c in dd_cases if c.expected.same),
         }
@@ -161,11 +184,26 @@ def _dry_stats(feature: str, cases: list) -> dict:
         mg_cases = [c for c in cases if isinstance(c, MergeCase)]
         return {
             "cases": len(cases),
+            "source_kinds": source_kinds,
             "merge_true": sum(1 for c in mg_cases if c.expected.merge),
+        }
+    if feature == "attach":
+        at_cases = [c for c in cases if isinstance(c, AttachCase)]
+        return {
+            "cases": len(cases),
+            "source_kinds": source_kinds,
+            "attach_true": sum(1 for c in at_cases if c.expected.attach),
+            "with_candidate_pool": sum(1 for c in at_cases if c.candidate_pool),
+            "with_writeback_expect": sum(
+                1
+                for c in at_cases
+                if c.expected.expected_append_quote or c.expected.expected_times
+            ),
         }
     tt_cases = [c for c in cases if isinstance(c, TitleCase)]
     return {
         "cases": len(cases),
+        "source_kinds": source_kinds,
         # 键名跟着指标口径走：精确匹配率已撤除，这里统计的是「声明了哪类期望」
         "with_title_expected": sum(1 for c in tt_cases if c.expected.title),
         "with_keywords_expected": sum(1 for c in tt_cases if c.expected.keywords),
@@ -177,17 +215,19 @@ def run_dry_run(
 ) -> dict:
     """校验测试集并打印统计（纯文件解析，不调用 AI / 不访问 DB）。"""
     payload: dict = {"features": {}}
-
+    # 先校验全部所选功能，避免后续文件错配时已经打印了成功提示。
+    previews = []
     for f in features:
-        path = _resolve_dataset(f, cases_dirs, dataset)
-        cases = bench_engine.load_file_cases(path)
-        ds = bench_engine.load_file_dataset(path)
+        path, ds, cases = _load_file_feature(f, cases_dirs, dataset)
         stats = _dry_stats(f, cases)
         payload["features"][f] = {"dataset": str(path), **stats}
+        previews.append((f, path, ds.description, ds.categories, stats))
+
+    for f, path, description, categories, stats in previews:
         print(f"== {f}（校验通过）==")
         print(f"  数据集: {path}")
-        if ds.description:
-            print(f"  说明: {ds.description}")
+        if description:
+            print(f"  说明: {description}")
         if f == "classify":
             print(
                 f"  用例 {stats['cases']} 条，消息 {stats['messages']} 条，"
@@ -195,10 +235,10 @@ def run_dry_run(
             )
             if stats["categories"]:
                 print(f"  期望类别: {', '.join(stats['categories'])}")
-            if ds.categories:
+            if categories:
                 print(
                     "  类别覆盖: "
-                    + ", ".join(f"{c.name}（{c.prompt or '无说明'}）" for c in ds.categories)
+                    + ", ".join(f"{c.name}（{c.prompt or '无说明'}）" for c in categories)
                 )
             if stats["modes"]:
                 print(
@@ -226,11 +266,24 @@ def run_dry_run(
             print(
                 f"  用例 {stats['cases']} 条，期望 merge=true {stats['merge_true']} 条"
             )
+        elif f == "attach":
+            print(
+                f"  用例 {stats['cases']} 条，期望 attach=true {stats['attach_true']} 条，"
+                f"含候选池 {stats['with_candidate_pool']} 条，"
+                f"含写回期望 {stats['with_writeback_expect']} 条"
+            )
         else:
             print(
                 f"  用例 {stats['cases']} 条，"
                 f"标题期望 {stats['with_title_expected']} 条，"
                 f"关键词期望 {stats['with_keywords_expected']} 条"
+            )
+        if stats.get("source_kinds"):
+            print(
+                "  source_kind 分布: "
+                + ", ".join(
+                    f"{k}×{n}" for k, n in sorted(stats["source_kinds"].items())
+                )
             )
     return payload
 
@@ -315,13 +368,13 @@ async def run_benchmark(args: argparse.Namespace) -> dict:
     features = list(args.feature)
     if "all" in features:
         features = list(FEATURES)
+    loaded = _load_file_features(features, _cases_dirs_arg(args.cases_dir), args.dataset)
     _apply_ai_overrides(args)
     print(
         f"AI 模型: {config.ai_model}（并发 {max(1, args.concurrency)}，"
         f"推理强度 {config.ai_reasoning_effort}）"
     )
 
-    loaded = _load_file_features(features, _cases_dirs_arg(args.cases_dir), args.dataset)
     cases_by_feature = {f: item[0] for f, item in loaded.items()}
     categories = loaded.get("classify", (None, None, None))[1]
     dataset_label = {f: str(item[2]) for f, item in loaded.items()}
@@ -362,7 +415,7 @@ async def run_benchmark(args: argparse.Namespace) -> dict:
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="python -m briefdesk.plugins.benchmark.cli",
-        description="LLM 功能基准测试（classify / dedup / merge / title），"
+        description="LLM 功能基准测试（classify / dedup / merge / attach / title 及 --replay 会话流回放），"
         "真实调用 AI 评估输出质量。",
     )
     parser.add_argument(
@@ -380,7 +433,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--dataset",
         default=None,
-        help="指定单个数据集文件（此时 --feature 只能指定一个功能）",
+        help="指定单个数据集文件（--feature 只能指定一个功能，且须与文件声明一致）",
     )
     parser.add_argument(
         "--concurrency", type=int, default=1, help="用例并发数（默认 1，串行）"
@@ -411,7 +464,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--charts",
         action="store_true",
-        help="额外生成自包含 HTML 图表报告（内联 SVG，无第三方依赖，浏览器直接打开）",
+        help="普通模式额外生成自包含 HTML 图表报告（内联 SVG，不支持与 --replay 同用）",
+    )
+    parser.add_argument(
+        "--replay",
+        default=None,
+        help="运行顺序会话流回放评测（传 replay 数据集文件或含 replay 数据集的目录；独立子进程隔离执行）",
+    )
+    parser.add_argument(
+        "--ai-provider",
+        choices=("real", "stub"),
+        default="real",
+        help="回放评测使用的 AI 供应商模式（仅 --replay 生效，默认 real）",
     )
     return parser.parse_args(argv)
 
@@ -429,6 +493,79 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s"
     )
     args = _parse_args(argv)
+    if not args.replay and args.ai_provider == "stub":
+        print("错误：--ai-provider stub 只允许与 --replay 一起使用", file=sys.stderr)
+        return 2
+    if args.replay:
+        if args.charts:
+            print("错误：--replay 不支持 --charts，请移除 --charts", file=sys.stderr)
+            return 2
+
+        from briefdesk.plugins.benchmark.replay import (
+            _resolve_replay_files,
+            run_replay_dataset_isolated,
+        )
+        from briefdesk.plugins.benchmark.schema import (
+            load_replay_dataset_file,
+            parse_replay_cases,
+        )
+
+        if args.dry_run:
+            try:
+                files = _resolve_replay_files(args.replay)
+                total_cases = 0
+                total_msgs = 0
+                total_expected = 0
+                source_counts: dict[str, int] = {}
+                for ds_file in files:
+                    ds = load_replay_dataset_file(ds_file)
+                    parsed = parse_replay_cases(ds)
+                    total_cases += len(parsed)
+                    for case in parsed:
+                        total_msgs += len(case.messages)
+                        total_expected += len(case.expected_cards)
+                        sk = str(getattr(case, "source_kind", "unknown") or "unknown")
+                        source_counts[sk] = source_counts.get(sk, 0) + 1
+            except (DatasetError, FileNotFoundError, json.JSONDecodeError) as e:
+                print(f"错误: {e}", file=sys.stderr)
+                return 1
+            src_desc = ", ".join(
+                f"{k}={source_counts[k]}" for k in sorted(source_counts)
+            ) or "无"
+            print("== replay（dry-run 校验）==")
+            print(
+                f"  文件 {len(files)} 个，用例 {total_cases} 条，"
+                f"消息 {total_msgs} 条，期望卡 {total_expected} 张，"
+                f"source_kind: {src_desc}"
+            )
+            return 0
+        try:
+            out_dir = Path(args.out) if args.out else paths.benchmark_reports_dir()
+            payload = run_replay_dataset_isolated(
+                args.replay,
+                ai_provider=args.ai_provider,
+                model=args.model,
+                reasoning_effort=args.reasoning_effort,
+                out_dir=out_dir,
+            )
+        except (DatasetError, FileNotFoundError, json.JSONDecodeError, RuntimeError) as e:
+            print(f"错误: {e}", file=sys.stderr)
+            return 1
+        s = payload["summary"]
+        print("== replay（顺序会话流回放）==")
+        print(
+            f"  用例 {s['cases']} 条（失败 {s['error_cases']}），"
+            f"期望卡 {s['expected_cards']} / 实际卡 {s['actual_cards']} / 匹配 {s['matched_cards']}"
+        )
+        print(
+            f"  card_precision {s['card_precision'] * 100:.1f}% / "
+            f"card_recall {s['card_recall'] * 100:.1f}% / "
+            f"card_f1 {s['card_f1'] * 100:.1f}% / "
+            f"noise_leak {s['noise_leak_count']}"
+        )
+        if payload.get("report_path"):
+            print(f"\n回放报告已导出: {payload['report_path']}")
+        return 0
     features = list(args.feature)
     if "all" in features:
         features = list(FEATURES)

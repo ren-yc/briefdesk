@@ -1,7 +1,7 @@
 """基准测试插件（WebPlugin + StagePlugin 双能力）— 路由 + 前端 + 处理时点记录。
 
 - Web 插件：/api/benchmark/* 路由 + 前端（ui/）+ CLI 入口；
-- 阶段插件（slot=post_insert，priority=1，在合并阶段之后、锁内运行）：
+- 阶段插件（slot=post_insert，priority=100，在合并阶段之后、锁内运行；另含锁外 after_run 采集 attach_checks）：
   管道处理期间经 recorder 采集 dedup/merge 阶段写入 BatchContext 的判定
   观察记录（真实处理时点的事实，含判重/合并命中的正向用例——网页按卡片
   最终状态导出观察不到命中），累积内存（记录开关默认关闭，经
@@ -43,7 +43,9 @@ class BenchmarkPlugin(WebPlugin, StagePlugin):
     conflicts: tuple[str, ...] = ()
     core = False  # 可选插件（实验性基准工具）：默认禁用，经 PLUGINS / 设置页开关启用
     slot = "post_insert"  # 阶段槽位：合并判定之后（batch.merge_checks 已填充）
-    priority = 1  # 同槽 priority 升序：在 merge 阶段（priority=0）之后运行
+    # 同槽 priority 升序：排在 merge(0)、未来锁外附着与 rag(10) 之后，保证 run 与 after_run
+    # 均能观察到同批全部业务阶段产出的判定记录。
+    priority = 100
 
     def __init__(self) -> None:
         # 在飞节律导出任务引用集（防 create_task 产物被 GC；见 run）
@@ -146,6 +148,23 @@ class BenchmarkPlugin(WebPlugin, StagePlugin):
             ctx.register_plugin_assets(self.name, str(asset_dir))
         ctx.register_stage(self)  # 阶段插件：处理时点采集判定观察记录
 
+    def _schedule_export(self) -> None:
+        import asyncio
+
+        from briefdesk.plugins.benchmark import recorder as bench_recorder
+
+        try:
+            # 任务必须持引用：事件循环对 create_task 产物只持弱引用，
+            # 无外部引用时可能在完成前被 GC（节律导出静默丢失）。集合
+            # 在任务结束时自行移除。
+            task = asyncio.get_running_loop().create_task(
+                bench_recorder.scheduled_export()
+            )
+            self._export_tasks.add(task)
+            task.add_done_callback(self._export_tasks.discard)
+        except RuntimeError:
+            pass  # 无运行中循环（测试/关闭序列）：跳过节律检查
+
     async def run(self, batch: BatchContext, ctx: PluginContext) -> None:
         """锁内（骨架持有 _storage_lock）：记录开关开启时采集本批判定记录。
 
@@ -153,23 +172,19 @@ class BenchmarkPlugin(WebPlugin, StagePlugin):
         同步 JSON 落盘，量大时（4×5000 条）会以秒计——冻结存储管道不可
         接受，经 create_task 转锁外执行（fire-and-forget，失败已静默）。
         """
-        import asyncio
-
         from briefdesk.plugins.benchmark import recorder as bench_recorder
 
         if bench_recorder.is_enabled():
             bench_recorder.record_batch(batch)
-            try:
-                # 任务必须持引用：事件循环对 create_task 产物只持弱引用，
-                # 无外部引用时可能在完成前被 GC（节律导出静默丢失）。集合
-                # 在任务结束时自行移除。
-                task = asyncio.get_running_loop().create_task(
-                    bench_recorder.scheduled_export()
-                )
-                self._export_tasks.add(task)
-                task.add_done_callback(self._export_tasks.discard)
-            except RuntimeError:
-                pass  # 无运行中循环（测试/关闭序列）：跳过节律检查
+            self._schedule_export()
+
+    async def after_run(self, batch: BatchContext, ctx: PluginContext) -> None:
+        """锁外收尾钩子：采集锁外阶段产出的 attach 判定观察（不重复记锁内记录）。"""
+        from briefdesk.plugins.benchmark import recorder as bench_recorder
+
+        if bench_recorder.is_enabled() and batch.attach_checks:
+            bench_recorder.record_after_run(batch)
+            self._schedule_export()
 
     async def activate(self, ctx: PluginContext) -> None:
         """启动兜底：清掉上次异常退出留下的残目录，并做一次轮转。

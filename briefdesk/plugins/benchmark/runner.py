@@ -31,6 +31,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import time
 import uuid
@@ -56,6 +57,7 @@ from briefdesk.plugins.benchmark.schema import (
     CategoryDef,
     DatasetError,
 )
+from briefdesk.plugins.classify.engine import _BATCH_DELIMITER
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +102,7 @@ class _StubResponse:
 class _StubProvider(AIProvider):
     """测试用 AI 替身：按提示词识别调用方功能，返回固定结果。
 
-    只覆盖基准的四个功能；**认不出来就抛错**而不是编一个看起来有效的结果——
+    只覆盖基准的五个功能；**认不出来就抛错**而不是编一个看起来有效的结果——
     静默的假结果会让基准指标看起来正常却毫无意义。
     不启用嵌入（is_embedding_enabled False），避免造假向量把判重路径带偏。
 
@@ -111,9 +113,11 @@ class _StubProvider(AIProvider):
     """
 
     _MARKERS: tuple[tuple[str, str], ...] = (
+        ('{"attach"', "attach"),
         ('{"merge"', "merge"),
         ("信息去重助手", "dedup"),
         ("重拟一个标题", "title"),
+        ('{"task":"summarize"', "summarize"),
         ('{"index"', "classify"),
     )
 
@@ -144,16 +148,21 @@ class _StubProvider(AIProvider):
             elif m.get("role") == "user":
                 user = str(m.get("content") or "")
         feature = next((f for marker, f in self._MARKERS if marker in system), "")
+        if feature == "attach":
+            return _StubResponse('{"attach": false}')
         if feature == "merge":
             return _StubResponse('{"merge": false}')
         if feature == "dedup":
             return _StubResponse('{"is_duplicate": false}')
         if feature == "title":
             return _StubResponse("stub 标题")
+        if feature == "summarize":
+            # 摘要提示也含 index，但不是分类行；仍由生产管道回退原文标题。
+            return _StubResponse('{"task":"summarize","data":[]}')
         if feature == "classify":
             return _StubResponse(json.dumps(await self._classify_payload(user)))
         raise RuntimeError(
-            "AI 替身不认识这次请求（--ai-provider stub 只覆盖基准四个功能的提示词）；"
+            "AI 替身不认识这次请求（--ai-provider stub 只覆盖基准五个功能的提示词）；"
             "需要跑真实供应商请去掉该参数"
         )
 
@@ -176,10 +185,17 @@ class _StubProvider(AIProvider):
         cats = await get_enabled_categories()
         if not cats:
             raise RuntimeError("AI 替身分类失败：scratch 库里没有启用的类别")
-        items = _count_classify_items(user)
+        parsed_items = _parse_classify_items(user)
         data = [
-            {"index": i, "include": True, "category": cats[0]["name"]}
-            for i in range(items)
+            {
+                "index": idx,
+                "include": True,
+                "category": cats[0]["name"],
+                "quote": quote,
+                "key": [quote[:6]] if quote else [],
+                "time": False,
+            }
+            for idx, quote in parsed_items
         ]
         return {"task": "classify", "data": data}
 
@@ -193,20 +209,52 @@ class _StubProvider(AIProvider):
         return "stub"
 
 
-def _count_classify_items(user: str) -> int:
-    """数一下分类批里有多少条消息（替身要按 index 逐条回）。
+# 先验证行号与发送者分隔符，日期样式也可能属于昵称，不能据此确定正文边界。
+_CLASSIFY_LINE_RE = re.compile(r"(\d+): .+?: (?P<content>.*)")
 
-    user 消息里的数据段是 JSON 数组；解析不出来就退回 0，让调用方按空批处理。
+
+def _parse_classify_items(user: str) -> list[tuple[int, str]]:
+    """解析分类批 user 消息里的 (index, 原文摘录) 列表。
+
+    保留跨群重排后的原始行号，仅在正文边界明确时提取原句前部作为 quote。
     """
+    # 有群头或行号时绝不退回数组计数，避免把正文中的方括号误当成历史数据段。
+    if not re.search(r"(?m)^[ \t]*(?:群 )?\d+:", user):
+        count = _count_classify_items(user)
+        if count is not None:
+            return [(i, "") for i in range(count)]
+
+    items: list[tuple[int, str]] = []
+    for line_no, raw in enumerate(user.split("\n"), 1):
+        line = raw.removesuffix("\r").lstrip()
+        if line in ("", _BATCH_DELIMITER, "群聊消息开始", "群聊消息结束"):
+            continue
+        if re.match(r"群 \d+:", line):
+            continue
+        m = _CLASSIFY_LINE_RE.fullmatch(line)
+        if not m:
+            raise RuntimeError(f"AI 替身分类失败：无法识别第 {line_no} 行")
+        quote = m.group("content")
+        # 分隔符不唯一时，无法区分昵称与正文中的冒号；保留 index，
+        # 留空摘录，避免昵称尾部触发生产引文漂移重试。回归：
+        # test_stub_omits_ambiguous_untimed_quote_and_key。
+        if ": " in quote:
+            quote = ""
+        items.append((int(m.group(1)), quote.strip()[:24]))
+    return items
+
+
+def _count_classify_items(user: str) -> int | None:
+    """历史 JSON 数组按位置编号；非数组不能当成合法的空批。"""
     start = user.find("[")
     end = user.rfind("]")
     if start < 0 or end <= start:
-        return 0
+        return None
     try:
         data = json.loads(user[start : end + 1])
     except json.JSONDecodeError:
-        return 0
-    return len(data) if isinstance(data, list) else 0
+        return None
+    return len(data) if isinstance(data, list) else None
 
 
 # ── 产物写入 ──
@@ -363,7 +411,7 @@ async def _run(args: argparse.Namespace, run_dir: Path, run_id: str) -> int:
             "elapsed_sec": payload.get("elapsed_sec"),
             "cases": total_cases,
             "failed": sum(
-                int(v.get("failed", 0) or 0)
+                int((v.get("summary") or {}).get("error_cases", 0) or 0)
                 for v in payload.get("features", {}).values()
             ),
         }

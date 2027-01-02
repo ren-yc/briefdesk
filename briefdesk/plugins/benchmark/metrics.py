@@ -122,6 +122,8 @@ class ClassifyCaseEval:
     mode: str = ""  # 已解析的用例 mode（prod/oov/mix/fictional/single/real/unspecified）
     # 全部消息正文都是附件占位符 → 结构性不可能被分类，从主指标剔除、单独计数
     placeholder_only: bool = False
+    # 该用例携带的只读上下文条数（用于区分孤立单条与上下文辅助切片）
+    context_count: int = 0
     # 类别
     expected_count: int = 0  # 期望应分类的条数
     hits: int = 0  # 类别精确命中数
@@ -235,6 +237,7 @@ def evaluate_classify_case(case: ClassifyCase, outcome: ClassifyOutcome) -> Clas
         messages_total=len(case.messages),
         mode=case.resolved_mode(),
         placeholder_only=case.placeholder_only(),
+        context_count=len(case.context),
     )
     exp_by_index = {e.index: e for e in case.expected}
     result_by_index = {r.msg_index: r for r in outcome.results}
@@ -383,6 +386,129 @@ def aggregate_classify(evals: list[ClassifyCaseEval]) -> dict[str, Any]:
         "time_point_recall_clock_ex_echo": _safe_div(clock_ex_ok, clock_ex),
         "failure_rate": _safe_div(failed, msgs_total),
         "summary_fill_rate": _safe_div(summary_filled, summary_total),
+    }
+
+
+
+# ── attach：三层指标（候选检索 / 附着判定 / 写回正确性）──
+
+
+@dataclass
+class AttachCaseEval:
+    """单条活跃头卡附着用例的三层评估记录。"""
+
+    case_id: str
+    predicted: bool | None
+    expected: bool
+    # Layer 1 候选检索：正例召回与判定准确率分开统计，避免负向不召回抬高召回率
+    retrieval_positive_tested: bool = False
+    retrieval_positive_hit: bool | None = None
+    retrieval_decision_tested: bool = False
+    retrieval_decision_hit: bool | None = None
+    # Layer 3 模拟写回正确性（去重幂等 + 旧时间保留 + 预期引文/新增时间命中）
+    writeback_tested: bool = False
+    writeback_ok: bool | None = None
+    error: str | None = None
+    judgment_error: str | None = None
+    writeback_error: str | None = None
+
+
+def aggregate_attach(evals: list[AttachCaseEval]) -> dict[str, Any]:
+    """聚合 attach 三层指标：检索召回/准确率 + 二元判官质量 + 写回正确性。"""
+    tp = fp = tn = fn = 0
+    valid = [e for e in evals if e.predicted is not None and (e.error is None or e.writeback_error is not None)]
+    for e in valid:
+        if e.predicted and e.expected:
+            tp += 1
+        elif e.predicted and not e.expected:
+            fp += 1
+        elif not e.predicted and not e.expected:
+            tn += 1
+        else:
+            fn += 1
+    total = tp + fp + tn + fn
+    precision = _safe_div(tp, tp + fp)
+    recall = _safe_div(tp, tp + fn)
+    fpr = _safe_div(fp, fp + tn)
+
+    # Layer 1 检索层与 Layer 2 判官层独立统计：判官失败/unknown 不得把已完成检索的
+    # miss 从检索分母中剔除（否则故障反而抬高检索召回率）。
+    pos_tested = [e for e in evals if e.retrieval_positive_tested]
+    pos_hits = sum(1 for e in pos_tested if e.retrieval_positive_hit is True)
+    dec_tested = [e for e in evals if e.retrieval_decision_tested]
+    dec_hits = sum(1 for e in dec_tested if e.retrieval_decision_hit is True)
+    wb_tested = [e for e in evals if e.writeback_tested]
+    wb_ok = sum(1 for e in wb_tested if e.writeback_ok is True)
+
+    return {
+        "cases": len(evals),
+        "error_cases": sum(e.error is not None or e.predicted is None for e in evals),
+        "accuracy": _safe_div(tp + tn, total),
+        "precision": precision,
+        "recall": recall,
+        "f1": _safe_div(2 * precision * recall, precision + recall),
+        "false_positive_rate": fpr,
+        "tp": tp,
+        "fp": fp,
+        "tn": tn,
+        "fn": fn,
+        "retrieval_positive_tested": len(pos_tested),
+        "retrieval_positive_hits": pos_hits,
+        "retrieval_positive_recall": (
+            pos_hits / len(pos_tested) if pos_tested else None
+        ),
+        "retrieval_decision_tested": len(dec_tested),
+        "retrieval_decision_hits": dec_hits,
+        "retrieval_decision_accuracy": (
+            dec_hits / len(dec_tested) if dec_tested else None
+        ),
+        "writeback_tested": len(wb_tested),
+        "writeback_ok": wb_ok,
+        "writeback_accuracy": (wb_ok / len(wb_tested) if wb_tested else None),
+    }
+
+
+# ── replay：顺序会话流端到端成卡集合指标 ──
+
+
+@dataclass
+class ReplayCaseEval:
+    """单条顺序会话流回放的评估记录。"""
+
+    case_id: str
+    expected_cards: int = 0
+    actual_cards: int = 0
+    matched_cards: int = 0
+    burst_expected: int = 0  # len(required_msg_ids) >= 2 的期望卡数
+    burst_intact: int = 0  # 上述期望卡中所有必需成员落入同一终态卡的数量
+    noise_leak_count: int = 0  # expected_excluded_msg_ids 中泄漏到终态卡的条数
+    error: str | None = None
+
+
+def aggregate_replay(evals: list[ReplayCaseEval]) -> dict[str, Any]:
+    """汇总顺序会话流回放指标。"""
+    valid = [e for e in evals if e.error is None]
+    exp_total = sum(e.expected_cards for e in valid)
+    act_total = sum(e.actual_cards for e in valid)
+    matched_total = sum(e.matched_cards for e in valid)
+    burst_exp = sum(e.burst_expected for e in valid)
+    burst_ok = sum(e.burst_intact for e in valid)
+    noise_leaks = sum(e.noise_leak_count for e in valid)
+    precision = _safe_div(matched_total, act_total)
+    recall = _safe_div(matched_total, exp_total)
+    return {
+        "cases": len(evals),
+        "error_cases": len(evals) - len(valid),
+        "expected_cards": exp_total,
+        "actual_cards": act_total,
+        "matched_cards": matched_total,
+        "card_precision": precision,
+        "card_recall": recall,
+        "card_f1": _safe_div(2 * precision * recall, precision + recall),
+        "burst_expected": burst_exp,
+        "burst_intact": burst_ok,
+        "burst_integrity_rate": (burst_ok / burst_exp if burst_exp else None),
+        "noise_leak_count": noise_leaks,
     }
 
 

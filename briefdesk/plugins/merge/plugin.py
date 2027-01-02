@@ -16,10 +16,12 @@ import logging
 from typing import Any
 
 from briefdesk import ai_ports, ai_roles, telemetry
+from briefdesk.attach_judge import compute_pair_meta
 from briefdesk.burst import IMAGE_SHORTCUT_SOURCES, is_pure_image_text
 from briefdesk.config import config
 from briefdesk.db import (
     get_item_by_id,
+    get_item_member_msg_ids,
     get_merge_candidates,
     merge_absorbed_item,
     update_item_title,
@@ -158,6 +160,9 @@ class MergePlugin(StagePlugin):
             row_end = row.result.end or ""
             row_extra_times: Any = row.result.extra_times
             row_msg_time = row.msg.timestamp
+            row_sender_name = row.msg.sender_name or ""
+            row_source_msg_id = row.msg.msg_id
+            row_session_id = row.msg.session_id
             row_images_json = (
                 json.dumps(row.msg.image_urls) if row.msg.image_urls else ""
             )
@@ -177,6 +182,9 @@ class MergePlugin(StagePlugin):
                 row_end = fresh["end"] or ""
                 row_extra_times = fresh.get("extra_times") or ""
                 row_msg_time = fresh["msg_time"]
+                row_sender_name = fresh.get("sender_name") or row_sender_name
+                row_source_msg_id = fresh.get("source_msg_id") or row_source_msg_id
+                row_session_id = fresh.get("session_id") or row_session_id
                 row_images_json = fresh["image_urls"] or ""
                 row_images_list = _images_from_db(row_images_json)
                 row_article_url = fresh.get("article_url") or ""
@@ -194,12 +202,22 @@ class MergePlugin(StagePlugin):
                 )
             candidates = await get_merge_candidates(
                 source=row.msg.source,
-                session_id=row.msg.session_id,
+                session_id=row_session_id,
                 category=row_category,
                 around_ts=row_msg_time,
                 window_seconds=window_seconds,
                 exclude_ids=[row.item_id],
                 limit=config.merge_max_candidates,
+            )
+            if not candidates:
+                continue
+            member_ids_map = await get_item_member_msg_ids(
+                [row.item_id, *[c["id"] for c in candidates]]
+            )
+            row_member_ids = member_ids_map.get(row.item_id) or (
+                row.member_msg_ids
+                if row.member_msg_ids
+                else ((row_source_msg_id,) if row_source_msg_id else ())
             )
             for cand in candidates:
                 # 已设提醒的卡不参与合并：吸收它会丢用户提醒，保守跳过
@@ -235,11 +253,21 @@ class MergePlugin(StagePlugin):
                 ):
                     telemetry.record("merge.prefilter_skip", row.msg.source)
                     continue
+                same_sender, delta_seconds = compute_pair_meta(
+                    "",
+                    cand.get("sender_name") or "",
+                    int(cand.get("msg_time") or 0),
+                    "",
+                    row_sender_name,
+                    int(row_msg_time or 0),
+                )
                 same = await judge_merge(
                     cand["title"] or "",
                     cand_desc,
                     row_title,
                     new_desc,
+                    same_sender=same_sender,
+                    delta_seconds=delta_seconds,
                     # 源维度取新消息侧（tail）：与下方余弦-真值记录同侧
                     source=row.msg.source,
                 )
@@ -250,6 +278,11 @@ class MergePlugin(StagePlugin):
                 if same is None:
                     # 判官失败：保守不合并；失败不构成判定依据，不记录观察数据
                     continue
+                cand_member_ids = member_ids_map.get(cand["id"]) or (
+                    (cand.get("source_msg_id") or "",)
+                    if cand.get("source_msg_id")
+                    else ()
+                )
                 mcheck = MergeCheck(
                     same=same,
                     head=MergeCard(
@@ -265,21 +298,25 @@ class MergePlugin(StagePlugin):
                         msg_id=cand.get("source_msg_id") or cand["id"],
                         source_quote=cand["source_quote"] or "",
                         image_urls=_images_from_db(cand.get("image_urls") or ""),
+                        member_msg_ids=cand_member_ids,
                     ),
                     tail=MergeCard(
                         title=row_title,
                         desc=new_desc,
                         key_info=row_key_info,
                         subject=row_subject,
-                        sender_name=row.msg.sender_name,
-                        session_id=row.msg.session_id,
+                        sender_name=row_sender_name,
+                        session_id=row_session_id,
                         group_name=row.msg.group_name,
                         msg_time=row_msg_time,
                         source=row.msg.source,
-                        msg_id=row.msg.msg_id,
+                        msg_id=row_source_msg_id,
                         source_quote=row_quote,
                         image_urls=row_images_list,
+                        member_msg_ids=row_member_ids,
                     ),
+                    same_sender=same_sender,
+                    delta_seconds=delta_seconds,
                 )
                 batch.merge_checks.append(mcheck)
                 if not same:
@@ -457,6 +494,16 @@ class MergePlugin(StagePlugin):
                 # after_run 或重启后由缓存加载补齐
                 if ctx.dedup is not None:
                     ctx.dedup.remove_items([survive["id"], absorb["id"]])
+                    survive_members = (
+                        await get_item_member_msg_ids([survive["id"]])
+                    ).get(survive["id"]) or tuple(
+                        dict.fromkeys((*cand_member_ids, *row_member_ids))
+                    )
+                    survive_session_id = (
+                        cand.get("session_id") or row_session_id
+                        if survive["id"] == cand["id"]
+                        else row_session_id
+                    )
                     ctx.dedup.add_to_cache(
                         survive["id"],
                         merged_title,
@@ -464,6 +511,10 @@ class MergePlugin(StagePlugin):
                         source=survive["source"],
                         source_quote=merged_quote,
                         allow_image_shortcut=merged_allow_shortcut,
+                        source_msg_id=survive["msg_id"],
+                        member_msg_ids=survive_members,
+                        session_id=survive_session_id,
+                        msg_time=int(merged_msg_time or 0),
                     )
                     # 补嵌请求锁内登记、after_run 锁外消化：
                     # 合并后文本未嵌入，存活卡否则退出余弦候选直到重启
@@ -529,6 +580,7 @@ class MergePlugin(StagePlugin):
         title_jobs = {job.item_id: job for job in title_queue}
         from briefdesk.db import (
             get_existing_item_ids,
+            get_item_texts_by_ids,
             get_item_title_snapshot,
             storage_lock,
         )
@@ -578,6 +630,13 @@ class MergePlugin(StagePlugin):
                         add_kwargs: dict[str, Any] = {}
                         if job.allow_image_shortcut is not None:
                             add_kwargs["allow_image_shortcut"] = job.allow_image_shortcut
+                        ev_rows = await get_item_texts_by_ids([job.item_id])
+                        if ev_rows:
+                            ev = ev_rows[0]
+                            add_kwargs["source_msg_id"] = ev.get("source_msg_id", "")
+                            add_kwargs["member_msg_ids"] = ev.get("member_msg_ids", ())
+                            add_kwargs["session_id"] = ev.get("session_id", "")
+                            add_kwargs["msg_time"] = ev.get("msg_time", 0)
                         ctx.dedup.add_to_cache(
                             job.item_id,
                             new_title,
@@ -665,6 +724,13 @@ class MergePlugin(StagePlugin):
                     reembed_kwargs: dict[str, Any] = {}
                     if allow_shortcut is not None:
                         reembed_kwargs["allow_image_shortcut"] = allow_shortcut
+                    ev_rows = await get_item_texts_by_ids([item_id])
+                    if ev_rows:
+                        ev = ev_rows[0]
+                        reembed_kwargs["source_msg_id"] = ev.get("source_msg_id", "")
+                        reembed_kwargs["member_msg_ids"] = ev.get("member_msg_ids", ())
+                        reembed_kwargs["session_id"] = ev.get("session_id", "")
+                        reembed_kwargs["msg_time"] = ev.get("msg_time", 0)
                     ctx.dedup.add_to_cache(
                         item_id,
                         target_title,
@@ -694,6 +760,13 @@ class MergePlugin(StagePlugin):
                 job_kwargs: dict[str, Any] = {}
                 if final_shortcut is not None:
                     job_kwargs["allow_image_shortcut"] = final_shortcut
+                ev_rows = await get_item_texts_by_ids([item_id])
+                if ev_rows:
+                    ev = ev_rows[0]
+                    job_kwargs["source_msg_id"] = ev.get("source_msg_id", "")
+                    job_kwargs["member_msg_ids"] = ev.get("member_msg_ids", ())
+                    job_kwargs["session_id"] = ev.get("session_id", "")
+                    job_kwargs["msg_time"] = ev.get("msg_time", 0)
                 ctx.dedup.add_to_cache(
                     item_id,
                     target_title,

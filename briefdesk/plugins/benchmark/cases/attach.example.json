@@ -1,0 +1,182 @@
+{
+  "feature": "attach",
+  "description": "示例：活跃头卡跨间隔附着判定基准（全部虚构脱敏数据）。复制为 attach.json 后按需修改。",
+  "cases": [
+    {
+      "id": "att-001",
+      "origin": "synthetic",
+      "source_kind": "synthetic",
+      "note": "同发送者跨间隔补充价格与截团日期（date-only，验证检索召回 + 附着判定 + 旧时间保留与新增日期补齐）",
+      "head": {
+        "msg_id": "ah-1",
+        "content": "出校园笔记本团购，A6方格40页，5本起团，4月10日开团",
+        "sender_name": "孙悦",
+        "sender_id": "u1",
+        "session_id": "s-group-1",
+        "group_name": "拼单群",
+        "timestamp": "2026-04-01 10:00",
+        "source": "bench",
+        "title": "A6方格笔记本团购",
+        "start": "2026-04-10"
+      },
+      "candidate": {
+        "msg_id": "ac-1",
+        "content": "补充一下，单本9元运费aa，4月15日截止",
+        "sender_name": "孙悦",
+        "sender_id": "u1",
+        "session_id": "s-group-1",
+        "group_name": "拼单群",
+        "timestamp": "2026-04-01 10:25",
+        "source": "bench",
+        "reply_to_msg_id": "ah-1"
+      },
+      "candidate_pool": [
+        {
+          "msg_id": "ah-1",
+          "content": "出校园笔记本团购，A6方格40页，5本起团，4月10日开团",
+          "sender_name": "孙悦",
+          "sender_id": "u1",
+          "session_id": "s-group-1",
+          "group_name": "拼单群",
+          "timestamp": "2026-04-01 10:00",
+          "source": "bench",
+          "title": "A6方格笔记本团购",
+          "start": "2026-04-10"
+        },
+        {
+          "msg_id": "ah-other",
+          "content": "出二手显示器，24寸成色好，300元自提",
+          "sender_name": "赵敏",
+          "sender_id": "u2",
+          "session_id": "s-group-1",
+          "group_name": "拼单群",
+          "timestamp": "2026-04-01 09:50",
+          "source": "bench",
+          "title": "二手24寸显示器"
+        }
+      ],
+      "is_reply_to_head": true,
+      "expected": {
+        "attach": true,
+        "expected_candidate_recalled": true,
+        "expected_append_quote": "单本9元运费aa",
+        "expected_times": [
+          {
+            "type": "start",
+            "time": "2026-04-15"
+          }
+        ]
+      }
+    },
+    {
+      "id": "att-002",
+      "origin": "synthetic",
+      "source_kind": "synthetic",
+      "note": "同发送者宣布已出状态更新 → 应附着",
+      "head": {
+        "msg_id": "ah-2",
+        "content": "出二手自行车，八成新，150元，校门口自提",
+        "sender_name": "赵敏",
+        "sender_id": "u2",
+        "session_id": "s-group-2",
+        "group_name": "二手交易群",
+        "timestamp": "2026-04-02 14:00",
+        "source": "bench",
+        "title": "二手自行车150元"
+      },
+      "candidate": {
+        "msg_id": "ac-2",
+        "content": "自行车已出，谢谢大家",
+        "sender_name": "赵敏",
+        "sender_id": "u2",
+        "session_id": "s-group-2",
+        "group_name": "二手交易群",
+        "timestamp": "2026-04-02 14:40",
+        "source": "bench"
+      },
+      "candidate_pool": [
+        {
+          "msg_id": "ah-2",
+          "content": "出二手自行车，八成新，150元，校门口自提",
+          "sender_name": "赵敏",
+          "sender_id": "u2",
+          "session_id": "s-group-2",
+          "group_name": "二手交易群",
+          "timestamp": "2026-04-02 14:00",
+          "source": "bench",
+          "title": "二手自行车150元"
+        }
+      ],
+      "is_reply_to_head": false,
+      "expected": {
+        "attach": true,
+        "expected_candidate_recalled": true,
+        "expected_append_quote": "自行车已出"
+      }
+    },
+    {
+      "id": "att-003",
+      "origin": "synthetic",
+      "source_kind": "synthetic",
+      "note": "群友纯围观附和无新事实 → 不应附着",
+      "head": {
+        "msg_id": "ah-3",
+        "content": "出二手自行车，八成新，150元，校门口自提",
+        "sender_name": "赵敏",
+        "sender_id": "u2",
+        "session_id": "s-group-2",
+        "group_name": "二手交易群",
+        "timestamp": "2026-04-02 14:00",
+        "source": "bench",
+        "title": "二手自行车150元"
+      },
+      "candidate": {
+        "msg_id": "ac-3",
+        "content": "好便宜啊，可惜我已经买了一辆",
+        "sender_name": "陈晨",
+        "sender_id": "u3",
+        "session_id": "s-group-2",
+        "group_name": "二手交易群",
+        "timestamp": "2026-04-02 14:05",
+        "source": "bench",
+        "reply_to_msg_id": "ah-3"
+      },
+      "is_reply_to_head": true,
+      "expected": {
+        "attach": false
+      }
+    },
+    {
+      "id": "att-004",
+      "origin": "synthetic",
+      "source_kind": "synthetic",
+      "note": "同群无关新话题 → 不应附着",
+      "head": {
+        "msg_id": "ah-4",
+        "content": "摄影社4月12日招新面试，体育馆门口集合",
+        "sender_name": "张伟",
+        "sender_id": "u4",
+        "session_id": "s-group-3",
+        "group_name": "校园活动群",
+        "timestamp": "2026-04-05 11:00",
+        "source": "bench",
+        "title": "摄影社招新面试",
+        "start": "2026-04-12"
+      },
+      "candidate": {
+        "msg_id": "ac-4",
+        "content": "今天二食堂新开的窗口味道不错",
+        "sender_name": "李娜",
+        "sender_id": "u5",
+        "session_id": "s-group-3",
+        "group_name": "校园活动群",
+        "timestamp": "2026-04-05 11:10",
+        "source": "bench"
+      },
+      "is_reply_to_head": false,
+      "expected": {
+        "attach": false
+      }
+    }
+  ]
+}

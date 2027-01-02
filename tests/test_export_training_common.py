@@ -341,6 +341,7 @@ class TestLoadCases:
                 "cases": [
                     {
                         "id": "d1",
+                        "origin": "cards",
                         "items": [{"msg_id": "a", "content": "甲"}],
                         "query": {"msg_id": "b", "content": "乙"},
                         "expected": {"same": True},
@@ -363,6 +364,7 @@ class TestLoadCases:
                 "cases": [
                     {
                         "id": "m1",
+                        "origin": "cards",
                         "head": {"msg_id": "h", "content": "头"},
                         "tail": {"msg_id": "t", "content": "尾"},
                         "expected": {"merge": False},
@@ -407,6 +409,7 @@ class TestLoadCases:
                     "cases": [
                         {
                             "id": "same",
+                            "origin": "cards",
                             "items": [{"msg_id": "a", "content": "甲"}],
                             "query": {"msg_id": "b", "content": "乙"},
                             "expected": {"same": True},
@@ -484,8 +487,9 @@ class TestLoadCases:
         assert reads == ["bytes"]  # 一次读字节：解析与来源摘要同源
         assert library.files[0].sha256 == common.sha256_bytes(original)
 
+    @pytest.mark.parametrize("leading_null", [False, True])
     def test_error_diagnostics_hide_unvalidated_case_id(
-        self, tmp_path: Path
+        self, tmp_path: Path, leading_null: bool
     ) -> None:
         # 回归位：非法用例的诊断只保留文件名/下标/字段路径/错误类型；把原始
         # id 或整条输入（含正文）在 PII 自检之前打印就是泄漏出口。
@@ -495,6 +499,7 @@ class TestLoadCases:
             {
                 "feature": "dedup",
                 "cases": [
+                    *([None] if leading_null else []),
                     {
                         "id": "13800138000",  # 未校验的 id：不得出现在诊断里
                         "items": [{"msg_id": "a", "content": "私密正文"}],
@@ -511,11 +516,17 @@ class TestLoadCases:
             },
         )
         library = common.load_cases([cases_dir])
-        assert library.case_errors == 1
-        assert len(library.error_lines) == 1
+        # 末条结构合法，但缺省来源为 manual，扫描计入有效条数后仍须拒绝入训。
+        assert library.files[0].valid_cases == 1
+        assert library.total == 0 and library.skipped == {"acceptance_case_forbidden": 1}
+        expected_errors = 2 if leading_null else 1
+        assert library.case_errors == library.files[0].errors == expected_errors
+        assert len(library.error_lines) == expected_errors
+        if leading_null:
+            assert "1 条用例不是对象" in library.error_lines[1]
         line = library.error_lines[0]
         assert "dedup.json" in line
-        assert "用例下标 0" in line
+        assert f"用例下标 {1 if leading_null else 0} " in line
         assert "expected" in line
         assert "missing" in line
         assert "13800138000" not in line
@@ -786,12 +797,12 @@ class TestManifest:
             case_errors=4,
             extra={"missing_key": 5},
         )
-        assert manifest["schema_version"] == common.MANIFEST_SCHEMA_VERSION
+        assert manifest["schema_version"] == common.MANIFEST_SCHEMA_VERSION == "training-export-manifest-v1"
         assert manifest["created_at"]
         assert manifest["counts"] == {"dedup": 1, "merge": 1}
         assert manifest["fingerprints"] == ["fp-1"]
         assert manifest["prompt_template_id"] == "prod.judge"
-        assert manifest["masking_policy_version"] == common.MASKING_POLICY_VERSION
+        assert manifest["masking_policy_version"] == common.MASKING_POLICY_VERSION == "training-export-v2"
         assert manifest["skipped"] == {"empty_content": 1}
         assert manifest["uncertain"] == 2
         assert manifest["bad_files"] == 3
@@ -801,3 +812,4 @@ class TestManifest:
         assert written.name == "judge_training.jsonl.manifest.json"
         reloaded = json.loads(written.read_text(encoding="utf-8"))
         assert reloaded["schema_version"] == common.MANIFEST_SCHEMA_VERSION
+        assert reloaded["masking_policy_version"] == "training-export-v2"

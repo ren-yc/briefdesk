@@ -23,12 +23,15 @@ from typing import Any
 
 from briefdesk import ai_ports, ai_roles, telemetry
 from briefdesk.ai_roles import provider_label
+from briefdesk.attach_judge import compute_pair_meta, judge_attach
 from briefdesk.config import config
 from briefdesk.db import ItemText, delete_items, get_item_texts_by_ids, insert_item
 from briefdesk.plugins.benchmark.metrics import (
+    AttachCaseEval,
     BinaryCaseEval,
     ClassifyCaseEval,
     TitleCaseEval,
+    aggregate_attach,
     aggregate_binary,
     aggregate_classify,
     aggregate_dedup,
@@ -37,12 +40,14 @@ from briefdesk.plugins.benchmark.metrics import (
     title_char_similarity,
 )
 from briefdesk.plugins.benchmark.schema import (
+    AttachCase,
     BaseCase,
     CategoryDef,
     ClassifyCase,
     DatasetFile,
     DedupCase,
     MergeCase,
+    MessageIn,
     TitleCase,
     card_fields,
     conflicting_dedup_case_ids,
@@ -58,11 +63,10 @@ from briefdesk.plugins.dedup.engine import (
     build_item_input,
 )
 from briefdesk.plugins.merge.engine import judge_merge, summarize_title
+from briefdesk.temporal import rules_zh
 from briefdesk.types import ClassifyResult
 
 logger = logging.getLogger(__name__)
-
-FEATURES: tuple[str, ...] = ("classify", "dedup", "merge", "title")
 
 FROMWEB_SOURCE_LABEL = "cases/*.fromweb.json"  # 网页导出用例的 dataset 标识（报告/JSON 溯源）
 
@@ -384,11 +388,27 @@ async def _run_merge(case: MergeCase) -> BinaryCaseEval:
                         expected=case.expected.merge,
                         skipped=True,
                     )
+    derived_same, derived_delta = compute_pair_meta(
+        case.head.sender_id,
+        case.head.sender_name,
+        case.head.timestamp,
+        case.tail.sender_id,
+        case.tail.sender_name,
+        case.tail.timestamp,
+    )
+    same_sender = (
+        case.same_sender if case.same_sender is not None else derived_same
+    )
+    delta_seconds = (
+        case.delta_seconds if case.delta_seconds is not None else derived_delta
+    )
     merged = await judge_merge(
         head_title,
         head_content,
         tail_title,
         tail_content,
+        same_sender=same_sender,
+        delta_seconds=delta_seconds,
         # 基准流量单独成桶：用例可能带着导出时的真实源，恒记 bench 才不与生产混
         source=_TELEMETRY_SOURCE,
     )
@@ -425,10 +445,200 @@ async def _run_title(case: TitleCase) -> TitleCaseEval:
     )
 
 
+def _bigram_jaccard(a: str, b: str) -> float:
+    a_clean = a.replace(" ", "").strip()
+    b_clean = b.replace(" ", "").strip()
+    if not a_clean or not b_clean:
+        return 0.0
+    if len(a_clean) < 2 or len(b_clean) < 2:
+        sa, sb = set(a_clean), set(b_clean)
+        return len(sa & sb) / len(sa | sb)
+    ga = {a_clean[i : i + 2] for i in range(len(a_clean) - 1)}
+    gb = {b_clean[i : i + 2] for i in range(len(b_clean) - 1)}
+    return len(ga & gb) / len(ga | gb) if (ga or gb) else 0.0
+
+
+def _retrieve_attach_candidates(
+    candidate: MessageIn, pool: list[MessageIn], *, top_k: int = 3
+) -> list[tuple[str, str]]:
+    """Layer 1 确定性规则基线检索器（严格只检索传入 pool，绝不修补缺失头卡）。"""
+    cand_src = (candidate.source or "").strip()
+    cand_sid = (candidate.session_id or "").strip()
+    reply_id = (candidate.reply_to_msg_id or "").strip()
+    cand_text = candidate.content or ""
+    scored: list[tuple[float, int, tuple[str, str]]] = []
+    for idx, card in enumerate(pool):
+        card_src = (card.source or "").strip()
+        card_sid = (card.session_id or "").strip()
+        if cand_src and card_src and cand_src != card_src:
+            continue
+        if cand_sid and card_sid and cand_sid != card_sid:
+            continue
+        score = 0.0
+        if reply_id and reply_id == card.msg_id:
+            score += 10.0
+        same_sender, delta = compute_pair_meta(
+            card.sender_id,
+            card.sender_name,
+            card.timestamp,
+            candidate.sender_id,
+            candidate.sender_name,
+            candidate.timestamp,
+        )
+        # 仅对不晚于 candidate 的历史头卡给予时间邻近加分，避免未来时间戳卡片错获高分
+        is_future_card = (
+            card.timestamp > 0
+            and candidate.timestamp > 0
+            and card.timestamp > candidate.timestamp
+        )
+        if not is_future_card and same_sender is True and (delta is None or delta <= 3600):
+            decay = 1.0 if delta is None else max(0.1, 1.0 - delta / 3600.0)
+            score += 2.0 * decay
+        card_title, card_content = card_fields(card)
+        overlap = _bigram_jaccard(f"{card_title} {card_content}", cand_text)
+        score += overlap
+        if score > 0.0:
+            scored.append((score, -idx, (card.source, card.msg_id)))
+    scored.sort(reverse=True)
+    out: list[tuple[str, str]] = []
+    for _score, _neg_idx, key in scored:
+        if key not in out:
+            out.append(key)
+        if len(out) >= top_k:
+            break
+    return out
+
+
+def _append_quote_lines(head_quote: str, cand_text: str) -> str:
+    """按行去重追加补充文本（幂等）。"""
+    base_lines = [ln for ln in (head_quote or "").splitlines() if ln.strip()]
+    seen = set(base_lines)
+    for ln in (cand_text or "").splitlines():
+        if ln.strip() and ln not in seen:
+            base_lines.append(ln)
+            seen.add(ln)
+    return "\n".join(base_lines)
+
+
+def _simulate_attach_writeback(
+    head: MessageIn, candidate: MessageIn
+) -> dict[str, Any]:
+    """Layer 3 无副作用模拟写回：去重幂等追加引文、合并图片、调用 rules_zh.parse 仅追加时间。"""
+    cand_internal = candidate.to_internal()
+    cand_text = cand_internal.content
+    once_quote = _append_quote_lines(head.content, cand_text)
+    twice_quote = _append_quote_lines(once_quote, cand_text)
+    idempotent = once_quote == twice_quote
+
+    merged_images = list(
+        dict.fromkeys([*(head.image_urls or []), *(candidate.image_urls or [])])
+    )
+    old_times: set[tuple[str, str]] = set()
+    if head.start:
+        old_times.add(("start", head.start))
+    if head.end:
+        old_times.add(("end", head.end))
+    for tp in head.extra_times:
+        old_times.add((tp.type, tp.time))
+
+    anchor_epoch = candidate.timestamp if candidate.timestamp > 0 else None
+    parsed_times = rules_zh.parse(cand_text, anchor_epoch)
+    new_times = {(pt.type, pt.time) for pt in parsed_times}
+    merged_times = old_times | new_times
+
+    return {
+        "quote": once_quote,
+        "idempotent": idempotent,
+        "image_urls": merged_images,
+        "old_times": old_times,
+        "merged_times": merged_times,
+        "old_times_preserved": old_times.issubset(merged_times),
+    }
+
+
+async def _run_attach(case: AttachCase) -> AttachCaseEval:
+    """执行 attach 三层评测：Layer 1 候选检索 / Layer 2 附着判官 / Layer 3 模拟写回。"""
+    # Layer 1：严禁自动将缺失 head 补入 candidate_pool；正例缺池如实记 miss
+    ret_pos_tested = False
+    ret_pos_hit: bool | None = None
+    ret_dec_tested = False
+    ret_dec_hit: bool | None = None
+    if case.candidate_pool:
+        expected_recalled = (
+            case.expected.expected_candidate_recalled
+            if case.expected.expected_candidate_recalled is not None
+            else case.expected.attach
+        )
+        top_k_keys = _retrieve_attach_candidates(case.candidate, case.candidate_pool)
+        recalled = (case.head.source, case.head.msg_id) in top_k_keys
+        ret_dec_tested = True
+        ret_dec_hit = recalled == expected_recalled
+        if expected_recalled:
+            ret_pos_tested = True
+            ret_pos_hit = recalled
+
+    # Layer 2：附着二元判官（未知返回记 error，绝不伪装 False）
+    head_title, head_desc = card_fields(case.head)
+    same_sender, delta_seconds = compute_pair_meta(
+        case.head.sender_id,
+        case.head.sender_name,
+        case.head.timestamp,
+        case.candidate.sender_id,
+        case.candidate.sender_name,
+        case.candidate.timestamp,
+    )
+    is_reply = case.is_reply_to_head or (
+        bool(case.candidate.reply_to_msg_id)
+        and case.candidate.reply_to_msg_id == case.head.msg_id
+    )
+    ev = AttachCaseEval(
+        case_id=case.id, predicted=None, expected=case.expected.attach,
+        retrieval_positive_tested=ret_pos_tested, retrieval_positive_hit=ret_pos_hit,
+        retrieval_decision_tested=ret_dec_tested, retrieval_decision_hit=ret_dec_hit,
+    )
+    try:
+        attached = await judge_attach(
+            head_title, head_desc, case.candidate.content,
+            same_sender=same_sender, delta_seconds=delta_seconds,
+            is_reply_to_head=is_reply, source=_TELEMETRY_SOURCE,
+        )
+    except Exception as exc:  # noqa: BLE001 — 保留已完成的检索层
+        ev.judgment_error = f"附着判官失败：{type(exc).__name__}: {exc}"
+        ev.error = ev.judgment_error
+        return ev
+    if attached is None:
+        ev.judgment_error = "附着判官失败（无判定结论）"
+        ev.error = ev.judgment_error
+        return ev
+    ev.predicted = attached
+
+    # Layer 3：模拟写回正确性（幂等 + 旧时间保留 + 预期引文/新增时间点命中）
+    if attached and (
+        case.expected.attach
+        or bool(case.expected.expected_append_quote.strip())
+        or bool(case.expected.expected_times)
+    ):
+        ev.writeback_tested = True
+        try:
+            wb = _simulate_attach_writeback(case.head, case.candidate)
+            ok = bool(wb["idempotent"]) and bool(wb["old_times_preserved"])
+            if case.expected.expected_append_quote.strip():
+                ok = ok and (case.expected.expected_append_quote.strip() in wb["quote"])
+            if case.expected.expected_times:
+                exp_set = {(tp.type, tp.time) for tp in case.expected.expected_times}
+                ok = ok and exp_set.issubset(wb["merged_times"])
+            ev.writeback_ok = ok
+        except Exception as exc:  # noqa: BLE001 — 判定与检索结果独立于写回失败
+            ev.writeback_error = f"附着写回失败：{type(exc).__name__}: {exc}"
+            ev.error = ev.writeback_error
+    return ev
+
+
 _RUNNERS: dict[str, Any] = {
     "classify": _run_classify,
     "dedup": _run_dedup,
     "merge": _run_merge,
+    "attach": _run_attach,
     "title": _run_title,
 }
 
@@ -444,6 +654,14 @@ def _error_eval(feature: str, case: BaseCase, err: Exception) -> Any:
     if feature == "title":
         assert isinstance(case, TitleCase)
         return TitleCaseEval(case_id=case.id, error=message)
+    if feature == "attach":
+        assert isinstance(case, AttachCase)
+        return AttachCaseEval(
+            case_id=case.id,
+            predicted=None,
+            expected=case.expected.attach,
+            error=message,
+        )
     assert isinstance(case, (DedupCase, MergeCase))
     return BinaryCaseEval(
         case_id=case.id, predicted=False, expected=False, error=message
@@ -480,8 +698,9 @@ async def _run_feature(
                 ev = await worker(case)
             except Exception as e:  # noqa: BLE001 — 单条失败不拖垮整轮
                 logger.warning("用例 %s 运行失败: %s", case.id, e)
-                failed += 1
                 ev = _error_eval(feature, case, e)
+            if ev.error is not None:
+                failed += 1
         # 计数与回调间无 await 点，事件循环内原子，done 严格递增
         done += 1
         if progress is not None:
@@ -505,6 +724,8 @@ def _aggregate(feature: str, evals: list[Any]) -> dict[str, Any]:
         # dedup 走自己的聚合：除二元指标外还要通道分布与 AI 调用成本。与 merge
         # 分开的另一个理由是 merge 的摘要不该长出一堆恒为 0 的 channel_* 键。
         return aggregate_dedup(evals)  # type: ignore[arg-type]
+    if feature == "attach":
+        return aggregate_attach(evals)  # type: ignore[arg-type]
     return aggregate_binary(evals)  # type: ignore[arg-type]
 
 

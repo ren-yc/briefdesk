@@ -4,6 +4,7 @@
   "cases": [
     {
       "id": "tt-001",
+      "source_kind": "synthetic",
       "note": "团购合并后重拟标题（物品名 + 数量/价格）",
       "message": {
         "msg_id": "t1",
@@ -18,10 +19,18 @@
       },
       "old_title": "塔卡沙a6方格40页团购",
       "key_info": "塔卡沙, a6方格, 40页, 团购",
-      "expected": {"title": "塔卡沙a6方格40页团购（5本45元）", "keywords": ["塔卡沙", "团购"]}
+      "expected": {
+        "title": "塔卡沙a6方格40页团购（5本45元）",
+        "keywords": [
+          "塔卡沙",
+          "团购"
+        ]
+      },
+      "origin": "synthetic"
     },
     {
       "id": "tt-002",
+      "source_kind": "synthetic",
       "note": "招新合并后重拟标题（主体 + 性质）",
       "message": {
         "msg_id": "t1",
@@ -36,10 +45,17 @@
       },
       "old_title": "摄影社招新面试",
       "key_info": "摄影社, 招新, 面试",
-      "expected": {"keywords": ["摄影社", "招新"]}
+      "expected": {
+        "keywords": [
+          "摄影社",
+          "招新"
+        ]
+      },
+      "origin": "synthetic"
     },
     {
       "id": "tt-003",
+      "source_kind": "synthetic",
       "note": "活动报名截止标题（主体 + 截止性质）",
       "message": {
         "msg_id": "t1",
@@ -54,7 +70,14 @@
       },
       "old_title": "校园十佳歌手大赛报名",
       "key_info": "十佳歌手, 报名, 截止",
-      "expected": {"title": "校园十佳歌手大赛报名截止", "keywords": ["十佳歌手", "截止"]}
+      "expected": {
+        "title": "校园十佳歌手大赛报名截止",
+        "keywords": [
+          "十佳歌手",
+          "截止"
+        ]
+      },
+      "origin": "synthetic"
     }
   ]
 }

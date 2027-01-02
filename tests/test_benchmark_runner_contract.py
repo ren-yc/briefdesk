@@ -21,8 +21,10 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from pydantic import SecretStr
 
 from briefdesk import ai_ports
@@ -251,6 +253,49 @@ class RunnerContractTest(unittest.TestCase):
         self.assertIn("items", names)
         self.assertIn("categories", names)
 
+    def test_error_count_matches_progress_report_and_terminal_metadata(self) -> None:
+        payload = {
+            "run_id": "test-run-1",
+            "elapsed_sec": 0.01,
+            "features": {
+                "dedup": {
+                    "summary": {"cases": 2, "error_cases": 1},
+                    "cases": [],
+                }
+            },
+        }
+
+        async def fake_run(
+            _cases_by_feature: Any,
+            _categories: Any,
+            *,
+            progress: Any,
+            **_kwargs: Any,
+        ) -> tuple[dict[str, Any], dict[str, Any]]:
+            progress(SimpleNamespace(feature="dedup", done=2, total=2, failed=1, case_id="failed"))
+            return payload, {}
+
+        with (
+            patch.object(bench_runner.bench_engine, "run_benchmark_cases", new=fake_run),
+            patch.object(bench_runner, "close_db", new=AsyncMock()),
+        ):
+            rc = bench_runner.main(self._argv())
+        self.assertEqual(rc, 0)
+
+        lines = _read_lines(self.run_dir / "progress.jsonl")
+        progress = [line for line in lines if line["type"] == "progress"]
+        self.assertEqual(len(progress), 1)
+        self.assertEqual(progress[0]["failed"], 1)
+        self.assertEqual(lines[-1]["type"], "done")
+        self.assertEqual(lines[-1]["failed"], 1)
+
+        report = json.loads((self.run_dir / "report.json").read_text(encoding="utf-8"))
+        report_errors = report["features"]["dedup"]["summary"]["error_cases"]
+        self.assertEqual(report_errors, 1)
+        meta = json.loads((self.run_dir / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["terminal"]["failed"], report_errors)
+        self.assertEqual(lines[-1]["failed"], report_errors)
+
     def test_usage_exit_when_db_is_production(self) -> None:
         rc = bench_runner.main(
             [
@@ -346,6 +391,121 @@ class RunnerSpawnTest(unittest.TestCase):
             self.assertEqual(lines[-1]["type"], "done")
             self.assertTrue((run_dir / "report.html").exists())
             self.assertTrue(scratch.exists())
+
+
+@pytest.mark.parametrize(
+    "sender_name", ["虚构社团", "虚构社团: 值班员"], ids=["plain-name", "separator-name"],
+)
+@pytest.mark.parametrize(
+    "timestamps",
+    [(1770000000,) * 3, (0, 0, 0), (0, 1770000000, 1770000060)],
+    ids=["timed", "untimed", "mixed"],
+)
+def test_stub_parses_production_classify_rows(
+    timestamps: tuple[int, int, int], sender_name: str
+) -> None:
+    from briefdesk.plugins.benchmark.schema import MessageIn
+    from briefdesk.plugins.classify.engine import (
+        _build_user_message_ex,
+        _group_messages,
+    )
+
+    bodies = (
+        "校园摄影社招新报名通知",
+        "[公告]: 图书馆开放时间调整为上午九点至下午五点，请提前预约",
+        "迎新晚会安排: 报名后请到礼堂签到",
+    )
+    rows = zip(bodies, ("甲", "乙", "甲"), timestamps, strict=True)
+    messages = [
+        MessageIn(
+            msg_id=str(i), content=body, session_id=session, timestamp=ts,
+            sender_name=sender_name,
+        ).to_internal()
+        for i, (body, session, ts) in enumerate(rows)
+    ]
+    prompt, dropped = _build_user_message_ex(_group_messages(messages))
+    assert not dropped
+    # 按会话分组会改变行序，不能用行的位置重编号。
+    # 正文中的分隔符也可能来自昵称，日期样式不能消除这种歧义。
+    assert bench_runner._parse_classify_items(prompt) == [
+        (0, bodies[0] if sender_name == "虚构社团" else ""),
+        (2, ""),
+        (1, ""),
+    ]
+
+
+@pytest.mark.parametrize(
+    "sender_name",
+    ["值班: " + "Z" * 30, "值班 [2026-04-01 09:00]: " + "Z" * 30],
+    ids=["separator-name", "date-name"],
+)
+@pytest.mark.parametrize(
+    "body",
+    [
+        "校园摄影社招新报名通知",
+        "迎新晚会安排: 报名后请到礼堂签到",
+        "[公告]: 图书馆开放时间调整为上午九点至下午五点，请提前预约",
+    ],
+    ids=["plain", "body-separator", "bracketed-body-separator"],
+)
+async def test_stub_omits_ambiguous_untimed_quote_and_key(
+    body: str, sender_name: str
+) -> None:
+    from briefdesk.plugins.benchmark.schema import MessageIn
+    from briefdesk.plugins.classify.engine import (
+        _build_user_message_ex,
+        _group_messages,
+    )
+
+    messages = [
+        MessageIn(msg_id="first", session_id="甲", content="校园活动报名通知").to_internal(),
+        MessageIn(
+            msg_id="target", session_id="乙", content=body,
+            sender_name=sender_name,
+        ).to_internal(),
+        MessageIn(msg_id="last", session_id="甲", content="食堂开放时间调整").to_internal(),
+    ]
+    prompt, dropped = _build_user_message_ex(_group_messages(messages))
+    assert not dropped
+    assert bench_runner._parse_classify_items(prompt) == [
+        (0, "校园活动报名通知"), (2, "食堂开放时间调整"), (1, ""),
+    ]
+    with patch(
+        "briefdesk.db.get_enabled_categories",
+        new=AsyncMock(return_value=[{"name": "活动通知"}]),
+    ):
+        payload = await bench_runner._StubProvider()._classify_payload(prompt)
+    assert [item["index"] for item in payload["data"]] == [0, 2, 1]
+    target = payload["data"][2]
+    assert target["include"] is True and target["category"] == "活动通知"
+    assert target["quote"] == "" and target["key"] == []
+
+
+@pytest.mark.parametrize("bad_row", ["无法识别的消息行", "7: 缺少正文分隔符 [0]"])
+def test_stub_rejects_unknown_classify_rows_even_in_partial_batch(bad_row: str) -> None:
+    for prompt in (bad_row, f"3: 甲 [2026-04-01 09:00]: 校园活动报名通知\n{bad_row}"):
+        with pytest.raises(RuntimeError, match="分类"):
+            bench_runner._parse_classify_items(prompt)
+
+
+def test_stub_keeps_legacy_classify_array() -> None:
+    prompt = '待分类消息：\n[{"content":"校园摄影社招新"},{"content":"迎新晚会报名"}]'
+    assert bench_runner._parse_classify_items(prompt) == [(0, ""), (1, "")]
+    assert bench_runner._parse_classify_items("[]") == []
+
+
+async def test_stub_summary_skips_classify_parser() -> None:
+    from briefdesk.plugins.classify.engine import _SUMMARY_PROMPT_TEMPLATE
+
+    response = await bench_runner._StubProvider().chat(
+        [
+            {"role": "system", "content": _SUMMARY_PROMPT_TEMPLATE},
+            {"role": "user", "content": "[0] 类别：活动通知；内容：校园摄影社招新报名通知"},
+        ],
+        temperature=0.1,
+        max_tokens=128,
+    )
+    assert json.loads(response.choices[0].message.content or "") == {"task": "summarize", "data": []}
 
 
 async def test_stub_provider_accepts_role_without_type_error() -> None:

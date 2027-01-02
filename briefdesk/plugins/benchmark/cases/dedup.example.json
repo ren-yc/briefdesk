@@ -4,6 +4,7 @@
   "cases": [
     {
       "id": "dd-001",
+      "source_kind": "synthetic",
       "note": "措辞不同但实质相同 → 同一件事（same=true）",
       "items": [
         {
@@ -29,10 +30,14 @@
         "source": "bench",
         "title": "摄影社周三下午三点在体育馆招新"
       },
-      "expected": {"same": true}
+      "expected": {
+        "same": true
+      },
+      "origin": "synthetic"
     },
     {
       "id": "dd-002",
+      "source_kind": "synthetic",
       "note": "两个不同社团的招新 → 不是同一件事（same=false）",
       "items": [
         {
@@ -58,10 +63,14 @@
         "source": "bench",
         "title": "南洋模范摄影社招新"
       },
-      "expected": {"same": false}
+      "expected": {
+        "same": false
+      },
+      "origin": "synthetic"
     },
     {
       "id": "dd-003",
+      "source_kind": "synthetic",
       "note": "完全不同话题（字符重叠过低时预筛直接跳过 AI，判定仍应为 false）",
       "items": [
         {
@@ -87,7 +96,10 @@
         "source": "bench",
         "title": "求购考研数学复习全书"
       },
-      "expected": {"same": false}
+      "expected": {
+        "same": false
+      },
+      "origin": "synthetic"
     }
   ]
 }

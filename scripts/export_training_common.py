@@ -11,8 +11,8 @@
   `provenance.case_id`/`batch_fingerprint` 的豁免白名单只由写入侧 builder 返回：
   保留原值 + 严格形状闸门 + 重算一致性校验，校验失败整例跳过并计数；外来文本
   里的 hex 冒充即使形状合法也进不了白名单。
-- **元数据剔除**：输出记录只有 canonical 输入五字段（正文、脱敏后发送者名、
-  脱敏后群名、来源、时间戳）。`session_id` / `sender_id` / 原始 `msg_id` /
+- **元数据剔除**：canonical 消息的基础字段为正文、脱敏后发送者名与群名、
+  来源和时间戳，各任务另加上下文或卡片等字段。`session_id` / `sender_id` / 原始 `msg_id` /
   `article_url` 一律不出现在导出记录里——它们本身就是可关联的身份信息。
 - **顺序原子写**：数据 JSONL 与 manifest 各写临时文件，按「数据 → manifest」
   顺序替换，manifest 失败时回滚数据；manifest 带 `data_sha256` 供消费端强
@@ -54,7 +54,16 @@ from briefdesk.masking import (
     mask_content,
 )
 from briefdesk.plugins.benchmark import store as bench_store
-from briefdesk.plugins.benchmark.schema import FEATURES, BaseCase
+from briefdesk.plugins.benchmark.schema import (  # noqa: F401 — 供脚本侧单点再导出
+    FEATURES,
+    BaseCase,
+    CaseEvidence,
+    compute_session_cluster,
+    compute_session_key,
+    extract_case_evidence,
+    get_case_model,
+    safe_prefixed_hash,
+)
 from briefdesk.pseudonym import (
     KIND_GROUP,
     KIND_PERSON,
@@ -68,13 +77,25 @@ logger = logging.getLogger(__name__)
 # manifest 结构版本：训练侧按它判断字段是否齐全（缺字段必须在 manifest 里显式
 # 计数，不允许静默省略）。
 MANIFEST_SCHEMA_VERSION = "training-export-manifest-v1"
-# 脱敏策略版本：假名化 + 第一道掩码 + 导出侧补漏规则的集合版本。规则变化时
-# 递增，已导出的数据据此判断是否需要重导。
-MASKING_POLICY_VERSION = "training-export-v1"
-# 规范筛选记录结构版本（prompt 无关的 canonical 数据；prompt 契约属生产代码）。
-FILTER_RECORD_SCHEMA_VERSION = "filter-record-v1"
+# 脱敏策略独立于清单结构和证据版本。v2 在掩码与假名化上增加全例名称对齐、
+# 单遍替换、歧义占位符与标识闸门；旧策略产物须重导，不能只改清单标记。
+MASKING_POLICY_VERSION = "training-export-v2"
+# 规范筛选记录结构版本（v2 增加只读上下文、连发与切片模式；v1 保留常量供兼容识别）。
+FILTER_RECORD_V1_SCHEMA_VERSION = "filter-record-v1"
+FILTER_RECORD_SCHEMA_VERSION = "filter-record-v2"
+# 规范判官未渲染未截断种子结构版本。
+JUDGE_CANONICAL_SCHEMA_VERSION = "judge-canonical-v1"
+# 两个导出器都提供同一套互斥证据；单独的 ID 清单不能替代训练产物。
+TRAINING_EVIDENCE_HELP = (
+    "待审候选与 manual 验收用例不入训。跨任务全证据互斥请向 eval_denominators.py "
+    "提供训练 JSONL 或 manifest；仅有 ID 或指纹清单时只能只读排查。"
+)
 # 训练数据默认落在用户数据目录下，不进仓库、不进 wheel。
 TRAINING_SUBDIR = "training"
+
+# 同名歧义人物/群在自由正文中的受控中性占位符（不猜测指向、绝不原样放行真实姓名）。
+PERSON_PLACEHOLDER = "[PERSON]"
+GROUP_PLACEHOLDER = "[GROUP]"
 
 # 官方掩码占位符：PII 自检的允许清单。它们是脱敏的产物（不是真实形态），
 # 再次命中「像 PII」才说明掩码之后又漏出了新形态。
@@ -85,6 +106,8 @@ MASK_PLACEHOLDERS: frozenset[str] = frozenset(
         BANKCARD_PLACEHOLDER,
         PHONE_PLACEHOLDER,
         TOKEN_PLACEHOLDER,
+        PERSON_PLACEHOLDER,
+        GROUP_PLACEHOLDER,
     }
 )
 
@@ -97,12 +120,28 @@ _EXTRA_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("aws-access-key", re.compile(r"(?<![A-Za-z0-9])(AKIA[0-9A-Z]{16})(?![A-Za-z0-9])")),
     ("github-token", re.compile(r"(?<![A-Za-z0-9])(ghp_[A-Za-z0-9]{20,})")),
     ("slack-token", re.compile(r"(?<![A-Za-z0-9])(xox[baprs]-[A-Za-z0-9-]{10,})")),
+    # 与 briefdesk.masking._MASK_RE 保持一致，不附加前置非字母数字断言，
+    # 防止紧贴字母/中文前缀的密钥（如 `xsk-...`）绕过预掩并在后续昵称替换时被切碎。
+    ("openai-style-key", re.compile(r"(sk-[A-Za-z0-9_-]{16,})")),
+    (
+        "jwt-token",
+        re.compile(
+            r"(eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+)"
+        ),
+    ),
 )
 
 # 已知密钥前缀：自检的兜底形态。完整 token 可能被掩码切断成
 # `ghp_abc[PHONE]def`，此时上面的整 token 正则与高熵规则都匹配不到；只要最终
 # 记录里还出现这些前缀，就说明有残片漏出（前缀本身也是线索），按命中中止。
-_TOKEN_PREFIX_RE = re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ghp_|xox[baprs]-)")
+_TOKEN_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:AKIA|ghp_|xox[baprs]-)|sk-(?=[^\s]{12,})|eyJ[A-Za-z0-9_-]*\["
+)
+_PLACEHOLDER_SPLIT_RE = re.compile(
+    "("
+    + "|".join(re.escape(p) for p in sorted(MASK_PLACEHOLDERS, key=len, reverse=True))
+    + ")"
+)
 
 # 标识与指纹的严格形状闸门（**保留原值，不生成/转换任何新
 # 值**）。训练记录里的 provenance 必须与来源评测用例文件逐字节相同，这样
@@ -115,6 +154,9 @@ _TOKEN_PREFIX_RE = re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ghp_|xox[baprs]-)")
 DERIVED_CASE_ID_RE = re.compile(r"case-[0-9a-f]{16}")
 MANUAL_CASE_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9._-]{0,63}")
 FINGERPRINT_SHAPE_RE = re.compile(r"[0-9a-f]{16}")
+EVIDENCE_KEY_RE = re.compile(r"mid-[0-9a-f]{16}")
+SESSION_KEY_RE = re.compile(r"sess-[0-9a-f]{16}")
+SESSION_CLUSTER_RE = re.compile(r"sc-[0-9a-f]{12}")
 _LONG_DIGIT_RUN_RE = re.compile(r"[0-9]{11,}")
 
 
@@ -137,12 +179,65 @@ def derived_case_id_is_safe(value: object) -> bool:
 
 
 def manual_case_id_is_safe(value: object) -> bool:
-    """手写数据集 id 闸门：字母开头、≤64 位标识符字符、无长数字段。"""
+    """手写数据集 id 闸门：字母开头、≤64 位标识符字符、无长数字段且自身不触发 PII/密钥/高熵。
+
+    安全不变量：任何通过本闸门的手写 id 必须满足 `_pii_kinds(value) == []` 且
+    `not _is_high_entropy(value)`（严格 fail-closed，与 `assert_no_pii` 单点同口径）。
+    不使用针对 ≥32 字符随机串的启发式放行，从而从根源上杜绝任何分段 hex/base32/随机密钥
+    经 `TrustedIdentifiers` 白名单绕过写盘前 PII 自检。
+    """
     if not isinstance(value, str):
         return False
     if MANUAL_CASE_ID_RE.fullmatch(value) is None:
         return False
+    if _LONG_DIGIT_RUN_RE.search(value) is not None:
+        return False
+    if _is_high_entropy(value):
+        return False
+    return not _pii_kinds(value)
+
+
+def evidence_key_is_safe(value: object) -> bool:
+    """消息证据哈希闸门：`mid-` + 16 位小写 hex 且无 11 位连续数字。"""
+    if not isinstance(value, str):
+        return False
+    if EVIDENCE_KEY_RE.fullmatch(value) is None:
+        return False
     return _LONG_DIGIT_RUN_RE.search(value) is None
+
+
+def session_key_is_safe(value: object) -> bool:
+    """会话级保守互斥键闸门：`sess-` + 16 位小写 hex 且无 11 位连续数字。"""
+    if not isinstance(value, str):
+        return False
+    if SESSION_KEY_RE.fullmatch(value) is None:
+        return False
+    return _LONG_DIGIT_RUN_RE.search(value) is None
+
+
+def session_cluster_is_safe(value: object) -> bool:
+    """日桶会话簇闸门：`sc-` + 12 位小写 hex 且无 11 位连续数字。"""
+    if not isinstance(value, str):
+        return False
+    if SESSION_CLUSTER_RE.fullmatch(value) is None:
+        return False
+    return _LONG_DIGIT_RUN_RE.search(value) is None
+
+
+def safe_case_id_for_provenance(value: object) -> bool:
+    """受控来源标识闸门：满足派生形状或合法手写形状。"""
+    return derived_case_id_is_safe(value) or manual_case_id_is_safe(value)
+
+
+def provenance_validation_reason(case: BaseCase) -> str | None:
+    """显式溯源值必须通过形状与内容闸门，不合法时整例拒导而非仅取消豁免。"""
+    if case.session_cluster and not session_cluster_is_safe(case.session_cluster):
+        return "unsafe_session_cluster"
+    if any(not safe_case_id_for_provenance(value) for value in case.parent_case_ids):
+        return "unsafe_parent_case_id"
+    if any(not fingerprint_is_safe(value) for value in case.parent_fingerprints):
+        return "unsafe_parent_fingerprint"
+    return None
 
 
 # 无前缀高熵长串：token 形态的候选（含大小写、数字、少量 URL-safe 符号）。
@@ -157,7 +252,7 @@ _HIGH_ENTROPY_MIN_BITS = 3.5
 # 后按长度 ≥20 且熵 ≥3.5 判定。链不跨空白/正文边界（ASCII 与占位符之外即
 # 断链），单占位符与多占位符共用同一逻辑。
 _SPLIT_MIN_TOTAL = 20
-_OFFICIAL_PLACEHOLDER_PATTERN = r"\[(?:PHONE|EMAIL|ID|BANKCARD|TOKEN)\]"
+_OFFICIAL_PLACEHOLDER_PATTERN = r"\[(?:PHONE|EMAIL|ID|BANKCARD|TOKEN|PERSON|GROUP)\]"
 _RESIDUE_CHAIN_RE = re.compile(
     rf"(?:[A-Za-z0-9_+\-/=]+|{_OFFICIAL_PLACEHOLDER_PATTERN})+"
 )
@@ -552,6 +647,49 @@ def scrub_text(text: str | None) -> str:
     return _HIGH_ENTROPY_CANDIDATE_RE.sub(_high_entropy_replace, value)
 
 
+_UNKNOWN_DISPLAY_NAMES = frozenset({"", "未知"})
+
+
+@dataclass(frozen=True)
+class CaseSanitizeContext:
+    """单条用例的共享脱敏上下文：同例实体对齐映射 + 正文受控名称替换表。"""
+
+    # (source, session_id, clean_display_name) → 唯一无歧义 sender_id（仅单 ID 时对齐）
+    aligned_sender_ids: Mapping[tuple[str, str, str], str] = field(default_factory=dict)
+    # 正文受控名称替换对（按原文长度降序；无歧义替对应别名，同名歧义替 [PERSON]/[GROUP]）
+    text_replacements: tuple[tuple[str, str], ...] = ()
+
+
+def scrub_text_with_context(
+    text: str | None, case_ctx: CaseSanitizeContext | None = None
+) -> str:
+    """先完整密钥/高熵整 token 替换 → 再受控姓名/群名替换 → 再生产掩码 → 末次高熵兜底。"""
+    value = text or ""
+    for _name, pattern in _EXTRA_SECRET_PATTERNS:
+        value = pattern.sub(TOKEN_PLACEHOLDER, value)
+    value = _HIGH_ENTROPY_CANDIDATE_RE.sub(_high_entropy_replace, value)
+    if case_ctx and case_ctx.text_replacements:
+        rep_map = {
+            raw_name: replacement
+            for raw_name, replacement in case_ctx.text_replacements
+            if raw_name
+        }
+        if rep_map:
+            # 先按官方占位符切段、仅在非占位符段内跑单遍名称正则替换：
+            # 彻底杜绝形如 `[TOKEN]X` 的昵称吞掉官方占位符，也防止前次替换结果被二次误替。
+            tokens = sorted(rep_map.keys(), key=lambda s: (-len(s), s))
+            pattern = re.compile("|".join(re.escape(tok) for tok in tokens))
+            parts = _PLACEHOLDER_SPLIT_RE.split(value)
+            value = "".join(
+                part
+                if part in MASK_PLACEHOLDERS
+                else pattern.sub(lambda m: rep_map[m.group(0)], part)
+                for part in parts
+            )
+    value = mask_content(value)
+    return _HIGH_ENTROPY_CANDIDATE_RE.sub(_high_entropy_replace, value)
+
+
 class TrainingSanitizer:
     """导出用脱敏器：一致假名化 + 文本掩码（假名化注册表可注入）。
 
@@ -571,7 +709,9 @@ class TrainingSanitizer:
         registry_dir: Path | None = None,
         pseudonymize_names: bool = True,
         flush_window: float = 0.0,
+        neutral_names: bool = False,
     ) -> None:
+        self._neutral_names = neutral_names
         self._pseudonymizer: Pseudonymizer | None = None
         if pseudonymize_names:
             self._pseudonymizer = Pseudonymizer(
@@ -590,6 +730,8 @@ class TrainingSanitizer:
         name = clean_display_name(display_name)
         if not name:
             return ""
+        if self._neutral_names:
+            return PERSON_PLACEHOLDER
         if self._pseudonymizer is None:
             return scrub_text(name)
         key = person_identity_key(
@@ -607,12 +749,102 @@ class TrainingSanitizer:
         name = clean_display_name(display_name)
         if not name:
             return ""
+        if self._neutral_names:
+            return GROUP_PLACEHOLDER
         if self._pseudonymizer is None:
             return scrub_text(name)
         key = group_identity_key(
             source=source, session_id=session_id, group_name=name
         )
         return await self._pseudonymizer.alias_for(KIND_GROUP, key, name)
+
+    async def prepare_case_context(
+        self, messages: Sequence[Mapping[str, Any]]
+    ) -> CaseSanitizeContext:
+        """扫描同例全部消息建立实体对齐与正文受控名称替换表。
+
+        规则：
+        - 同一 `(source, session_id)` 内，某真实显示名若**唯一对应 1 个**非空 `sender_id`，
+          则同例缺 `sender_id` 的同名消息复用该 `sender_id` 产出一致假名；
+        - 若同一真实显示名对应 `>= 2` 个不同 `sender_id`（同名歧义），身份元字段仍各自独立
+          生成不同别名（严禁猜测合并），正文替换表统一将其映射为中性占位符 `[PERSON]`；
+        - 群名同理：跨不同 `session_id` 的同名群在正文中统一替换为 `[GROUP]`。
+        """
+        name_to_ids: dict[tuple[str, str, str], set[str]] = {}
+        global_person_ids: dict[str, set[str]] = {}
+        person_entries: list[tuple[str, str, str, str]] = []
+        group_to_sids: dict[str, set[str]] = {}
+        group_entries: list[tuple[str, str, str]] = []
+
+        for msg in messages:
+            src = str(msg.get("source") or "").strip()
+            sid = str(msg.get("session_id") or "").strip()
+            sender_id = str(msg.get("sender_id") or "").strip()
+            sender_name = clean_display_name(str(msg.get("sender_name") or ""))
+            group_name = clean_display_name(str(msg.get("group_name") or ""))
+            if sender_name and sender_name not in _UNKNOWN_DISPLAY_NAMES:
+                key = (src, sid, sender_name)
+                if sender_id:
+                    name_to_ids.setdefault(key, set()).add(sender_id)
+                    global_person_ids.setdefault(sender_name, set()).add(
+                        f"{src}|{sender_id}"
+                    )
+                person_entries.append((src, sid, sender_id, sender_name))
+            if group_name and group_name not in _UNKNOWN_DISPLAY_NAMES:
+                if sid:
+                    group_to_sids.setdefault(group_name, set()).add(f"{src}|{sid}")
+                group_entries.append((src, sid, group_name))
+
+        aligned: dict[tuple[str, str, str], str] = {
+            k: next(iter(ids)) for k, ids in name_to_ids.items() if len(ids) == 1
+        }
+
+        person_name_aliases: dict[str, set[str]] = {}
+        for src, sid, sender_id, sender_name in person_entries:
+            eff_id = sender_id or aligned.get((src, sid, sender_name), "")
+            alias = await self.sender_alias(
+                source=src,
+                sender_id=eff_id,
+                session_id=sid,
+                display_name=sender_name,
+            )
+            if alias:
+                person_name_aliases.setdefault(sender_name, set()).add(alias)
+
+        group_name_aliases: dict[str, set[str]] = {}
+        for src, sid, group_name in group_entries:
+            alias = await self.group_alias(
+                source=src, session_id=sid, display_name=group_name
+            )
+            if alias:
+                group_name_aliases.setdefault(group_name, set()).add(alias)
+
+        replacements: dict[str, str] = {}
+        for raw_name, aliases in person_name_aliases.items():
+            if len(raw_name) < 2 or raw_name in MASK_PLACEHOLDERS:
+                continue
+            if len(global_person_ids.get(raw_name, ())) > 1 or len(aliases) > 1:
+                replacements[raw_name] = PERSON_PLACEHOLDER
+            else:
+                replacements[raw_name] = next(iter(aliases))
+        for raw_group, aliases in group_name_aliases.items():
+            if len(raw_group) < 2 or raw_group in MASK_PLACEHOLDERS:
+                continue
+            if raw_group in replacements:
+                # 人名与群名撞字时保守用 [PERSON]，绝不残留原文
+                continue
+            if len(group_to_sids.get(raw_group, ())) > 1 or len(aliases) > 1:
+                replacements[raw_group] = GROUP_PLACEHOLDER
+            else:
+                replacements[raw_group] = next(iter(aliases))
+
+        ordered = tuple(
+            sorted(replacements.items(), key=lambda kv: (-len(kv[0]), kv[0]))
+        )
+        return CaseSanitizeContext(
+            aligned_sender_ids=aligned,
+            text_replacements=ordered,
+        )
 
     async def canonical_input(
         self,
@@ -624,18 +856,49 @@ class TrainingSanitizer:
         group_name: str,
         source: str,
         timestamp: int,
+        case_ctx: CaseSanitizeContext | None = None,
     ) -> dict[str, Any]:
-        """规范输入五字段：正文/发送者名/群名/来源/时间戳。
+        """原始消息入口：正文只在这里净化一次，身份元数据独立对齐。"""
+        return {
+            "content": scrub_text_with_context(content, case_ctx),
+            **await self.canonical_metadata(
+                sender_name=sender_name,
+                sender_id=sender_id,
+                session_id=session_id,
+                group_name=group_name,
+                source=source,
+                timestamp=timestamp,
+                case_ctx=case_ctx,
+            ),
+        }
+
+    async def canonical_metadata(
+        self,
+        *,
+        sender_name: str,
+        sender_id: str,
+        session_id: str,
+        group_name: str,
+        source: str,
+        timestamp: int,
+        case_ctx: CaseSanitizeContext | None = None,
+    ) -> dict[str, Any]:
+        """只处理原始身份元数据，不接收已净化的卡片正文或标题。
 
         元数据剔除发生在这里：`sender_id` 与 `session_id` 只参与身份键计算，
         `article_url` 与本函数无关（调用方不传入）；输出字典的键集合就是
         净化的单点定义，导出记录不得另加身份字段。
         """
+        eff_sender_id = (sender_id or "").strip()
+        if not eff_sender_id and case_ctx is not None:
+            clean_name = clean_display_name(sender_name)
+            eff_sender_id = case_ctx.aligned_sender_ids.get(
+                ((source or "").strip(), (session_id or "").strip(), clean_name), ""
+            )
         return {
-            "content": scrub_text(content),
             "sender_name": await self.sender_alias(
                 source=source,
-                sender_id=sender_id,
+                sender_id=eff_sender_id,
                 session_id=session_id,
                 display_name=sender_name,
             ),
@@ -721,18 +984,71 @@ class TrustedIdentifiers:
 
     case_ids: frozenset[str] = frozenset()
     batch_fingerprints: frozenset[str] = frozenset()
+    session_keys: frozenset[str] = frozenset()
+    session_clusters: frozenset[str] = frozenset()
+    evidence_keys: frozenset[str] = frozenset()
+    parent_case_ids: frozenset[str] = frozenset()
+    parent_fingerprints: frozenset[str] = frozenset()
 
     def with_case_id(self, value: str) -> TrustedIdentifiers:
         return TrustedIdentifiers(
             case_ids=self.case_ids | {value},
             batch_fingerprints=self.batch_fingerprints,
+            session_keys=self.session_keys,
+            session_clusters=self.session_clusters,
+            evidence_keys=self.evidence_keys,
+            parent_case_ids=self.parent_case_ids,
+            parent_fingerprints=self.parent_fingerprints,
         )
 
     def with_fingerprint(self, value: str) -> TrustedIdentifiers:
         return TrustedIdentifiers(
             case_ids=self.case_ids,
             batch_fingerprints=self.batch_fingerprints | {value},
+            session_keys=self.session_keys,
+            session_clusters=self.session_clusters,
+            evidence_keys=self.evidence_keys,
+            parent_case_ids=self.parent_case_ids,
+            parent_fingerprints=self.parent_fingerprints,
         )
+
+    def with_provenance_evidence(
+        self,
+        *,
+        session_keys: Iterable[str] = (),
+        session_clusters: Iterable[str] = (),
+        evidence_keys: Iterable[str] = (),
+        parent_case_ids: Iterable[str] = (),
+        parent_fingerprints: Iterable[str] = (),
+    ) -> TrustedIdentifiers:
+        return TrustedIdentifiers(
+            case_ids=self.case_ids,
+            batch_fingerprints=self.batch_fingerprints,
+            session_keys=self.session_keys
+            | {v for v in session_keys if session_key_is_safe(v)},
+            session_clusters=self.session_clusters
+            | {v for v in session_clusters if session_cluster_is_safe(v)},
+            evidence_keys=self.evidence_keys
+            | {v for v in evidence_keys if evidence_key_is_safe(v)},
+            parent_case_ids=self.parent_case_ids
+            | {v for v in parent_case_ids if safe_case_id_for_provenance(v)},
+            parent_fingerprints=self.parent_fingerprints
+            | {v for v in parent_fingerprints if fingerprint_is_safe(v)},
+        )
+
+    def merge(self, other: TrustedIdentifiers) -> TrustedIdentifiers:
+        return TrustedIdentifiers(
+            case_ids=self.case_ids | other.case_ids,
+            batch_fingerprints=self.batch_fingerprints | other.batch_fingerprints,
+            session_keys=self.session_keys | other.session_keys,
+            session_clusters=self.session_clusters | other.session_clusters,
+            evidence_keys=self.evidence_keys | other.evidence_keys,
+            parent_case_ids=self.parent_case_ids | other.parent_case_ids,
+            parent_fingerprints=self.parent_fingerprints | other.parent_fingerprints,
+        )
+
+
+_LIST_INDEX_RE = re.compile(r"\[\d+\]")
 
 
 def _strip_record_index(path: str) -> str:
@@ -760,6 +1076,19 @@ def _is_trusted_field(
         return text in trusted.case_ids
     if normalized == "provenance.batch_fingerprint":
         return text in trusted.batch_fingerprints
+    if normalized == "provenance.session_cluster":
+        return text in trusted.session_clusters
+    list_norm = _LIST_INDEX_RE.sub("[*]", normalized)
+    if list_norm == "provenance.session_keys[*]":
+        return text in trusted.session_keys
+    if list_norm == "provenance.session_clusters[*]":
+        return text in trusted.session_clusters
+    if list_norm == "provenance.evidence_keys[*]":
+        return text in trusted.evidence_keys
+    if list_norm == "provenance.parent_case_ids[*]":
+        return text in trusted.parent_case_ids
+    if list_norm == "provenance.parent_fingerprints[*]":
+        return text in trusted.parent_fingerprints
     return False
 
 
@@ -913,6 +1242,7 @@ class CaseLibrary:
     bad_files: int = 0
     case_errors: int = 0
     duplicates: int = 0
+    skipped: dict[str, int] = field(default_factory=dict)
     error_lines: list[str] = field(default_factory=list)
 
     @property
@@ -929,16 +1259,16 @@ class CaseLibrary:
 
 
 def _feature_from_filename(path: Path) -> str | None:
-    """文件名 → 功能名：`<feature>.json` / `.fromweb.json` / `.example.json`。"""
+    """文件名 → 功能名：`<feature>.json` / `.fromweb.json` / `.example.json` / `.candidates.json`。"""
     name = path.name
     if not name.endswith(".json"):
         return None
     stem = name[: -len(".json")]
-    for suffix in (".fromweb", ".example"):
+    for suffix in (".fromweb", ".example", ".candidates"):
         if stem.endswith(suffix):
             stem = stem[: -len(suffix)]
             break
-    return stem if stem in FEATURES else None
+    return stem if stem in (*FEATURES, "replay") else None
 
 
 def _is_manifest_file(path: Path) -> bool:
@@ -965,6 +1295,23 @@ def _case_validation_error_line(
     else:  # pragma: no cover — 防御：无明细时仍给出可定位信息
         location, kind = "<root>", "invalid"
     return f"{filename}：用例下标 {index} 字段 {location} 校验失败（{kind}）"
+
+
+def count_classify_validation_errors(error: ValidationError, skipped: dict[str, int]) -> None:
+    """扫描和构造标签共用的脱敏计数：重复按用例计，越界和类型错误按下标计。"""
+    counted = False
+    for detail in error.errors(include_input=False):
+        reason = detail["type"]
+        loc = detail["loc"]
+        if len(loc) == 3 and loc[0] == "expected" and loc[2] == "index":
+            reason = "expected_index_out_of_range" if reason == "greater_than_equal" else "invalid_expected_index"
+        elif reason not in ("duplicate_expected_index", "expected_index_out_of_range"):
+            continue
+        count = detail.get("ctx", {}).get("count", 1)
+        skipped[reason] = skipped.get(reason, 0) + count
+        counted = True
+    if not counted:
+        skipped["invalid_classify_case"] = skipped.get("invalid_classify_case", 0) + 1
 
 
 def load_cases(
@@ -1026,7 +1373,7 @@ def load_cases(
                 continue
             feature = _feature_from_filename(path)
             declared = payload.get("feature")
-            if isinstance(declared, str) and declared in FEATURES:
+            if isinstance(declared, str) and declared in (*FEATURES, "replay"):
                 feature = declared
             elif feature is None:
                 library.bad_files += 1
@@ -1036,20 +1383,27 @@ def load_cases(
                 continue
             if feature not in wanted:
                 continue
-            raw_cases = [entry for entry in payload["cases"] if isinstance(entry, dict)]
-            non_object = len(payload["cases"]) - len(raw_cases)
-            # 逐条校验与 store.parse_cases_with_errors 同一模型口径；诊断文本
-            # 走本模块的脱敏格式（store 的错误串会把未校验 id 与整条输入拼进去）。
-            # 模型映射直接复用 store 的私有字典：公开入口只有把错误文本拼成
-            # 字符串的版本，另建一份 feature→模型映射会有两处漂移风险。
-            model = bench_store._CASE_MODELS[feature]
+            if path.name.endswith(".candidates.json"):
+                library.skipped["pending_candidate_forbidden"] = (
+                    library.skipped.get("pending_candidate_forbidden", 0) + len(payload["cases"])
+                )
+                continue
+            # 逐条校验走公开 schema.get_case_model，与 store 同源且不耦合私有映射；
+            # 在原数组上编号，诊断只报原下标与错误结构，不回显未校验 id 或正文。
+            model = get_case_model(feature)
             models: list[BaseCase] = []
             file_errors = 0
-            for index, entry in enumerate(raw_cases):
+            non_object = 0
+            for index, entry in enumerate(payload["cases"]):
+                if not isinstance(entry, dict):
+                    non_object += 1
+                    continue
                 try:
                     models.append(model.model_validate(entry))
                 except ValidationError as error:
                     file_errors += 1
+                    if feature == "classify":
+                        count_classify_validation_errors(error, library.skipped)
                     library.error_lines.append(
                         _case_validation_error_line(path.name, index, error)
                     )
@@ -1074,6 +1428,11 @@ def load_cases(
             )
             library.files.append(case_file)
             for case in valid:
+                if case.origin == "manual":
+                    library.skipped["acceptance_case_forbidden"] = (
+                        library.skipped.get("acceptance_case_forbidden", 0) + 1
+                    )
+                    continue
                 key = (feature, case.id)
                 if key in seen_cases:
                     library.duplicates += 1
@@ -1092,6 +1451,8 @@ def report_case_library(library: CaseLibrary, *, scope: str) -> None:
         f"（文件 {len(library.files)} 个，坏文件 {library.bad_files} 个，"
         f"非法用例 {library.case_errors} 条，重复 {library.duplicates} 条）"
     )
+    if library.skipped:
+        print("  跳过：" + "、".join(f"{key} {value}" for key, value in sorted(library.skipped.items())))
     if library.error_lines:  # pragma: no cover — 由 CLI 冒烟覆盖打印路径
         for line in library.error_lines[:20]:
             print(f"  - {line}")
@@ -1116,6 +1477,7 @@ def build_manifest(
 ) -> dict[str, Any]:
     """构造 manifest：来源文件摘要、条数、指纹清单、脱敏策略与跳过计数。
 
+    `masking_policy_version` 只声明本次导出采用的脱敏策略，不改变清单结构或证据版本。
     缺字段不静默：`skipped` / `uncertain` / `missing_*` 一类计数由调用方显式
     传入并在 manifest 中保留 0 值——读 manifest 的人据此判断「确实没有」还是
     「忘了统计」。

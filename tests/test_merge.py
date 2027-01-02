@@ -385,8 +385,18 @@ class TestAfterRunEmbeddingGate:
                 "briefdesk.db.get_item_title_snapshot",
                 new=AsyncMock(return_value=("合并标题", "", "合并引文", "", 0)),
             ),
+            patch(
+                "briefdesk.db.get_item_texts_by_ids",
+                new=AsyncMock(return_value=[{
+                    "source_msg_id": "head",
+                    "member_msg_ids": ("head", "part"),
+                    "session_id": "session",
+                    "msg_time": 120,
+                }]),
+            ) as evidence,
         ):
             await plugin.after_run(batch, ctx)
+        evidence.assert_awaited_once_with([7])
         ctx.dedup.add_to_cache.assert_called_once_with(
             7,
             "合并标题",
@@ -394,6 +404,10 @@ class TestAfterRunEmbeddingGate:
             image_urls=None,
             source="weflow",
             source_quote="合并引文",
+            source_msg_id="head",
+            member_msg_ids=("head", "part"),
+            session_id="session",
+            msg_time=120,
         )
 
 
