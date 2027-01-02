@@ -207,6 +207,7 @@ class DedupEngine(DedupService):
     """语义去重引擎（显式实现 DedupService 服务端口），封装缓存状态和 AI 判重逻辑。"""
 
     def __init__(self):
+        self.context_announcement_owner = object()
         self._cache: list[CachedItem] = []
         self._cache_loaded = False
         self._embed_cache_ok = False  # 嵌入启用且缓存向量加载成功
@@ -904,8 +905,8 @@ class DedupEngine(DedupService):
         # 不连坐判定——降级语义已由候选选取保证。
         if self._dim_mismatch_active:
             try:
-                await announcements.announce(
-                    _ANNOUNCE_EMBEDDING_DIM_MISMATCH,
+                await announcements.announce_reason(
+                    _ANNOUNCE_EMBEDDING_DIM_MISMATCH, self.context_announcement_owner,
                     "warning",
                     "嵌入维度不一致：语义去重已降级为字符重叠，漏判率上升。"
                     "需重建向量（迁移助手脚本）并重启应用。",
@@ -914,7 +915,8 @@ class DedupEngine(DedupService):
                 logger.debug("维度不一致公告置位失败（忽略）", exc_info=True)
         elif cosine_ran:
             try:
-                await announcements.revoke(_ANNOUNCE_EMBEDDING_DIM_MISMATCH)
+                await announcements.revoke_reason(
+                    _ANNOUNCE_EMBEDDING_DIM_MISMATCH, self.context_announcement_owner)
             except Exception:
                 logger.debug("维度不一致公告撤销失败（忽略）", exc_info=True)
         if not candidates:

@@ -6,6 +6,7 @@ status.lastWarning（管道成功产出即清空的瞬态提示）互补：由�
 轮询兜底 + announcements_updated SSE 事件即时刷新。
 """
 
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -142,6 +143,114 @@ class UiWiringTest(unittest.TestCase):
         assert "function renderAnnouncements" in app
         assert 'stream.addEventListener("announcements_updated"' in app
         assert "renderAnnouncements(data.status && data.status.announcements)" in app
+
+
+async def test_reason_owners_preserve_since_and_publish_only_visible_changes(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from briefdesk import announcements as a
+
+    publish = AsyncMock()
+    monkeypatch.setattr(a, "publish_announcements_updated", publish)
+    first, second = object(), object()
+    code = "embedding_dim_mismatch"
+    assert await a.announce_reason(code, first, "WARNING", "关联原因")
+    since = a.get_announcements()[0]["since"]
+    assert not await a.announce_reason(code, first, "warning", "关联原因")
+    assert not await a.announce_reason(code, second, "info", "去重原因")
+    assert not await a.revoke(code)
+    assert publish.await_count == 1
+    assert await a.announce(code, "error", "兼容原因")
+    assert a.get_announcements()[0]["since"] == since
+    assert await a.revoke(code)
+    assert a.get_announcements()[0]["message"] == "关联原因"
+    assert await a.cleanup_owner(first)
+    assert a.get_announcements()[0]["message"] == "去重原因"
+    assert a.get_announcements()[0]["since"] == since
+    assert await a.cleanup_owner(second)
+    assert a.get_announcements() == []
+
+
+async def test_legacy_clock_and_aggregate_clock_are_independent(monkeypatch):
+    from datetime import UTC, datetime
+
+    from briefdesk import announcements as a
+
+    class Clock:
+        value = datetime(2027, 1, 1, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, _tz):
+            return cls.value
+
+    monkeypatch.setattr(a, "datetime", Clock)
+    await a.announce("legacy-only", "ERROR", "旧")
+    assert a.get_announcements()[0]["level"] == "ERROR"
+    await a.announce_reason("embedding_dim_mismatch", "a", "warning", "关联")
+    before = {r["code"]: r["since"] for r in a.get_announcements()}
+    Clock.value = datetime(2027, 1, 2, tzinfo=UTC)
+    await a.announce("legacy-only", "ERROR", "新")
+    await a.announce_reason("embedding_dim_mismatch", "b", "critical", "更严重")
+    after = {r["code"]: r["since"] for r in a.get_announcements()}
+    assert after["legacy-only"] != before["legacy-only"]
+    assert after["embedding_dim_mismatch"] == before["embedding_dim_mismatch"]
+    assert next(r for r in a.get_announcements() if r["code"] == "legacy-only")["level"] == "ERROR"
+
+
+@pytest.mark.parametrize("level", ["ERROR", "CRITICAL"])
+async def test_legacy_promotion_normalizes_severity_and_preserves_owner_order_and_sse(monkeypatch, level):
+    from datetime import UTC, datetime
+
+    from briefdesk import announcements as a
+
+    class Clock:
+        value = datetime(2027, 1, 1, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, _tz):
+            return cls.value
+
+    monkeypatch.setattr(a, "datetime", Clock)
+    queue = await subscribe()
+    code = "compat-code"
+    warning, first, second = object(), object(), object()
+    try:
+        assert await a.announce(code, level, "旧错误")
+        since = a.get_announcements()[0]["since"]
+        Clock.value = datetime(2027, 1, 2, tzinfo=UTC)
+        assert await a.announce_reason(code, warning, "warning", "新警告")
+        assert a.get_announcements()[0] == {
+            "code": code, "level": level.lower(), "message": "旧错误", "since": since,
+        }
+        assert queue.qsize() == 2
+        assert not await a.announce_reason(code, first, level.lower(), "同级先注册")
+        assert not await a.announce_reason(code, second, level, "同级后注册")
+        assert not await a.announce_reason(code, first, level, "先注册更新")
+        assert queue.qsize() == 2
+        assert await a.revoke(code)
+        assert a.get_announcements()[0]["message"] == "先注册更新"
+        assert not await a.revoke_reason(code, second)
+        assert not await a.announce_reason(code, second, level, "同级后注册")
+        assert queue.qsize() == 3
+        assert await a.revoke_reason(code, first)
+        assert a.get_announcements()[0]["message"] == "同级后注册"
+        assert await a.revoke_reason(code, second)
+        assert a.get_announcements()[0]["message"] == "新警告"
+        assert a.get_announcements()[0]["since"] == since
+        assert queue.qsize() == 5
+        assert await a.cleanup_owner(warning)
+        assert not a.get_announcements() and queue.qsize() == 6
+        assert await a.announce_reason(code, first, "info", "重新出现")
+        assert a.get_announcements()[0]["since"] != since and queue.qsize() == 7
+        events = [queue.get_nowait() for _ in range(7)]
+        assert all(name == "announcements_updated" for name, _ in events)
+        snapshots = [json.loads(payload)["announcements"] for _, payload in events]
+        assert [s[0]["message"] if s else None for s in snapshots] == [
+            "旧错误", "旧错误", "先注册更新", "同级后注册", "新警告", None, "重新出现",
+        ]
+        assert all(s[0]["since"] == since for s in snapshots[:5])
+    finally:
+        await unsubscribe(queue)
 
 
 if __name__ == "__main__":

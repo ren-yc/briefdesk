@@ -138,6 +138,21 @@ def _make_plugin_ctx(dedup_engine: DedupEngine | None = None) -> PluginContext:
     return ctx
 
 
+async def test_context_metadata_preserves_all_burst_members(context_db):
+    from briefdesk.context.runtime import prepare_context
+    from tests._helpers import _pipeline_client
+    from tests.test_context_association import message
+
+    messages = [message("one", 1000), message("two", 1001)]
+    batch = BatchContext(messages, _pipeline_client())
+    batch.classify_units, _ = build_burst_units(messages)
+    await prepare_context(batch)
+    assert len(batch.context_meta) == 2
+    assert {m.burst_id for m in batch.context_meta.values()} == {batch.classify_units[0].unit_id}
+    assert batch.messages == messages
+    assert batch.classify_skipped_indexes == set()
+
+
 class TestBurstPureFunctions:
     """同人判定键、文章排除、纯图判定与完整成员边界切组纯函数测试。"""
 

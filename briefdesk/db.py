@@ -17,6 +17,8 @@ import aiosqlite
 
 from briefdesk.burst import IMAGE_SHORTCUT_SOURCES, is_pure_image_text
 from briefdesk.config import config
+from briefdesk.context.invalidation import bump_context_cache_epoch
+from briefdesk.context.types import InsertOutcome, MessageContextMeta, MessageKey
 from briefdesk.masking import PLACEHOLDER_ONLY_RE, normalize_subject
 from briefdesk.types import ContextMsg
 
@@ -1058,6 +1060,33 @@ async def init_schema(db: aiosqlite.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_burst_members_burst ON burst_members(burst_id)"
     )
 
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS message_context_meta (
+            source TEXT NOT NULL, msg_id TEXT NOT NULL, session_id TEXT NOT NULL,
+            reply_to_msg_id TEXT NOT NULL DEFAULT '',
+            mentions_json TEXT NOT NULL DEFAULT '[]',
+            burst_id TEXT NOT NULL DEFAULT '', linked_item_id TEXT NOT NULL DEFAULT '',
+            updated_at INTEGER NOT NULL, PRIMARY KEY (source, msg_id)
+        )
+    """)
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_message_context_meta_session "
+        "ON message_context_meta(source, session_id, updated_at)"
+    )
+    await db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_message_context_meta_item "
+        "ON message_context_meta(linked_item_id)"
+    )
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS session_context_stats (
+            source TEXT NOT NULL, session_id TEXT NOT NULL,
+            msg_per_hour REAL NOT NULL DEFAULT 0, avg_len REAL NOT NULL DEFAULT 0,
+            burst_rate REAL NOT NULL DEFAULT 0, card_rate REAL NOT NULL DEFAULT 0,
+            merge_rate REAL NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
+            PRIMARY KEY (source, session_id)
+        )
+    """)
+
     await _seed_default_categories(db)
     await _backfill_default_categories(db)
     await _migrate_activity_notice_prompt(db)
@@ -1151,12 +1180,18 @@ async def insert_item(item: ItemInput) -> str:
 
 async def insert_item_with_marker(
     item: ItemInput, source: str, msg_id: str, content: str,
+    *, context_meta: Mapping[MessageKey, MessageContextMeta] | None = None,
+    outcome: list[InsertOutcome] | None = None,
 ) -> str:
     """新卡、标记与富化档案同进同退，避免档案失败留下无法进入缓存的卡片。"""
     db = await get_db()
     async with atomic_transaction(db):
-        item_id = await _insert_item(db, item)
+        item_id, inserted_new = await _insert_item_ex(db, item)
         await _mark_message_processed(db, source, msg_id, content)
+        await _write_context_meta(db, context_meta, [(source, msg_id)],
+                                  linked_item_id=item_id if inserted_new else "")
+    if outcome is not None:
+        outcome.append(InsertOutcome(inserted_new, item_id, ((source, msg_id),)))
     return item_id
 
 
@@ -1165,6 +1200,8 @@ async def insert_item_with_burst_markers(
     member_rows: list[tuple[str, str, str]],
     *,
     burst_id: str,
+    context_meta: Mapping[MessageKey, MessageContextMeta] | None = None,
+    outcome: list[InsertOutcome] | None = None,
 ) -> tuple[str, bool]:
     """新卡、全组成员已处理标记、单条富化档案与 burst_members 同事务提交。
 
@@ -1216,6 +1253,12 @@ async def insert_item_with_burst_markers(
                 item.get("source_quote") or "",
             )
             await _mark_message_processed(db, head_source, head_msg_id, head_content)
+        terminal_keys = ([(s, mid) for s, mid, _ in member_rows] if inserted_new
+                         else [(item["source"], item["source_msg_id"])])
+        await _write_context_meta(db, context_meta, terminal_keys,
+                                  linked_item_id=item_id if inserted_new else "")
+    if outcome is not None:
+        outcome.append(InsertOutcome(inserted_new, item_id, tuple(terminal_keys)))
     return item_id, inserted_new
 
 
@@ -1653,39 +1696,34 @@ async def _delete_items_cascade(
         chunk_size=_SQL_VARS_CHUNK,
         fetch=False,
     )
-    if not keep_raw_messages:
+    if keep_raw_messages:
         await _execute_chunked(
-            db,
-            "DELETE FROM raw_messages WHERE (source, msg_id) IN ("
-            "SELECT source, source_msg_id FROM items WHERE id IN ({placeholders}))",
-            clean_ids,
-            chunk_size=_SQL_VARS_CHUNK,
-            fetch=False,
+            db, "UPDATE message_context_meta SET linked_item_id='' "
+            "WHERE linked_item_id IN ({placeholders})", clean_ids,
+            chunk_size=400, fetch=False,
         )
-        await _execute_chunked(
-            db,
-            "DELETE FROM raw_messages WHERE (source, msg_id) IN ("
-            "SELECT source, msg_id FROM burst_members WHERE item_id IN ({placeholders}))",
-            clean_ids,
-            chunk_size=_SQL_VARS_CHUNK,
-            fetch=False,
-        )
-        await _execute_chunked(
-            db,
-            "DELETE FROM enriched_messages WHERE (source, msg_id) IN ("
-            "SELECT source, source_msg_id FROM items WHERE id IN ({placeholders}))",
-            clean_ids,
-            chunk_size=_SQL_VARS_CHUNK,
-            fetch=False,
-        )
-        await _execute_chunked(
-            db,
-            "DELETE FROM enriched_messages WHERE (source, msg_id) IN ("
-            "SELECT source, msg_id FROM burst_members WHERE item_id IN ({placeholders}))",
-            clean_ids,
-            chunk_size=_SQL_VARS_CHUNK,
-            fetch=False,
-        )
+    else:
+        for offset in range(0, len(clean_ids), 400):
+            chunk = clean_ids[offset:offset + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            keys: set[MessageKey] = set()
+            for query in (
+                "SELECT source,source_msg_id FROM items WHERE id",
+                "SELECT source,msg_id FROM burst_members WHERE item_id",
+                "SELECT source,msg_id FROM message_context_meta WHERE linked_item_id",
+            ):
+                keys.update((r[0], r[1]) for r in await _fetchall(
+                    db, f"{query} IN ({placeholders})", chunk))
+            for table in ("raw_messages", "enriched_messages", "message_context_meta"):
+                ordered_keys = sorted(keys)
+                for key_offset in range(0, len(ordered_keys), 200):
+                    key_chunk = ordered_keys[key_offset:key_offset + 200]
+                    pairs = ",".join("(?,?)" for _ in key_chunk)
+                    async with _cursor(
+                        db, f"DELETE FROM {table} WHERE (source,msg_id) IN ({pairs})",
+                        tuple(value for key in key_chunk for value in key),
+                    ):
+                        pass
     await _execute_chunked(
         db,
         "DELETE FROM burst_members WHERE item_id IN ({placeholders})",
@@ -1713,12 +1751,15 @@ async def delete_items(ids: list[str], *, keep_raw_messages: bool = False) -> in
     """
     if not ids:
         return 0
-    db = await get_db()
-    async with atomic_transaction(db):
-        deleted = await _delete_items_cascade(
-            db, ids, keep_raw_messages=keep_raw_messages
-        )
-    return deleted
+    try:
+        db = await get_db()
+        async with atomic_transaction(db):
+            deleted = await _delete_items_cascade(
+                db, ids, keep_raw_messages=keep_raw_messages
+            )
+        return deleted
+    finally:
+        bump_context_cache_epoch()
 
 
 async def update_item_category(item_id: str, category: str) -> ItemRow | None:
@@ -2048,58 +2089,66 @@ async def merge_absorbed_item(
       复核与删除存活卡级联清理均能感知被吸收原文；
     - 删除 absorb_id 的 item_embeddings 与 items，保留全部 raw_messages 与 enriched_messages。
     """
-    db = await get_db()
-    now = datetime.now(UTC).isoformat()
-    content_hash = hashlib.sha256(source_quote.encode()).hexdigest()[:16]
-    async with atomic_transaction(db):
-        await db.execute(
-            "UPDATE items SET title = ?, key_info = ?, "
-            "source_quote = ?, subject = ?, start = ?, end = ?, "
-            "msg_time = ?, image_urls = ?, extra_times = ?, content_hash = ?, "
-            "article_url = ? WHERE id = ?",
-            (
-                title,
-                key_info or None,
-                source_quote,
-                subject or None,
-                start or None,
-                end or None,
-                msg_time,
-                image_urls,
-                extra_times,
-                content_hash,
-                article_url or "",
-                survive_id,
-            ),
-        )
-        await db.execute(
-            "DELETE FROM item_embeddings WHERE item_id = ?", (survive_id,)
-        )
-        await db.execute(
-            "UPDATE burst_members SET item_id = ? WHERE item_id = ?",
-            (survive_id, absorb_id),
-        )
-        if absorb_source and absorb_msg_id:
+    try:
+        db = await get_db()
+        now = datetime.now(UTC).isoformat()
+        content_hash = hashlib.sha256(source_quote.encode()).hexdigest()[:16]
+        async with atomic_transaction(db):
             await db.execute(
-                "INSERT INTO burst_members "
-                "(burst_id, item_id, source, msg_id, member_idx, created_at) "
-                "VALUES (?, ?, ?, ?, 0, ?) "
-                "ON CONFLICT(source, msg_id) DO UPDATE SET "
-                "item_id = excluded.item_id "
-                "WHERE burst_members.item_id = '' OR burst_members.item_id = ?",
+                "UPDATE items SET title = ?, key_info = ?, "
+                "source_quote = ?, subject = ?, start = ?, end = ?, "
+                "msg_time = ?, image_urls = ?, extra_times = ?, content_hash = ?, "
+                "article_url = ? WHERE id = ?",
                 (
-                    absorb_msg_id,
+                    title,
+                    key_info or None,
+                    source_quote,
+                    subject or None,
+                    start or None,
+                    end or None,
+                    msg_time,
+                    image_urls,
+                    extra_times,
+                    content_hash,
+                    article_url or "",
                     survive_id,
-                    absorb_source,
-                    absorb_msg_id,
-                    now,
-                    absorb_id,
                 ),
             )
-        await db.execute(
-            "DELETE FROM item_embeddings WHERE item_id = ?", (absorb_id,)
-        )
-        await db.execute("DELETE FROM items WHERE id = ?", (absorb_id,))
+            await db.execute(
+                "DELETE FROM item_embeddings WHERE item_id = ?", (survive_id,)
+            )
+            cursor = await db.execute(
+                "UPDATE message_context_meta SET linked_item_id=? WHERE linked_item_id=?",
+                (survive_id, absorb_id),
+            )
+            await cursor.close()
+            await db.execute(
+                "UPDATE burst_members SET item_id = ? WHERE item_id = ?",
+                (survive_id, absorb_id),
+            )
+            if absorb_source and absorb_msg_id:
+                await db.execute(
+                    "INSERT INTO burst_members "
+                    "(burst_id, item_id, source, msg_id, member_idx, created_at) "
+                    "VALUES (?, ?, ?, ?, 0, ?) "
+                    "ON CONFLICT(source, msg_id) DO UPDATE SET "
+                    "item_id = excluded.item_id "
+                    "WHERE burst_members.item_id = '' OR burst_members.item_id = ?",
+                    (
+                        absorb_msg_id,
+                        survive_id,
+                        absorb_source,
+                        absorb_msg_id,
+                        now,
+                        absorb_id,
+                    ),
+                )
+            await db.execute(
+                "DELETE FROM item_embeddings WHERE item_id = ?", (absorb_id,)
+            )
+            await db.execute("DELETE FROM items WHERE id = ?", (absorb_id,))
+    finally:
+        bump_context_cache_epoch()
 
 
 async def update_item_title(
@@ -2278,33 +2327,36 @@ async def purge_expired_ignored(expiry_hours: int) -> int:
     先删 raw_messages 与档案（子查询依赖 items 中尚未删除的行），再删 items。
     注：verified_at 为 NULL 的旧行（迁移前入库）不匹配任何比较，不会被清理。
     """
-    db = await get_db()
-    cutoff = (datetime.now(UTC) - timedelta(hours=expiry_hours)).isoformat()
-    async with atomic_transaction(db):
-        # 将被删除的 ids 先于 DELETE 取出（行删后按同条件查不回来）：
-        # 取 id 与删除同事务，删除失败整体回滚、事件也不会发出（发布点在
-        # 事务提交之后），无「事件报了已删、库里还在」的窗口。
-        doomed = [
-            row["id"]
-            for row in await _fetchall(
-                db,
-                "SELECT id FROM items WHERE is_verified = -1 AND verified_at <= ?",
-                (cutoff,),
-            )
-        ]
-        purged = await _delete_items_cascade(db, doomed, keep_raw_messages=False)
-    # 事务提交、行确实删除后才发事件；无将删行时不发（与路由删除口径
-    # 一致：无删除发生的事件只会让订阅方白跑一轮对账；purged 与 doomed
-    # 同源同事务，一个判断即可）。发布在事务外，事件处理器不延长事务窗口。
-    # 注意：当前唯一生产调用点在 main 启动序列（先于插件装配，此刻 dedup
-    # 插件尚未订阅、负缓存也为空），事件实际为「未来运行期调用本函数」的
-    # 失效通路预留；purge 是 main 直调 db 的路径、历史不发删除事件——忽略
-    # 态条目清理后去重负缓存仍记着其 DIFFERENT 对子，属失效盲区，故补发。
-    if doomed:
-        from briefdesk.events import EVENT_ITEMS_PURGED, event_bus
+    try:
+        db = await get_db()
+        cutoff = (datetime.now(UTC) - timedelta(hours=expiry_hours)).isoformat()
+        async with atomic_transaction(db):
+            # 将被删除的 ids 先于 DELETE 取出（行删后按同条件查不回来）：
+            # 取 id 与删除同事务，删除失败整体回滚、事件也不会发出（发布点在
+            # 事务提交之后），无「事件报了已删、库里还在」的窗口。
+            doomed = [
+                row["id"]
+                for row in await _fetchall(
+                    db,
+                    "SELECT id FROM items WHERE is_verified = -1 AND verified_at <= ?",
+                    (cutoff,),
+                )
+            ]
+            purged = await _delete_items_cascade(db, doomed, keep_raw_messages=False)
+        # 事务提交、行确实删除后才发事件；无将删行时不发（与路由删除口径
+        # 一致：无删除发生的事件只会让订阅方白跑一轮对账；purged 与 doomed
+        # 同源同事务，一个判断即可）。发布在事务外，事件处理器不延长事务窗口。
+        # 注意：当前唯一生产调用点在 main 启动序列（先于插件装配，此刻 dedup
+        # 插件尚未订阅、负缓存也为空），事件实际为「未来运行期调用本函数」的
+        # 失效通路预留；purge 是 main 直调 db 的路径、历史不发删除事件——忽略
+        # 态条目清理后去重负缓存仍记着其 DIFFERENT 对子，属失效盲区，故补发。
+        if doomed:
+            from briefdesk.events import EVENT_ITEMS_PURGED, event_bus
 
-        await event_bus.publish(EVENT_ITEMS_PURGED, doomed)
-    return purged
+            await event_bus.publish(EVENT_ITEMS_PURGED, doomed)
+        return purged
+    finally:
+        bump_context_cache_epoch()
 
 
 # ── Processed Messages ──
@@ -2328,7 +2380,10 @@ async def are_messages_processed(source: str, msg_ids: list[str]) -> set[str]:
     return {row["msg_id"] for row in rows}
 
 
-async def mark_message_processed(source: str, msg_id: str, content: str) -> None:
+async def mark_message_processed(
+    source: str, msg_id: str, content: str, *,
+    context_meta: Mapping[MessageKey, MessageContextMeta] | None = None,
+) -> None:
     """标记与富化正文档案必须同进同退，只提交一次。
 
     两条语句不同事务会留下「标记为已处理但没有档案」的消息，索引重建时
@@ -2337,6 +2392,7 @@ async def mark_message_processed(source: str, msg_id: str, content: str) -> None
     db = await get_db()
     async with atomic_transaction(db):
         await _mark_message_processed(db, source, msg_id, content)
+        await _write_context_meta(db, context_meta, [(source, msg_id)])
 
 
 async def _mark_message_processed(
@@ -2358,6 +2414,7 @@ async def mark_messages_processed(
     rows: list[tuple[str, str, str]],
     *,
     burst_groups: list[tuple[str, str, list[tuple[str, str]]]] | None = None,
+    context_meta: Mapping[MessageKey, MessageContextMeta] | None = None,
 ) -> None:
     """批量标记已处理并保存富化正文档案（闲聊跳过路径），入参
     [(source, msg_id, content)]。两次 executemany 同事务、单次 commit，
@@ -2402,6 +2459,131 @@ async def mark_messages_processed(
                     bm_rows,
                 )
                 await cursor.close()
+
+
+        await _write_context_meta(db, context_meta, [(s, mid) for s, mid, _ in rows])
+
+
+async def _write_context_meta(
+    db: aiosqlite.Connection, meta: Mapping[MessageKey, MessageContextMeta] | None,
+    terminal_keys: Sequence[MessageKey], *, linked_item_id: str = "",
+    now: int | None = None,
+) -> None:
+    if not meta:
+        return
+    timestamp = int(datetime.now(UTC).timestamp()) if now is None else now
+    rows = [
+        (m.source, m.msg_id, m.session_id, m.reply_to_msg_id,
+         json.dumps(m.mentions, ensure_ascii=False, separators=(",", ":")),
+         m.burst_id, linked_item_id, timestamp)
+        for key in dict.fromkeys(terminal_keys) if (m := meta.get(key)) is not None
+    ]
+    if rows:
+        cursor = await db.executemany(
+            "INSERT INTO message_context_meta "
+            "(source,msg_id,session_id,reply_to_msg_id,mentions_json,burst_id,linked_item_id,updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(source,msg_id) DO UPDATE SET "
+            "session_id=excluded.session_id, reply_to_msg_id=excluded.reply_to_msg_id, "
+            "mentions_json=excluded.mentions_json, burst_id=excluded.burst_id, "
+            "linked_item_id=CASE WHEN message_context_meta.linked_item_id != '' "
+            "THEN message_context_meta.linked_item_id ELSE excluded.linked_item_id END, "
+            "updated_at=excluded.updated_at", rows,
+        )
+        await cursor.close()
+
+
+async def upsert_context_stats(
+    db: aiosqlite.Connection, rows: list[tuple],
+) -> None:
+    if not rows:
+        return
+    async with atomic_transaction(db):
+        cursor = await db.executemany(
+            "INSERT INTO session_context_stats "
+            "(source,session_id,msg_per_hour,avg_len,burst_rate,card_rate,merge_rate,updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(source,session_id) DO UPDATE SET "
+            "msg_per_hour=excluded.msg_per_hour,avg_len=excluded.avg_len,"
+            "burst_rate=excluded.burst_rate,card_rate=excluded.card_rate,"
+            "merge_rate=excluded.merge_rate,updated_at=excluded.updated_at "
+            "WHERE excluded.updated_at >= session_context_stats.updated_at", rows,
+        )
+        await cursor.close()
+
+
+async def load_context_seed(
+    db: aiosqlite.Connection, source: str, session_id: str, anchor: int,
+) -> tuple[int, list[aiosqlite.Row]]:
+    row = await _fetchone(db,
+        "SELECT updated_at FROM session_context_stats WHERE source=? AND session_id=?",
+        (source, session_id))
+    anchor = max(anchor, int(row[0]) if row else 0)
+    rows = await _fetchall(db,
+        "SELECT r.*,COALESCE(e.content,r.content) AS context_content, "
+        "e.msg_id IS NOT NULL AS has_enriched FROM raw_messages r "
+        "LEFT JOIN enriched_messages e ON e.source=r.source AND e.msg_id=r.msg_id "
+        "WHERE r.source=? AND r.session_id=? AND r.timestamp>? AND r.timestamp<=? "
+        "ORDER BY r.timestamp DESC,r.msg_id DESC LIMIT 2000",
+        (source, session_id, anchor - 1830, anchor))
+    return anchor, rows
+
+
+async def load_committed_context(
+    db: aiosqlite.Connection, source: str, session_id: str,
+) -> list[aiosqlite.Row]:
+    # 冷热路径共用最近 64 条容量；批最大时间截窗会漏掉早期锚点的合法候选。
+    # 方向与时间资格全部留给 recall 的逐锚点过滤。
+    return await _fetchall(db,
+        "SELECT r.*,COALESCE(e.content,r.content) AS context_content,"
+        "COALESCE(m.reply_to_msg_id,'') AS reply_to_msg_id,"
+        "COALESCE(m.burst_id,'') AS burst_id,COALESCE(m.linked_item_id,'') AS linked_item_id "
+        "FROM raw_messages r JOIN processed_messages p ON p.source=r.source AND p.msg_id=r.msg_id "
+        "LEFT JOIN enriched_messages e ON e.source=r.source AND e.msg_id=r.msg_id "
+        "LEFT JOIN message_context_meta m ON m.source=r.source AND m.msg_id=r.msg_id "
+        "WHERE r.source=? AND r.session_id=? AND r.timestamp>0 "
+        "ORDER BY r.timestamp DESC,r.msg_id DESC LIMIT 64",
+        (source, session_id))
+
+
+async def load_context_head_candidates(
+    db: aiosqlite.Connection, source: str, session_id: str,
+) -> list[aiosqlite.Row]:
+    # 先读轻量活动事实，逐锚点限容后再读取正文和向量。
+    return await _fetchall(db,
+        "WITH activity AS (SELECT m.linked_item_id,MAX(r.timestamp) AS last_time "
+        "FROM message_context_meta m JOIN raw_messages r "
+        "ON r.source=m.source AND r.msg_id=m.msg_id "
+        "JOIN processed_messages p ON p.source=r.source AND p.msg_id=r.msg_id "
+        "WHERE m.source=? AND m.session_id=? AND m.linked_item_id!='' GROUP BY m.linked_item_id) "
+        "SELECT i.id,i.source_msg_id,MAX(COALESCE(i.msg_time,0),COALESCE(a.last_time,0)) AS active_time "
+        "FROM items i LEFT JOIN activity a ON a.linked_item_id=i.id "
+        "WHERE i.source=? AND i.session_id=? AND i.is_verified=0 AND i.remind_at IS NULL",
+        (source, session_id, source, session_id))
+
+
+async def load_context_heads(
+    db: aiosqlite.Connection, source: str, session_id: str, head_ids: list[str],
+) -> tuple[list[aiosqlite.Row], list[aiosqlite.Row]]:
+    heads = await _execute_chunked(db,
+        "SELECT i.*,r.sender_id AS raw_sender_id,r.sender_name AS raw_sender_name,"
+        "r.msg_id AS raw_head_id, x.model AS vector_model,x.embedding AS vector_json "
+        "FROM items i LEFT JOIN raw_messages r "
+        "ON r.source=i.source AND r.session_id=i.session_id AND r.msg_id=i.source_msg_id "
+        "LEFT JOIN item_embeddings x ON x.item_id=i.id "
+        "WHERE i.source=? AND i.session_id=? AND i.id IN ({placeholders})",
+        head_ids, chunk_size=_SQL_VARS_CHUNK, extra_params=(source, session_id))
+    links = await _execute_chunked(db,
+        "SELECT m.msg_id,m.linked_item_id FROM message_context_meta m "
+        "JOIN processed_messages p ON p.source=m.source AND p.msg_id=m.msg_id "
+        "WHERE m.source=? AND m.session_id=? AND m.linked_item_id IN ({placeholders})",
+        head_ids, chunk_size=_SQL_VARS_CHUNK, extra_params=(source, session_id))
+    return heads, links
+
+
+async def context_embedding_dimensions(db: aiosqlite.Connection, model: str) -> set[int]:
+    rows = await _fetchall(db,
+        "SELECT DISTINCT json_array_length(embedding) AS dim FROM item_embeddings "
+        "WHERE model=? AND json_valid(embedding)", (model,))
+    return {int(r[0]) for r in rows if r[0] is not None}
 
 
 # ── 会话水位（增量轮询）──
@@ -2704,25 +2886,29 @@ async def delete_category(
     raw 先于 items，因子查询依赖 items 中尚未删除的行）。不动
     processed_messages，避免消息在回填窗口内被重新处理（同 purge_expired_ignored）。
     """
-    db = await get_db()
-    row = await _fetchone(
-        db, "SELECT * FROM categories WHERE id = ?", (cat_id,)
-    )
-    if not row:
-        return None, []
-    deleted_ids: list[str] = []
-    async with atomic_transaction(db):
-        if purge_items:
-            rows = await _fetchall(
-                db, "SELECT id FROM items WHERE category = ?", (row["name"],)
-            )
-            deleted_ids = [r["id"] for r in rows]
-            if deleted_ids:
-                await _delete_items_cascade(
-                    db, deleted_ids, keep_raw_messages=False
+    try:
+        db = await get_db()
+        row = await _fetchone(
+            db, "SELECT * FROM categories WHERE id = ?", (cat_id,)
+        )
+        if not row:
+            return None, []
+        deleted_ids: list[str] = []
+        async with atomic_transaction(db):
+            if purge_items:
+                rows = await _fetchall(
+                    db, "SELECT id FROM items WHERE category = ?", (row["name"],)
                 )
-        await db.execute("DELETE FROM categories WHERE id = ?", (cat_id,))
-    return cast(CategoryRow, dict(row)), deleted_ids
+                deleted_ids = [r["id"] for r in rows]
+                if deleted_ids:
+                    await _delete_items_cascade(
+                        db, deleted_ids, keep_raw_messages=False
+                    )
+            await db.execute("DELETE FROM categories WHERE id = ?", (cat_id,))
+        return cast(CategoryRow, dict(row)), deleted_ids
+    finally:
+        if purge_items:
+            bump_context_cache_epoch()
 
 
 async def _get_category(db: aiosqlite.Connection, cat_id: int) -> CategoryRow | None:

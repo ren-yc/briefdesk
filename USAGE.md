@@ -2,6 +2,17 @@
 
 > 这份指南覆盖安装、首次使用向导、日常操作、设置、常见问题与数据隐私；门面见 `README.md`，架构与插件契约见 `docs/architecture.md` 与 `docs/plugin-dev.md`。
 
+## 目录
+
+- [安装与启动](#安装与启动)
+- [首次使用向导](#首次使用向导)
+- [日常使用](#日常使用)
+- [设置](#设置)
+- [插件功能](#插件功能)
+- [测量与标定工具](#测量与标定工具)
+- [常见问题](#常见问题)
+- [数据与隐私](#数据与隐私)
+
 ## 安装与启动
 
 装好 Python 3.12 与任一消息源后，复制配置模板、填好 `AI_API_KEY` 即可启动；发布版与试发版各有独立安装命令。
@@ -176,7 +187,32 @@ OCR 依赖为**可选**（`pip install -e ".[ocr]"`）：
 - **合并预筛阈值标定**：`python scripts/calibrate_merge_prefilter.py` 读取 `telemetry/cosine_truth-*.jsonl` 的余弦-真值明细，输出余弦分位、阈值-指标表，以及「保 TPR、取最高阈值」的安全下限候选；样本不足时拒绝给建议。脚本不写配置，确认后手工设置 `MERGE_PREFILTER_THRESHOLD`。推荐阈值只对关闭预筛（`MERGE_PREFILTER_THRESHOLD < 0`）期间采集的日志成立；若采集时预筛已启用，日志只含旧门限放行的候选，推荐值与 TPR 是旧门放宽样本上的条件比例，不能当作完整总体的安全依据——要标定完整总体，请临时关闭预筛后单独采集日志。
 - **time 回声点报告**：`python scripts/time_echo_report.py` 列出 classify 期望时间恰好等于消息自身发送时间的用例（date-only 与分钟级分开统计），用于发现需要重标的测量缺陷；只读，不改任何期望值。
 
+### 群聊关联影子与门限观察
+
+在「设置 → 启动配置」开启 `CONTEXT_SHADOW_ENABLED` 并重启，可采集启用群聊中的关联观察；默认关闭，开启后也只记录观察，不改变分类、去重、合并或标题。两项基础门限 `CONTEXT_RECALL_THRESHOLD` 与 `CONTEXT_ATTACH_THRESHOLD` 默认 `-1`，表示未标定，只控制影子标记与采样分层。
+
+日志位于用户数据目录的 `context_shadow/shadow-YYYYMMDD.jsonl`，日期采用 UTC，遵循 `BRIEFDESK_DATA_DIR`。记录包含消息与候选标识哈希、信号分值、版本和采样权重，不含正文、显示名或原始标识；它仍是本地标定材料，不应视作可公开的匿名数据集。低频公告型群聊跳过影子，冷启动首条有效消息可能落入该范围。
+
+离线标定需要另备成对标签 JSONL。下面是虚构格式；实际使用时，替换 `source`、`session_id`、`msg_id` 和候选 `id` 为本地已核对标识，`label` 必须是 JSON 布尔值。`recall` 对应消息候选，`attach` 对应卡片候选。
+
+```jsonl
+{"task":"recall","source":"fiction","session_id":"room","msg_id":"message-b","candidate":{"kind":"message","id":"message-a"},"label":true}
+{"task":"attach","source":"fiction","session_id":"room","msg_id":"message-c","candidate":{"kind":"head","id":"fictional-card"},"label":false}
+```
+
+以下命令中的 `<shadow-dir>`、`<labels-file>`、`<embedding-model>` 与 `<embedding-dim>` 分别替换为日志目录、标签文件、预期嵌入模型名和正整数维度。源码安装下在仓库根目录运行：
+
+```bash
+python scripts/calibrate_context_thresholds.py --shadow <shadow-dir> --labels <labels-file> --task both --json
+python scripts/calibrate_context_thresholds.py --shadow <shadow-dir> --labels <labels-file> --task both --expected-embedding-model <embedding-model> --expected-embedding-dim <embedding-dim> --json
+```
+
+第一条是分析模式，只提供 `observed_threshold` 观察值。第二条要求模型与维度成对匹配，只有同一版本且唯一匹配的单条正文向量口径（`msg_content`）才可能给出 `recommended_threshold`。规则口径、卡片向量回退口径与不同模型、维度、模板或策略分别报告，不能混用建议。
+
+默认每个口径至少需要独立标注正负对各 200 条，并按群类型倍率与实际有效门限求解。重复采集不增加独立样本数，文件复制会去重；零候选只计覆盖，不充当负例。`--allow-small-sample` 可显示两类均存在的小样本观察，仍不会给生产建议；零正例、零负例、输入非法或期望口径不唯一时退出 `2`。旧门限启用时可能已有选择偏差，必须结合各群类型诊断解读。脚本只读并输出到终端，不写配置；当前版本的门限始终只用于影子。
+
 ### 人工核对集与验收分母
+
 
 人工核对脚本只读用户数据目录 `benchmark/cases/<feature>.fromweb.json` 候选，确认用例会复制到独立目录 `benchmark/manual-cases/<feature>.json` 并标注 `origin=manual`，源文件保持不变。
 

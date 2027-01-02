@@ -1895,6 +1895,89 @@ class TestRagSchemaReady(_MemoryEngineBase):
 class TestRagIndex(_MemoryEngineBase):
     """索引路径：before_run 锁外预嵌入 / run 锁内落库。"""
 
+    @pytest.mark.parametrize("cache_mode", ["hit", "miss", "absent"])
+    @pytest.mark.parametrize("scope", ["enabled", "disabled", "group_only", "empty"])
+    async def test_shared_cache_keeps_scope_and_pending_realtime_contract(self, cache_mode, scope):
+        from briefdesk.context.types import (
+            BatchEmbeddingCache,
+            EmbeddingKey,
+            content_hash,
+        )
+        from briefdesk.plugins.rag.db import fetch_all
+
+        msg = _msg("shared-message", "虚构社团的完整单条正文")
+        await self.engine.prepare()
+        if scope == "disabled":
+            await self.core_db.execute("UPDATE sessions SET enabled=0")
+        elif scope == "group_only":
+            self.engine.settings.group_only = True
+            await self.core_db.execute("UPDATE sessions SET is_group=0")
+        elif scope == "empty":
+            await self.core_db.execute("DELETE FROM sessions")
+        await self.core_db.commit()
+        b = BatchContext([msg], Mock())
+        cache = BatchEmbeddingCache({
+            EmbeddingKey(content_hash(msg.content if cache_mode == "hit" else "missing"),
+                         "test-model", 2): (1., 0.)}, "ok")
+        if cache_mode != "absent":
+            b.shared_embeddings = cache
+        snapshot = dict(cache.vectors)
+        self.engine.recovery_state = "pending"
+        self.engine._kicked_since_embed_ok = True
+        await self.engine.before_run(b)
+        assert self.provider.embed_texts.await_count == (0 if cache_mode == "hit" else 1)
+        assert not self.engine._kicked_since_embed_ok
+        await self.engine.run(b)
+        rows = await fetch_all(self.db, "SELECT * FROM rag_chunks")
+        assert bool(rows) is (scope == "enabled")
+        assert dict(cache.vectors) == snapshot
+        if rows:
+            assert not b.preembeddings
+
+    @pytest.mark.parametrize("cache_mode", ["hit", "miss", "absent"])
+    @pytest.mark.parametrize("failure", ["journal", "retired", "quarantined"])
+    async def test_shared_cache_cannot_bypass_index_write_guards(self, cache_mode, failure):
+        from briefdesk.context.types import (
+            BatchEmbeddingCache,
+            EmbeddingKey,
+            content_hash,
+        )
+        from briefdesk.plugins.rag.journal import JournalIOError
+
+        await self.engine.prepare()
+        msg = _msg("shared-guard", "虚构的索引写入保护正文")
+        b = BatchContext([msg], Mock())
+        cache = BatchEmbeddingCache({
+            EmbeddingKey(content_hash(msg.content if cache_mode == "hit" else "missing"),
+                         "test-model", 2): (1., 0.)}, "ok")
+        if cache_mode != "absent":
+            b.shared_embeddings = cache
+        journal = Mock()
+        self.engine._journal = journal
+        if failure == "journal":
+            journal.record.side_effect = JournalIOError("fictional write failure")
+        elif failure == "retired":
+            self.engine._embed_settle_failed = True
+        else:
+            self.engine.storage.quarantine("fictional quarantine")
+        await self.engine.before_run(b)
+        assert self.provider.embed_texts.await_count == (0 if cache_mode == "hit" else 1)
+        if failure == "journal":
+            await self.engine.run(b)
+            assert self.engine.last_cycle_embed_failed
+        else:
+            with pytest.raises(RuntimeError, match="已隔离"):
+                await self.engine.run(b)
+        journal.record.assert_called_once_with([(msg.source, msg.msg_id)])
+        journal.ack.assert_not_called()
+        independent = sqlite3.connect(self.engine.storage.path.as_uri() + "?mode=ro", uri=True)
+        try:
+            for table in ("rag_chunks", "rag_fts", "rag_chunk_embeddings"):
+                assert independent.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+        finally:
+            independent.close()
+        assert cache.lookup(msg.content if cache_mode == "hit" else "missing", "test-model") == (1., 0.)
+
     async def test_index_writes_chunks_fts_embeddings_and_item_map(self):
         m1 = _msg("m1", "周六6点开会有通知")
         m2 = _msg("m2", "学术讲座在周五下午", ts=1700003600)

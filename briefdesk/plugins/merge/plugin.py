@@ -19,6 +19,7 @@ from briefdesk import ai_ports, ai_roles, telemetry
 from briefdesk.attach_judge import compute_pair_meta
 from briefdesk.burst import IMAGE_SHORTCUT_SOURCES, is_pure_image_text
 from briefdesk.config import config
+from briefdesk.context.runtime import invalidate_batch, note_committed_merge
 from briefdesk.db import (
     get_item_by_id,
     get_item_member_msg_ids,
@@ -461,24 +462,29 @@ class MergePlugin(StagePlugin):
                     and survive["source"] in IMAGE_SHORTCUT_SOURCES
                     and is_pure_image_text(merged_quote)
                 )
-                await merge_absorbed_item(
-                    survive["id"],
-                    absorb["id"],
-                    absorb_source=absorb["source"],
-                    absorb_msg_id=absorb["msg_id"],
-                    title=merged_title,
-                    key_info=merged_key,
-                    source_quote=merged_quote,
-                    subject=merged_subject,
-                    start=merged_start,
-                    end=merged_end,
-                    msg_time=merged_msg_time,
-                    image_urls=merged_images,
-                    extra_times=json.dumps(merged_extra) if merged_extra else "",
-                    # 原文链接合并：存活卡优先，缺失则继承被吸收卡——文章卡片
-                    # 拆条的同话题多卡合并后「原文链接」不从卡片上消失
-                    article_url=survive["article_url"] or absorb["article_url"],
-                )
+                try:
+                    await merge_absorbed_item(
+                        survive["id"],
+                        absorb["id"],
+                        absorb_source=absorb["source"],
+                        absorb_msg_id=absorb["msg_id"],
+                        title=merged_title,
+                        key_info=merged_key,
+                        source_quote=merged_quote,
+                        subject=merged_subject,
+                        start=merged_start,
+                        end=merged_end,
+                        msg_time=merged_msg_time,
+                        image_urls=merged_images,
+                        extra_times=json.dumps(merged_extra) if merged_extra else "",
+                        # 原文链接合并：存活卡优先，缺失则继承被吸收卡——文章卡片
+                        # 拆条的同话题多卡合并后「原文链接」不从卡片上消失
+                        article_url=survive["article_url"] or absorb["article_url"],
+                    )
+                except BaseException:
+                    invalidate_batch(batch, uncertain=True)
+                    raise
+                note_committed_merge(batch, absorb["id"], row.msg.timestamp)
                 batch.item_redirects[absorb["id"]] = survive["id"]
                 updated_survivors.add(survive["id"])
                 batch.reembed_queue = [

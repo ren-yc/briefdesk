@@ -16,6 +16,21 @@ from briefdesk.plugins.weflow_legacy.plugin import WeFlowLegacyPlugin
 from briefdesk.settings_schema import build_settings_schema, normalize_setting
 
 
+def test_context_settings_schema_defaults_limits_and_restart():
+    from briefdesk.config import Settings
+    from briefdesk.server.routes_settings_env import _CORE_UI
+
+    schema = build_settings_schema(Settings, instance=Settings(_env_file=None))
+    items = {r["key"]: r for r in schema}
+    for key in ("CONTEXT_SHADOW_ENABLED", "CONTEXT_RECALL_THRESHOLD", "CONTEXT_ATTACH_THRESHOLD"):
+        assert items[key]["applyWhen"] == "restart"
+        assert "重启" in _CORE_UI[key]["hint"]
+    assert items["CONTEXT_SHADOW_ENABLED"]["default"] is False
+    for key in ("CONTEXT_RECALL_THRESHOLD", "CONTEXT_ATTACH_THRESHOLD"):
+        assert items[key]["default"] == -1
+        assert items[key]["min"] == -1 and items[key]["max"] == 1
+
+
 class ExampleSettings(BaseSettings):
     limit: int = Field(default=3, ge=1, le=10)
     score: float = Field(default=0.5, gt=0, le=1)

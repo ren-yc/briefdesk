@@ -194,6 +194,18 @@ _CORE_UI: dict[str, dict[str, Any]] = {
     "EMBED_MODEL": {"label": "嵌入模型"},
     "EMBED_API_KEY": {"label": "嵌入 API Key"},
     "EMBED_BATCH_SIZE": {"label": "嵌入批量大小"},
+    "CONTEXT_SHADOW_ENABLED": {
+        "label": "群聊关联影子采集",
+        "hint": "重启生效；默认不启用影子，开启后只记录本地标定日志，不改变生产判定",
+    },
+    "CONTEXT_RECALL_THRESHOLD": {
+        "label": "上下文召回基础门限",
+        "hint": "重启生效；-1 表示未标定，仅影子标记与采样分层",
+    },
+    "CONTEXT_ATTACH_THRESHOLD": {
+        "label": "头卡附着基础门限",
+        "hint": "重启生效；-1 表示未标定，仅影子标记与采样分层",
+    },
     "DEDUP_EMBED_THRESHOLD": {"label": "嵌入余弦预过滤阈值"},
     "DEDUP_EMBED_TOP_K": {"label": "嵌入候选条数"},
     "DEDUP_STRONG_THRESHOLD": {"label": "同文本短路阈值"},

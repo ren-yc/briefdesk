@@ -88,6 +88,7 @@ weflow-server :5033        WeFlow(legacy) :5031        qqflow-server :5032
 - **`briefdesk/plugins/ocr/engine.py`** — RapidOCR（基于 ONNX Runtime，CPU 推理）图片文字识别（懒加载、进程内单例）。[详见下文](#briefdeskpluginsocrenginepy)
 - **`briefdesk/temporal/`** — 时间解析器（语言无关内核 + 按语言规则包）：`TemporalParser` 协议、`ParsedTime` 产出形状与影子采集。[详见下文](#briefdesktemporal)
 - **`briefdesk/announcements.py`** — 应用级公告注册表——持续性条件的顶部横幅：置位/撤销契约与 SSE 下发。[详见下文](#briefdeskannouncementspy)
+- **`briefdesk/context/`** — 群聊关联核心：输入统计、共享单条正文预嵌入、已提交近窗召回、影子采集与离线标定；不依赖插件实现，契约集中在「群聊关联旁路与提交可见性」。
 - **`briefdesk/telemetry.py`** — 最小遥测集（进程内、无依赖）：计数器 + 耗时样本窗口分位 + merge 余弦-真值明细；record/observe 永不抛错。
   - 落盘用户数据目录 `telemetry/`（latest.json + 每日 jsonl + cosine_truth 每日 jsonl），轮询周期尾部汇总与落盘。[详见下文](#briefdesktelemetrypy)
 - **`briefdesk/negcache.py`** — 去重判官负向缓存（判官减负）：`(查询侧键, item_id)` 对子级 DIFFERENT 结论的有界 LRU + item 侧反向索引；查询侧键 = 判官输入文本哈希 `query_key(title, quote)`。
@@ -898,6 +899,18 @@ All via `.env` file, with an additional UI-staged overlay layer (see 「配置�
 - **`MERGE_PREFILTER_THRESHOLD`**：默认 `-1`（关闭）。合并判官余弦预筛门：候选对余弦低于该阈值直接判不合并、不经 AI（仅嵌入向量齐备时生效；与 dedup 阈值体系独立）。
   - 默认 -1 = 关闭——门限须由余弦-真值记录（telemetry cosine_truth jsonl）的 ROC 标定产生（保 99.5% 真阳性的安全下限），未标定前不许拍脑袋设值。
 
+### 群聊关联影子
+
+关联配置只控制旁路采集与标记，采用时点均为重启。
+
+| 环境变量 | 默认值 |
+|---|---|
+| `CONTEXT_SHADOW_ENABLED` | `false` |
+| `CONTEXT_RECALL_THRESHOLD` | `-1.0` |
+| `CONTEXT_ATTACH_THRESHOLD` | `-1.0` |
+
+两项浮点门限接受有限 `[-1,1]` 值，负值代表未标定；非负时按群倍率计算并 clamp 到 `[0,1]`，只参与影子分层。中文设置页提供默认关闭、重启和未标定说明。回归：`tests/test_settings_schema.py` 的 `test_context_settings_schema_defaults_limits_and_restart`、`tests/test_settings_env.py` 的 `test_context_thresholds_stage_restore_and_reject_nonfinite`。
+
 ### 检索问答（RAG）
 
 - **`RAG_MODEL` / `RAG_API_BASE` / `RAG_API_KEY`**：默认全为空（分别回退 `AI_MODEL` / `AI_API_BASE` / `AI_API_KEY`）。rag 问答专用模型通道（read by `briefdesk/plugins/rag/config.py`）。
@@ -1066,6 +1079,74 @@ All via `.env` file, with an additional UI-staged overlay layer (see 「配置�
 ## 设计要点与陷阱
 
 下列每条都按「机制 + 失败模式 + 回归位置」组织，改动相关代码前先读对应条目。
+
+### 群聊关联旁路与提交可见性
+
+`briefdesk/context/` 是纯核心旁路，只处理 `enabled=1 AND is_group=1 AND is_official=0` 的会话，默认不改变任何分类、判重、合并、标题或评分结果。
+
+模块按数据类型、缓存世代、预嵌入、滑窗统计、召回、影子记录、运行时与标定拆分，不新增插件、依赖或阶段槽位。前置阶段 P 位于 `enrich → build_burst_units` 之后、孤立短句分流之前，解析元数据、观察输入、冻结内存策略并锁外预嵌入；全短句仍经过 P。顺序阶段 Q 在当前 front 与同会话前驱票据结束后、`before_run` 之前取得已提交快照，释放锁后才打分和写 JSONL。回归：`tests/test_context_pipeline.py` 的 `test_ordered_pipeline_publishes_after_after_run_only`。
+
+批句柄在会话资格查询之前建立，资格、冷种子与已提交事实查询返回后均复核有效性，reset 期间返回的旧任务不能重新安装缓存或公告。第九个连接出现时，受活跃句柄或脏状态保护的批次仍可完成；reset 等待正在刷盘的事务，取消的刷盘保留 dirty。回归：`test_reset_during_core_read_cannot_install_old_batch`、`test_ninth_state_keeps_active_embedding_handle_working`、`test_reset_waits_for_inflight_flush_and_cancelled_flush_keeps_dirty`。
+
+P 仅在私有消息帧完整构造后置位批句柄的 `prepared`；局部准备失败时 Q 不读取或安装缓存，发布阶段保留 `needs_reload`，后继有效批从 DB 恢复旧历史与失败批已实际提交的终态。回归：`test_partial_prepare_failure_keeps_warm_cache_and_recovers_next_batch`。
+
+`message_context_meta` 与 `session_context_stats` 均仅经 `CREATE TABLE IF NOT EXISTS` 补建，不加入 `EXPECTED_SCHEMA`，不修改核心七表。前者以 `(source,msg_id)` 为主键，保存会话、清洗后的引用目标、保序去重且至多 20 个直接提及 token、连发组、卡片关联与更新时间；不复制引用正文，不回溯旧消息。后者以 `(source,session_id)` 为主键，只保存滑窗派生的消息小时率、平均长度、连发率、成卡率、合并率与事件锚点。它们与既有可选表 `burst_members`、`enriched_messages`、`recat_log`、`filter_state` 并列；跨批成员归属仍以 `burst_members` 为权威。回归：`tests/test_context_db.py` 的 `test_optional_schema_and_indexes_are_idempotent`。
+
+元数据候选与实际进入终态的消息键求交，并在每个既有终态助手自身的原子事务中写入，不把整批包成大事务。真正新增卡片才设置新关联；已有非空关联不覆盖，冲突旧卡只确认实际终态子集。可选 `InsertOutcome` 通道在提交等待正常返回后才追加事实，取消或异常不确认成卡；已确认前单元不随后单元失败回滚。分类失败与交叠退让不写新元数据。回归：`test_conflict_reports_only_head_and_never_claims_extra_members`、`test_outcome_is_published_only_after_commit_confirmation`、`test_failed_second_unit_keeps_first_committed_metadata`。
+
+删除卡片、过期忽略清理与级联删除类别共用事务内删除助手，从头消息、连发成员与元数据关联收集完整消息集合，清理原文、富化档案与元数据并保留 processed 标记。`keep_raw_messages=True` 保留原文、档案与元数据，只清空关联；非级联类别删除不动元数据。吸收合并在同一事务中迁移关联后删卡。批量条件分块，删除与合并的 finally 保守递增全局缓存世代，即使 COMMIT 已落地但等待被取消，也不能继续相信旧缓存。回归：`test_delete_cascades_linked_only_members_and_keeps_markers`、`test_mutation_epoch_bumps_even_when_commit_ack_is_lost`。
+
+Q 仅在短 `storage_lock` 内读取世代、核心已提交消息、关联与活跃头卡事实并复制快照；不在锁内嵌入、打分、写 JSONL 或获取 RAG 索引锁。世代不一致会清空该连接状态下全部会话缓存，再重建当前会话；其他会话下次 Q 重建。`needs_reload` 同样只从已提交表恢复，不把未处理 raw 统计种子当作召回历史。发布检查沿用 Q 保存的 `snapshot_epoch`，不得用新世代替旧快照盖章。回归：`test_q_waits_for_storage_transaction_and_sees_only_committed_state`、`test_global_epoch_clears_all_sessions_but_not_other_database`。
+
+| 存储与收尾结果 | 内存动作 |
+|---|---|
+| 全部终态、无失败或交叠、after_run 成功 | 短锁核对原快照世代后发布 |
+| after_run 失败或取消 | 不追加，置重载；保留已确认统计 |
+| 部分提交、分类失败或交叠退让 | 不增量发布，置重载 |
+| 写入异常或未知提交 | 不增量发布，置重载并记诊断 |
+| 未进入 Q 的既有早退 | 保持缓存 |
+
+发布只能发生在 `after_run` 成功后；从 Q 到发布之间任一删除或合并使世代变化，都放弃增量发布。检查与追加之间无 await，失败标记先于票据释放；后继 Q 可读到真实已提交终态。回归：`test_prepare_is_private_and_publish_requires_original_epoch`、`test_ordered_pipeline_publishes_after_after_run_only`。
+
+删除、保留原文删除与合并发生在 Q 返回后、`before_run`、存储段或阻塞的 `after_run` 时，均由原快照世代阻止旧批发布。提交等待取消后，下一次 Q 依据真实提交结果恢复消息、关联和头卡；确认回滚时仍恢复旧状态。回归：`test_mutation_anywhere_after_q_forces_reload_before_publication`、`test_q_reloads_real_state_after_mutation_ack_failure`。
+
+统计使用左开右闭 `(anchor-1800,anchor]`，额外保留前 30 秒用于左边缘连发邻接。消息键唯一，富化批属性优先于富化种子与原文种子；无效时间戳不推进锚点。连发是同会话同有效发送者在 30 秒内存在另一消息的无向关系，未知身份不互配，完全独立于工程批与连发单元。消息容量 2000，按 `(timestamp,msg_id)` 确定淘汰；小时率为消息数乘 2，长度与连发率以窗口消息数为分母。成卡与合并结果只统计确认提交且触发消息时间在窗口内的事件，未知提交只记 `context.stats.uncertain_commit`，冷启动不回填结果事件，两项结果比率不参与策略。回归：`test_stream_statistics_are_batch_independent`、`test_unknown_senders_namespaces_and_attribute_priority`、`test_window_lookback_unordered_burst_and_result_event_time`。
+
+在线策略消费 P 观察后的内存快照，不读落盘统计值；无有效观测取 normal，低频首条有效消息可落入 announcement 并跳过预嵌入与影子。每连接以 dirty 序号和单飞锁节流批量刷盘，间隔 30 秒，无周期任务；pipeline 正常和非取消异常收尾触发，取消不等待。刷盘在一个存储锁、一个事务中 upsert，旧锚点不得覆盖新行，相同锚点允许最新派生值；期间输入前进则保留 dirty，失败也不确认。回归：`test_flush_singleflight_dirty_sequence_failure_and_policy`、`test_stats_upsert_rejects_old_anchor_and_uses_one_transaction`。
+
+取消是否传播以捕获的 `CancelledError` 为准，不能只看当前任务的取消计数：子任务或阶段直接传播取消时，该计数仍可为零。此时同样不等待刷盘。回归：`tests/test_pipeline.py` 的 `test_context_flush_does_not_wait_after_propagated_cancellation`。
+
+策略版本为 `context-policy-v1`，基础召回窗 1800 秒、附着窗 10800 秒、同人半衰期 900 秒。announcement 为非零小时率低于 10；active 为小时率至少 60 或连发率至少 0.40，窗口乘 0.75、半衰期乘 0.50、门限乘 1.10；market 为其余小时率至少 20 且连发率至少 0.15，窗口和半衰期乘 1.50、门限乘 0.90；其余 normal 倍率为 1。消息候选严格早于锚点的 `(timestamp,msg_id)`，时间差严格小于召回窗，排除自身与同连发组；头卡未核实且无提醒，活跃时间取卡时间与关联已提交消息最大时间，再按严格附着窗过滤。回归：`test_candidate_direction_boundaries_burst_and_half_life`、`test_policy_constants_and_clamp`。
+
+已提交消息按 `(timestamp,msg_id)` 保留最近 64 条，头卡先按严格窗口过滤再按 `(active_time,source_msg_id,item_id)` 降序保留 12 张，会话缓存 LRU 128；当前批消息全部私有保留。发布只追加到 Q 安装且仍在 LRU 中的同一缓存对象；若该会话缓存已被淘汰，则保留重载标记并在下次 Q 从 DB 重建，避免从空缓存确认残缺历史。完整 frame 先打分再截取运行时消息 8、头卡 4，影子从截取前总体采样；并列顺序为 `(-score,delta_seconds,raw_id)`。节点预计算词面、实体、提及与身份特征；回复精确同源同会话匹配，同人复用 `burst_sender_key` 的 id/name 命名空间，提及忽略广播 token，词面采用 NFKC、ASCII 词与中文二元组，词面/实体二进制余弦按 0.6/0.4 融合。头卡发送者只从同会话头消息取证，卡片标题、要点与引文共用消息提取器。回归：`test_capacity_order_heads_and_stable_top_k`、`test_missing_evidence_rule_signals_and_namespace`、`test_publish_after_lru_eviction_preserves_reload_and_committed_history`。
+
+消息冷读只按有效时间戳与相同容量排序取最近历史，方向和时间窗由每个锚点分别筛选；影子开启时，头卡先查询 ID、头消息 ID 与活跃时间，逐锚点按严格窗口及 `(active_time,source_msg_id,item_id)` 降序选最多 12 张，再仅加载并集的正文、向量与已提交链接。链接按头卡 ID 一次性分组，避免解码时逐卡重扫；不能按整批最大时间裁掉早期锚点的候选。热发布、强制重载与空缓存重建保持相同的有界候选总体和采样结果；非 announcement 窗口即使仅有未终态 raw 输入，也会写出两任务零候选观察。回归：`test_wide_batch_early_anchor_keeps_committed_candidates`、`test_db_capacity_publish_reload_frames_and_samples_are_stable`、`test_head_payloads_limited_to_per_anchor_union_before_decoding`、`test_normal_window_writes_both_zero_candidate_observations`。
+
+影子关闭时 Q 跳过头卡、链接查询及解码，仍读取已提交历史、按失效世代重建会话缓存并记录 `snapshot_epoch`，发布继续核对原快照世代后追加已确认消息。回归：`test_shadow_off_skips_heads_but_preserves_history_epoch_and_publication`。
+
+评分版本 `context-score-v1` 共用 `SCORE_WEIGHTS`，信号顺序为回复、同人衰减、提及、词面实体、余弦、活跃头卡锚点；召回权重为 `0.30/0.10/0.20/0.15/0.20/0.05`，附着为 `0.35/0.10/0.15/0.10/0.20/0.10`。规则缺证据为 0，仅余弦可为 null；向量必须同模型、同维度、有效，头卡优先单条正文向量，缺失才用卡片模板向量并标 `card_fallback`。回归：`test_six_signals_provenance_privacy_and_roundtrip`。
+
+余弦计算同时检查范数乘积和原始商的有限性；极大有限向量导致中间量溢出或任一向量为零时，余弦为 null，来源为 `none`，模型、维度与模板字段全部清空。回归：`test_vector_arithmetic_preserves_valid_cosine_provenance`。
+
+共享嵌入使用完整单条富化正文与 `msg-content-v1`，按实际送嵌文本 SHA-256、模型、维度和模板构成只读批缓存，同正文批内请求一次。空串、纯占位符与无邻居的孤立短句不送嵌；短句有回复、个人提及或近期 raw 邻居才放行。坏数量、空或非有限向量整批拒用，混维及同名模型漂移不自愈，不删旧索引。RAG 在锁外 `before_run` 复制命中到自己的可弹出映射，缺失按既有路径补嵌；不回写共享缓存，不复用 dedup 的标题引文向量。`RagPlugin.core=True`、恢复维护门与实时 run 既有职责不变，锁序继续为核心存储锁在前。回归：`test_full_text_deduplication_and_immutable_lookup`、`test_dimension_baseline_and_mixed_batch_latch`、`test_shared_cache_keeps_scope_and_pending_realtime_contract`。
+
+预嵌入使用模块常量 `PREEMBED_TIMEOUT_SECONDS` 限定整体等待为 5 秒，超时返回无向量的 `unavailable`，分类与生产终态继续；provider 自身超时及重试契约不变，外部取消继续传播。请求返回后先复核句柄与同模型模板的漂移门闩，其他在途请求已锁存混维时，即使本次返回原维度也只给 `dim_mismatch`。回归：`test_pending_embedding_times_out_without_installing_vectors`、`test_context_sidepath_does_not_change_cards_or_notifications`、`test_inflight_embedding_respects_concurrent_dimension_latch`。
+
+存量向量维度集合在连接运行时首次核验后缓存，空集合与混维集合也复用；reset 清空，模型切换或缓存失效世代变化时重新查询，避免每批持存储锁扫描同模型全部向量。每次嵌入响应仍对照维度基线，查询缓存刷新不会解除漂移门闩，同名模型迁移后仍须显式 reset 或重启。回归：`test_stored_dimensions_cached_until_reset_model_or_epoch_change`、`test_cached_stored_dimensions_still_detect_response_drift`。
+
+运行时以实时主连接对象身份隔离，路径仅作配置来源；状态持强引用、boot token、批序、epoch 与活跃句柄。状态软上限 8，仅淘汰无 dirty、无刷盘且无活跃句柄的状态；无法淘汰时保留在途工作并记告警。显式 reset 等待在飞刷盘、作废旧句柄、清窗口和维度基线并撤销自身公告 owner；旧嵌入或 Q 返回后不得安装状态、写库或写影子。`embedding_dim_mismatch` 按 owner 聚合，legacy API 只控制 legacy 原因，最高严重级与最早登记原因决定展示，切换原因保留首次 since；其他 legacy-only 公告仍在内容变化时刷新 since。回归：`test_connection_identity_and_reset_drops_inflight_embedding`、`test_state_soft_limit_protects_dirty_and_active_work`、`test_reason_owners_preserve_since_and_publish_only_visible_changes`。
+
+普通公告首次进入原因聚合时，旧 legacy 原因与新原因共用严重级归一化，保留首次 since 与同级登记顺序，仅可见快照变化产生 SSE 事件；未提升的普通码继续保留原级别字面与内容更新时刷新 since 的行为。回归：`test_legacy_promotion_normalizes_severity_and_preserves_owner_order_and_sse`、`test_legacy_clock_and_aggregate_clock_are_independent`。
+
+影子文件按采集 UTC 日期追加到用户数据目录 `context_shadow/`，只输出白名单哈希、信号、版本与采样元数据。稳定边界哈希含源、会话、对象类型，事件 `obs_key` 另含随机 boot token、批序、任务与记录序号，文件复制可去重而真实重试仍保留。每任务每批预算 64，优先配额依次为零候选 8、双头卡竞争 16、低余弦互补 12、无锚点 8、门下 12，余量并入 regular；层内稳定哈希抽样并赋 `N/k` 权重。零候选是消息级覆盖，不伪造负对。日志无正文、姓名、原始标识或 URL；写失败只旁路告警。回归：`test_sampling_inverse_probability_budget_and_observation_identity`、`test_six_signals_provenance_privacy_and_roundtrip`。
+
+标定严格验证版本、有限数值、信号融合、倍率和有效门限、向量模板、任务组合及零候选字段，任何坏行或冲突均拒绝全部数值建议。相同 obs_key 一致内容只计一次，不同观察保留权重；充分性按唯一标注对计数，零分母永不给数值。按任务、候选与向量来源、模型、维度、模板、评分和策略版本分 cohort，使用 Fraction 精确累计权重并比较目标 TPR，以群倍率/clamp 求基础门限并向下量化四位；放行复核直接使用运行时浮点 `effective_threshold`，边界不足时下调一个量化步长再评估，报告实际加权及分群 TPR。分析模式和规则/卡片回退仅有 observed，只有显式预期模型维度唯一匹配且充分的 msg_content 才可给 recommended；脚本只读，不提供输出路径。回归：`tests/test_calibrate_context_thresholds.py` 的 `test_illegal_or_inconsistent_records_fail_closed`、`test_small_sample_uses_unique_pairs_and_preserves_events`、`test_effective_threshold_clamp_fraction_and_conservative_quantization`、`test_market_float_boundary_rechecks_runtime_tpr`、`test_runtime_tpr_preserves_exact_weight_target_comparison`。
+
+JSON 解码深度超限会转成不回显原值的输入错误，CLI 输出结构化失败报告并退出 2；API 在字符串操作前验证期望模型类型，错误参数不生成数值建议，取消和退出控制异常继续传播。回归：`test_cli_invalid_json_reports_structured_failure_without_traceback`、`test_invalid_parameters_are_errors`、`test_calibration_does_not_swallow_control_exceptions`。
+
+顺序回放显式覆盖嵌入端点、模型和环境密钥为空，影子关闭、两门限为 -1，在供应商装配前核对生效非密钥配置；不要求系统密钥环返回的 embed key 为空，不全局禁用角色凭据解析。例间清两张扩展表并在 finally 按当前主连接 reset，父进程逐值核对冻结设置。报告独立的 `card_evidence` 与 cases 同序，按 `card-projection-v1` 对确定性业务列与排序去重成员集合取摘要，保留 TEXT 字面与数据库整数，排除随机卡片 ID 和创建时间，重复摘要保留；不向逐例评分字典加字段。回归：`test_worker_embedding_validation_accepts_keyring_credentials`、`test_card_projection_retains_types_text_and_duplicate_digests`、`test_case_finally_resets_context_even_on_failure`。
+
+运行时 reset 也在 worker 授权边界内，未经授权的逐例调用不能撤销生产连接的缓存或公告。父入口拒绝缺失、乱序或非法摘要证据，并按值和类型核对冻结配置；假密钥环与虚构 dotenv 同时含嵌入配置时，显式禁用仍阻止嵌入调用。回归：`test_live_singleton_is_untouched_and_worker_direct_call_is_rejected`、`test_parent_requires_frozen_values_and_native_evidence`、`test_worker_disables_embedding_with_fake_keyring_and_dotenv`。
 
 ### 事件循环与 uvicorn 启动
 

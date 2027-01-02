@@ -44,9 +44,58 @@ import aiosqlite
 import pytest
 import pytest_asyncio  # noqa: F401
 
-from briefdesk import paths, settings_env
+from briefdesk import announcements, paths, settings_env
 from briefdesk.config import Settings
 from briefdesk.db import init_schema
+
+
+@pytest.fixture(autouse=True)
+async def _context_runtime_lifecycle(monkeypatch):
+    from briefdesk import db
+
+    async def reset_loaded_runtime():
+        # 只清已加载的旁路；无关联工作的子进程探针不应为重置导入整条管道，
+        # 否则模块解析会挤占测试协议自己的短超时预算。
+        runtime = sys.modules.get("briefdesk.context.runtime")
+        if runtime is not None:
+            await runtime.reset_context_runtime_state(all_databases=True)
+
+    previous_connection = db._db
+    lock = asyncio.Lock()
+    # 同步已导入的锁别名；只换 db/pipeline 会让 RAG 等插件保留上一把锁，
+    # 测试中的核心事务与索引事务因而失去共同边界。也覆盖上例晚导入的模块。
+    for name, module in tuple(sys.modules.items()):
+        if name.startswith("briefdesk.") and module is not None:
+            for attr in ("storage_lock", "_storage_lock"):
+                if isinstance(getattr(module, attr, None), asyncio.Lock):
+                    monkeypatch.setattr(module, attr, lock)
+    await reset_loaded_runtime()
+    announcements.reset_announcements()
+    yield
+    await reset_loaded_runtime()
+    announcements.reset_announcements()
+    # 只替换 pipeline SQL 助手的旧用例可能首次打开关联资格查询连接；
+    # 回收本例新建的单例，避免 SQLite 非 daemon worker 阻止测试进程退出。
+    if previous_connection is None and db._db is not None:
+        await db._db.close()
+        db._db = None
+
+
+@pytest.fixture
+async def context_db(memory_db, monkeypatch):
+    from briefdesk import ai_ports, db
+    from briefdesk.config import config
+
+    async def get_connection():
+        return memory_db
+
+    monkeypatch.setattr(db, "get_db", get_connection)
+    monkeypatch.setattr(ai_ports, "is_embedding_enabled", lambda: False)
+    monkeypatch.setattr(config, "context_shadow_enabled", False)
+    await memory_db.execute(
+        "INSERT INTO sessions(source,session_id,name,is_group,enabled) VALUES ('fiction','room','群',1,1)")
+    await memory_db.commit()
+    return memory_db
 
 
 class _RagStorageClock:

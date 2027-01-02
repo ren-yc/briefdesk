@@ -18,6 +18,7 @@ import logging
 import time as time_module
 from dataclasses import replace
 from datetime import UTC, datetime
+from typing import Any
 
 from briefdesk import announcements
 from briefdesk.burst import (
@@ -26,6 +27,14 @@ from briefdesk.burst import (
     is_article_message,
 )
 from briefdesk.config import config
+from briefdesk.context.runtime import (
+    active_context_meta,
+    invalidate_batch,
+    maybe_flush_context_stats,
+    observe_context,
+    prepare_context,
+    publish_context,
+)
 from briefdesk.db import (
     RawMsgInput,
     are_messages_processed,
@@ -132,10 +141,20 @@ def _track_active_batches(fn):
     async def wrapper(*args, **kwargs):
         global _active_batches
         _active_batches += 1
+        cancelled = False
         try:
             return await fn(*args, **kwargs)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
             _active_batches -= 1
+            task = asyncio.current_task()
+            if not cancelled and (task is None or not task.cancelling()):
+                try:
+                    await maybe_flush_context_stats()
+                except Exception as exc:  # noqa: BLE001 — 关联旁路不改变生产返回或原异常
+                    logger.warning("关联统计刷盘失败：%s", type(exc).__name__)
 
     return wrapper
 
@@ -292,10 +311,16 @@ async def _mark_skipped(bctx: BatchContext, failed_set: set[int]) -> None:
                 )
             )
     bctx.skipped += len(rows)
-    if burst_groups:
-        await mark_messages_processed(rows, burst_groups=burst_groups)
-    else:
-        await mark_messages_processed(rows)
+    meta = active_context_meta(bctx)
+    kwargs: dict[str, Any] = {"context_meta": meta} if meta else {}
+    try:
+        if burst_groups:
+            await mark_messages_processed(rows, burst_groups=burst_groups, **kwargs)
+        else:
+            await mark_messages_processed(rows, **kwargs)
+    except BaseException:
+        invalidate_batch(bctx, uncertain=True)
+        raise
 
 
 async def _check_vision_without_ocr(enrich_stages: list[StagePlugin]) -> None:
@@ -575,6 +600,16 @@ async def process_all_batches(
         sync_progress_started = True
         await publish_sync_progress(get_sync_progress())
 
+        context_batches: list[BatchContext] = []
+
+        async def _context_step(step, batch: BatchContext) -> None:
+            try:
+                await step(batch)
+            except Exception as exc:  # noqa: BLE001 — 关联旁路不改变生产返回或原异常
+                invalidate_batch(batch)
+                batch.snapshot_epoch = None
+                logger.warning("关联旁路阶段失败：%s", type(exc).__name__)
+
         async def _run_front(
             batch_index: int, batch: list[InternalMessage]
         ) -> tuple[int, BatchContext]:
@@ -584,6 +619,7 @@ async def process_all_batches(
                 for m in batch
             ]
             bctx = BatchContext(messages=batch, client=client)
+            context_batches.append(bctx)
             for stage in enrich_stages:
                 await stage.run(bctx, ctx)
 
@@ -598,6 +634,7 @@ async def process_all_batches(
                 vision_max_images=config.ai_vision_max_images,
             )
             bctx.classify_units = units
+            await _context_step(prepare_context, bctx)
 
             skipped_indexes = {
                 ui
@@ -638,12 +675,14 @@ async def process_all_batches(
             """单会话顺序消费者：锁外等待跨调用前驱后，按批序号顺序提交与收尾。"""
             nonlocal total_inserted, total_dupes, total_skipped
             nonlocal total_merged, total_failed, total_already_done, completed_in_batch
+            bctx = None
             try:
                 # 仅在锁外等待同会话前驱；shield 防止本协程被取消时反向取消前驱 Future
                 if ticket.prev_done is not None:
                     await asyncio.shield(ticket.prev_done)
                 for bi in batch_indices:
                     _idx, bctx = await front_tasks[bi]
+                    await _context_step(observe_context, bctx)
                     batch_start = time_module.perf_counter()
                     outcome = bctx.outcomes
                     failed_set = set(outcome.failed) if outcome else set()
@@ -699,6 +738,15 @@ async def process_all_batches(
                         after = getattr(stage, "after_run", None)
                         if after is not None:
                             await after(bctx, ctx)
+                    try:
+                        await publish_context(bctx, complete=(
+                            outcome is not None and not failed_set
+                            and not bctx.overlap_done_units and not bctx.overlap_partial_units))
+                    except Exception as exc:  # noqa: BLE001 — 关联旁路不改变生产返回或原异常
+                        invalidate_batch(bctx)
+                        logger.warning("关联快照发布失败：%s", type(exc).__name__)
+                    if bctx.context_handle is not None:
+                        bctx.context_handle.release()
                     # 按成员粒度核算失败/退让未处理原始消息条数，与同步进度/日志/SSE 对齐
                     failed_msg_count = 0
                     for ui, unit in enumerate(units):
@@ -748,6 +796,10 @@ async def process_all_batches(
                                 "failed": failed_msg_count,
                             }
                         )
+            except BaseException:
+                if bctx is not None:
+                    invalidate_batch(bctx)
+                raise
             finally:
                 ticket.release()
 
@@ -779,6 +831,9 @@ async def process_all_batches(
             if pending_reap:
                 await asyncio.gather(*pending_reap, return_exceptions=True)
         finally:
+            for context_batch in locals().get("context_batches", []):
+                if context_batch.context_handle is not None:
+                    context_batch.context_handle.release()
             # 兜底释放全部本轮票据（已释放者幂等跳过），确保早退/异常/取消绝不卡死后继
             for ticket in call_tickets.values():
                 ticket.release()
