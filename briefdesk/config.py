@@ -280,6 +280,13 @@ class Settings(KeyringSettingsBase):
     embed_model: str = Field(default="", alias="EMBED_MODEL")
     embed_api_key: SecretStr = Field(default=SecretStr(""), alias="EMBED_API_KEY")
     embed_batch_size: int = Field(default=20, alias="EMBED_BATCH_SIZE", gt=0)
+    context_shadow_enabled: bool = Field(default=False, alias="CONTEXT_SHADOW_ENABLED")
+    context_recall_threshold: float = Field(
+        default=-1.0, alias="CONTEXT_RECALL_THRESHOLD", ge=-1, le=1, allow_inf_nan=False
+    )
+    context_attach_threshold: float = Field(
+        default=-1.0, alias="CONTEXT_ATTACH_THRESHOLD", ge=-1, le=1, allow_inf_nan=False
+    )
     dedup_embed_threshold: float = Field(
         default=0.80, alias="DEDUP_EMBED_THRESHOLD", ge=0, le=1
     )

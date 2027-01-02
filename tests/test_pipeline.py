@@ -52,6 +52,38 @@ def _noop_sync(*args, **kwargs):
     return None
 
 
+async def test_context_sidepath_failure_cannot_replace_pipeline_result(monkeypatch):
+    flush = AsyncMock(side_effect=OSError("fictional stats failure"))
+    monkeypatch.setattr(pipeline_module, "maybe_flush_context_stats", flush)
+
+    @pipeline_module._track_active_batches
+    async def success():
+        return True
+
+    @pipeline_module._track_active_batches
+    async def failure():
+        raise ValueError("production failure")
+
+    assert await success() is True
+    with pytest.raises(ValueError, match="production failure"):
+        await failure()
+    assert flush.await_count == 2
+
+
+async def test_context_flush_does_not_wait_after_propagated_cancellation(monkeypatch):
+    flush = AsyncMock()
+    monkeypatch.setattr(pipeline_module, "maybe_flush_context_stats", flush)
+
+    @pipeline_module._track_active_batches
+    async def cancelled():
+        raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled()
+    flush.assert_not_awaited()
+    assert pipeline_module.get_active_batches() == 0
+
+
 class _Stage:
     """最小 StagePlugin 假实现（结构化类型，无需继承）。"""
 

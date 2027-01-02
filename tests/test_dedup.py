@@ -20,6 +20,128 @@ from briefdesk.plugins.dedup.engine import (
 )
 
 
+async def test_context_result_counts_only_confirmed_new_card(context_db, monkeypatch):
+    from briefdesk.context.runtime import prepare_context
+    from briefdesk.plugins.dedup.plugin import DedupPlugin
+    from briefdesk.types import BatchContext, ClassifyResult, DedupResult
+    from tests._helpers import _pipeline_client
+    from tests.test_context_association import message
+
+    msg = message()
+    batch = BatchContext([msg], _pipeline_client())
+    await prepare_context(batch)
+    batch.rows = [(msg, ClassifyResult(0, category="活动通知"), "虚构标题", None)]
+    plugin = DedupPlugin()
+    plugin._engine = Mock(check_dedup=AsyncMock(return_value=DedupResult(False)))
+    await plugin.run(batch, Mock())
+    stats = batch.context_handle.state.stats[("fiction", "room")]
+    assert len(stats.events) == 1
+    await plugin.run(batch, Mock())
+    assert len(stats.events) == 1
+    row = await context_db.execute("SELECT linked_item_id FROM message_context_meta")
+    try:
+        assert (await row.fetchone())[0] == batch.inserted[0].item_id
+    finally:
+        await row.close()
+
+
+async def test_dedup_teardown_cleans_only_its_dimension_reason():
+    from briefdesk import announcements
+    from briefdesk.plugins.dedup.plugin import DedupPlugin
+
+    plugin = DedupPlugin()
+    plugin._engine = DedupEngine()
+    other = object()
+    await announcements.announce_reason("embedding_dim_mismatch", other, "warning", "关联原因")
+    await announcements.announce_reason(
+        "embedding_dim_mismatch", plugin._engine.context_announcement_owner, "warning", "去重原因")
+    await plugin.teardown()
+    assert announcements.get_announcements()[0]["message"] == "关联原因"
+    await announcements.cleanup_owner(other)
+    assert not announcements.get_announcements()
+
+
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("burst", [False, True])
+async def test_context_uncertain_insert_reloads_db_without_confirmed_event(context_db, monkeypatch, committed, burst):
+    from briefdesk import db, telemetry
+    from briefdesk.burst import build_burst_units
+    from briefdesk.context.runtime import observe_context, prepare_context
+    from briefdesk.plugins.dedup.plugin import DedupPlugin
+    from briefdesk.types import BatchContext, ClassifyResult, DedupResult
+    from tests._helpers import _pipeline_client
+    from tests.test_context_association import message
+
+    messages = [message("head", 1000)]
+    if burst:
+        messages.append(message("member", 1001))
+    await db.bulk_insert_raw_messages([db.RawMsgInput(
+        source=m.source, msg_id=m.msg_id, session_id=m.session_id, group_name=m.group_name,
+        sender_id=m.sender_id, sender_name=m.sender_name, content=m.content, timestamp=m.timestamp)
+        for m in messages])
+    batch = BatchContext(messages, _pipeline_client())
+    batch.classify_units, _ = build_burst_units(messages)
+    await prepare_context(batch)
+    unit = batch.classify_units[0]
+    batch.rows = [(unit.classify_msg, ClassifyResult(0, category="活动通知"), "虚构标题", None)]
+    plugin = DedupPlugin()
+    plugin._engine = Mock(check_dedup=AsyncMock(return_value=DedupResult(False)))
+    commit = context_db.commit
+    diagnostic = Mock(wraps=telemetry.record)
+    monkeypatch.setattr(telemetry, "record", diagnostic)
+
+    async def lost_ack():
+        if committed:
+            await commit()
+        raise asyncio.CancelledError()
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(context_db, "commit", lost_ack)
+        with pytest.raises(asyncio.CancelledError):
+            await plugin.run(batch, Mock())
+    state = batch.context_handle.state
+    stats = state.stats[("fiction", "room")]
+    assert not stats.events and stats.snapshot()["card_rate"] == 0
+    assert ("fiction", "room") in state.needs_reload
+    diagnostic.assert_any_call("context.stats.uncertain_commit")
+    assert bool(await db._fetchone(context_db, "SELECT 1 FROM items")) is committed
+    assert len(await db._fetchall(context_db, "SELECT * FROM message_context_meta")) == (len(messages) if committed else 0)
+    await observe_context(batch)
+    assert {n.raw_id for n in state.caches[("fiction", "room")].history} == (
+        {m.msg_id for m in messages} if committed else set())
+
+
+async def test_context_confirmed_card_survives_later_unit_rollback(context_db, monkeypatch):
+    from briefdesk import db
+    from briefdesk.context.runtime import prepare_context
+    from briefdesk.plugins.dedup.plugin import DedupPlugin
+    from briefdesk.types import BatchContext, ClassifyResult, DedupResult
+    from tests._helpers import _pipeline_client
+    from tests.test_context_association import message
+
+    messages = [message("first", 1000), message("second", 1001, sender="another")]
+    batch = BatchContext(messages, _pipeline_client())
+    await prepare_context(batch)
+    batch.rows = [(m, ClassifyResult(i, category="活动通知"), "虚构标题", None) for i, m in enumerate(messages)]
+    plugin = DedupPlugin()
+    plugin._engine = Mock(check_dedup=AsyncMock(return_value=DedupResult(False)))
+    original = db._write_context_meta
+
+    async def fail_second(conn, meta, keys, **kwargs):
+        await original(conn, meta, keys, **kwargs)
+        if ("fiction", "second") in keys:
+            raise RuntimeError("fictional metadata failure")
+
+    monkeypatch.setattr(db, "_write_context_meta", fail_second)
+    with pytest.raises(RuntimeError, match="metadata failure"):
+        await plugin.run(batch, Mock())
+    stats = batch.context_handle.state.stats[("fiction", "room")]
+    assert list(stats.events.values()) == [1000]
+    assert stats.snapshot()["card_rate"] == 0.5
+    assert await db.are_messages_processed("fiction", ["first", "second"]) == {"first"}
+    assert [r["msg_id"] for r in await db._fetchall(context_db, "SELECT msg_id FROM message_context_meta")] == ["first"]
+
+
 class AskAiParseFailureTest(unittest.IsolatedAsyncioTestCase):
     """_ask_ai 两次解析失败返回 None（「判定未知」），**绝不
     return False** 被当作明确的 DIFFERENT 票计入计权。调用方 _collect_verdicts

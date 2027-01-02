@@ -262,6 +262,22 @@ class PseudonymizeNamesConfigTest(unittest.TestCase):
 
 
 class EnvRoutesTest(StagedFileTestCase):
+    def test_context_thresholds_stage_restore_and_reject_nonfinite(self) -> None:
+        res = self.client.put("/api/settings/env", json={"items": {
+            "CONTEXT_SHADOW_ENABLED": "true", "CONTEXT_RECALL_THRESHOLD": "0.4",
+            "CONTEXT_ATTACH_THRESHOLD": "0.5"}})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(read_staged()["CONTEXT_RECALL_THRESHOLD"], "0.4")
+        for key in ("CONTEXT_RECALL_THRESHOLD", "CONTEXT_ATTACH_THRESHOLD"):
+            for value in ("NaN", "Infinity", "-Infinity", 1.1, -1.1):
+                res = self.client.put("/api/settings/env", json={"items": {key: value}})
+                self.assertEqual(res.status_code, 422)
+        res = self.client.put("/api/settings/env", json={"items": {
+            "CONTEXT_SHADOW_ENABLED": None, "CONTEXT_RECALL_THRESHOLD": None,
+            "CONTEXT_ATTACH_THRESHOLD": None}})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(read_staged(), {})
+
     def setUp(self) -> None:
         super().setUp()
         # 中间件 CSRF 收口后，/api 变更接口要求 Origin/Referer 至少其一；

@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypedDict
 
 from briefdesk.masking import clean_display_name, clean_quote_text, mask_content
 
 if TYPE_CHECKING:
+    from briefdesk.context.runtime import BatchHandle
+    from briefdesk.context.types import (
+        BatchEmbeddingCache,
+        MessageContextMeta,
+        SessionContextPolicy,
+    )
     from briefdesk.sources_base import SourceClient
 
 
@@ -399,6 +406,11 @@ class BatchContext:
     # 锁外阶段（before_run）写入的本批预嵌入向量，存储相按 (source, msg_id)
     # 消费。挂批上下文而非引擎实例：BatchContext 每批新建、天然隔离——
     # rag 曾用引擎级共享字典，实时批与回填并发时互相 clear 丢向量
+    context_meta: Mapping[tuple[str, str], MessageContextMeta] = field(default_factory=dict)
+    shared_embeddings: BatchEmbeddingCache | None = None
+    context_policy: SessionContextPolicy | None = None
+    context_handle: BatchHandle | None = None
+    snapshot_epoch: int | None = None
     reembed_queue: list[ReembedEntry] = field(default_factory=list)
     # 阶段插件锁内登记、锁外 after_run 消化的补嵌请求
     # (item_id, title, quote, image_urls, source[, allow_image_shortcut])：merge 合并后存活卡文本

@@ -13,9 +13,16 @@ setup：构造 DedupEngine、预热缓存（HTTP 服务启动前、源启动前�
 """
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from briefdesk import announcements
 from briefdesk.burst import is_pure_image_text
+from briefdesk.context.runtime import (
+    active_context_meta,
+    invalidate_batch,
+    note_committed_card,
+)
+from briefdesk.context.types import InsertOutcome
 from briefdesk.db import (
     insert_item_with_burst_markers,
     insert_item_with_marker,
@@ -171,43 +178,63 @@ class DedupPlugin(StagePlugin):
                         query_member_msg_ids=query_member_ids,
                     )
                 )
+            context_meta = active_context_meta(batch)
+            terminal_kwargs: dict[str, Any] = {"context_meta": context_meta} if context_meta else {}
             if dedup_result.is_duplicate:
                 batch.dupes += 1
-                if len(member_rows) > 1:
-                    await mark_messages_processed(
-                        member_rows,
-                        burst_groups=[
-                            (
-                                burst_id,
-                                "",
-                                [(s, mid) for s, mid, _c in member_rows],
-                            )
-                        ],
-                    )
-                else:
-                    await mark_message_processed(msg.source, msg.msg_id, msg.content)
+                try:
+                    if len(member_rows) > 1:
+                        await mark_messages_processed(
+                            member_rows,
+                            **terminal_kwargs,
+                            burst_groups=[
+                                (
+                                    burst_id,
+                                    "",
+                                    [(s, mid) for s, mid, _c in member_rows],
+                                )
+                            ],
+                        )
+                    else:
+                        await mark_message_processed(
+                            msg.source, msg.msg_id, msg.content, **terminal_kwargs)
+                except BaseException:
+                    invalidate_batch(batch, uncertain=True)
+                    raise
                 continue
-            if len(member_rows) > 1:
-                item_id, inserted_new = await insert_item_with_burst_markers(
-                    build_item_input(msg, result, title),
-                    member_rows,
-                    burst_id=burst_id,
-                )
-                if not inserted_new:
-                    logger.warning(
-                        "聚合单元入库唯一键冲突（source=%s, msg_id=%s），保留既有卡片 %s 归属",
+            confirmed: list[InsertOutcome] = []
+            insert_kwargs: dict[str, Any] = ({"context_meta": context_meta, "outcome": confirmed}
+                             if context_meta else {})
+            try:
+                if len(member_rows) > 1:
+                    item_id, inserted_new = await insert_item_with_burst_markers(
+                        build_item_input(msg, result, title),
+                        member_rows,
+                        burst_id=burst_id,
+                        **insert_kwargs,
+                    )
+                    if not inserted_new:
+                        logger.warning(
+                            "聚合单元入库唯一键冲突（source=%s, msg_id=%s），保留既有卡片 %s 归属",
+                            msg.source,
+                            msg.msg_id,
+                            item_id,
+                        )
+                        continue
+                else:
+                    item_id = await insert_item_with_marker(
+                        build_item_input(msg, result, title),
                         msg.source,
                         msg.msg_id,
-                        item_id,
+                        msg.content,
+                        **insert_kwargs,
                     )
-                    continue
-            else:
-                item_id = await insert_item_with_marker(
-                    build_item_input(msg, result, title),
-                    msg.source,
-                    msg.msg_id,
-                    msg.content,
-                )
+            except BaseException:
+                invalidate_batch(batch, uncertain=True)
+                raise
+            for fact in confirmed:
+                if fact.inserted_new:
+                    note_committed_card(batch, fact.item_id, fact.terminal_keys, msg.timestamp)
             # 内存同步追加（含预计算向量、图片集合、源名、原文、纯图短路资格与底层证据）；向量落库由 after_run 批量完成
             self._engine.add_to_cache(
                 item_id,
@@ -246,6 +273,8 @@ class DedupPlugin(StagePlugin):
             # 清掉自己注册的服务端口（teardown 幂等回收义务）
             self._ctx.dedup = None
             self._ctx = None
+        if self._engine is not None:
+            await announcements.cleanup_owner(self._engine.context_announcement_owner)
         self._engine = None
 
 

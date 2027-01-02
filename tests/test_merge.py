@@ -17,6 +17,33 @@ from briefdesk.plugins.merge.engine import (
 )
 
 
+async def test_merge_counts_confirmed_absorption_at_trigger_time(context_db, monkeypatch):
+    import importlib
+
+    from briefdesk.config import config
+    from briefdesk.context.runtime import prepare_context
+
+    merge_plugin = importlib.import_module("briefdesk.plugins.merge.plugin")
+    from briefdesk.types import BatchContext, ClassifyResult, InsertedRow
+    from tests._helpers import _pipeline_client
+    from tests.test_context_association import message
+    from tests.test_context_db import seed_card
+
+    await seed_card(context_db, "head")
+    tail = await seed_card(context_db, "tail")
+    msg = message("tail", 1010)
+    batch = BatchContext([msg], _pipeline_client())
+    await prepare_context(batch)
+    batch.inserted = [InsertedRow(tail, msg, ClassifyResult(0, category="活动通知"), "虚构")]
+    monkeypatch.setattr(config, "merge_window_minutes", 10)
+    monkeypatch.setattr(merge_plugin, "judge_merge", AsyncMock(return_value=True))
+    monkeypatch.setattr(merge_plugin, "summarize_title", AsyncMock(return_value="合并标题"))
+    await merge_plugin.MergePlugin().run(batch, SimpleNamespace(dedup=None))
+    stats = batch.context_handle.state.stats[("fiction", "room")]
+    assert list(stats.events.values()) == [1010]
+    assert batch.merged == 1
+
+
 def _resp(content, finish_reason="stop"):
     return SimpleNamespace(
         choices=[

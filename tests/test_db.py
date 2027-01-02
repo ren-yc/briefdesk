@@ -82,6 +82,20 @@ from briefdesk.masking import normalize_subject
 from briefdesk.plugins.calendar.db import get_calendar_items
 
 
+async def test_context_cold_seed_prefers_enriched_with_open_left_endpoint(context_db):
+    from briefdesk import db
+
+    for mid, timestamp in (("edge", 1000), ("inside", 1001)):
+        await context_db.execute(
+            "INSERT INTO raw_messages(source,msg_id,session_id,group_name,sender_id,sender_name,content,timestamp) "
+            "VALUES ('fiction',?,'room','群','person','甲','原文',?)", (mid, timestamp))
+    await db.mark_message_processed("fiction", "inside", "富化的虚构长正文")
+    anchor, rows = await db.load_context_seed(context_db, "fiction", "room", 2830)
+    assert anchor == 2830
+    assert [(r["msg_id"], r["context_content"], r["has_enriched"]) for r in rows] == [
+        ("inside", "富化的虚构长正文", 1)]
+
+
 class TestEscapeLike(unittest.TestCase):
     def test_escapes_wildcards_and_backslash(self):
         assert _escape_like("100%_x\\y") == r"100\%\_x\\y"

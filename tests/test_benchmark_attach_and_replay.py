@@ -7,7 +7,7 @@ import sqlite3
 from collections.abc import AsyncIterator
 from pathlib import Path, PureWindowsPath
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import aiosqlite
 import pytest
@@ -583,6 +583,11 @@ def _authorize_replay_worker(root: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(config, "ai_pseudonymize_names", "off")
     monkeypatch.setattr(config, "plugins", [])
     monkeypatch.setattr(config, "plugins_required", [])
+    for setting_name, setting_value in {
+        "embed_api_base": "", "embed_model": "", "context_shadow_enabled": False,
+        "context_recall_threshold": -1.0, "context_attach_threshold": -1.0,
+    }.items():
+        monkeypatch.setattr(config, setting_name, setting_value)
 
 
 @pytest.fixture
@@ -626,6 +631,144 @@ async def worker_conn(
 
 
 class TestReplayIsolationAndPipeline:
+    @pytest.mark.parametrize("damage", [None, "setting", "setting_type", "missing_evidence", "case_order", "digest"])
+    def test_parent_requires_frozen_values_and_native_evidence(self, tmp_path, monkeypatch, damage):
+        import subprocess
+
+        from briefdesk.plugins.benchmark import replay
+
+        dataset = tmp_path / "replay.json"
+        dataset.write_text(json.dumps({"feature": "replay", "cases": [{
+            "id": "fiction", "messages": [{"msg_id": "m", "content": "虚构正文"}]}]}), encoding="utf-8")
+        digest = "a" * 24
+        evidence = [{"case_id": "fiction", "actual_card_digests": [digest, digest]}]
+
+        def worker(cmd, **kwargs):
+            for key, value in replay._REPLAY_FORCED_ENV.items():
+                assert kwargs["env"][key] == value
+            settings = {"context_shadow_enabled": False,
+                        "realtime_burst_debounce_seconds": config.realtime_burst_debounce_seconds,
+                        "ignore_self": config.ignore_self, "merge_window_minutes": config.merge_window_minutes,
+                        "merge_max_candidates": config.merge_max_candidates}
+            payload = {"model": "fiction", "reasoning_effort": "auto", "ai_roles": {},
+                       "pipeline_settings": settings, "cases": [{"case_id": "fiction", "actual_cards": 2}],
+                       "card_evidence": json.loads(json.dumps(evidence))}
+            if damage == "setting":
+                settings["ignore_self"] = not config.ignore_self
+            elif damage == "setting_type":
+                settings["merge_max_candidates"] = float(config.merge_max_candidates)
+            elif damage == "missing_evidence":
+                payload.pop("card_evidence")
+            elif damage == "case_order":
+                payload["card_evidence"][0]["case_id"] = "other"
+            elif damage == "digest":
+                payload["card_evidence"][0]["actual_card_digests"] = ["invalid"]
+            Path(cmd[cmd.index("--out-json") + 1]).write_text(json.dumps(payload), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(replay.subprocess, "run", worker)
+        if damage is None:
+            result = replay.run_replay_dataset_isolated(dataset, ai_provider="stub")
+            assert result["card_evidence"] == evidence
+            assert result["cases"] == [{"case_id": "fiction", "actual_cards": 2}]
+        else:
+            with pytest.raises(RuntimeError, match="冻结请求|终态卡片证据"):
+                replay.run_replay_dataset_isolated(dataset, ai_provider="stub")
+
+    async def test_worker_disables_embedding_with_fake_keyring_and_dotenv(self, worker_conn, tmp_path, monkeypatch):
+        import keyring
+
+        from briefdesk import ai_ports
+        from briefdesk.config import Settings
+        from briefdesk.plugins.benchmark import replay
+
+        project = tmp_path / "fiction.env"
+        project.write_text("EMBED_API_BASE=https://fiction.invalid/v1\nEMBED_MODEL=fiction\n"
+                           "CONTEXT_SHADOW_ENABLED=true\nCONTEXT_RECALL_THRESHOLD=0.7\n", encoding="utf-8")
+        monkeypatch.setenv("BRIEFDESK_KEYRING", "1")
+        monkeypatch.setattr(keyring, "get_password", lambda _service, name: "fictional-keyring-value"
+                            if name in {"EMBED_API_KEY", "AI_API_KEY", "AI_JUDGE_API_KEY", "AI_GEN_API_KEY"} else None)
+        for key in replay._REPLAY_FORCED_ENV:
+            monkeypatch.setenv(key, "true" if key == "CONTEXT_SHADOW_ENABLED" else "fiction")
+        for key, value in replay._REPLAY_FORCED_ENV.items():
+            monkeypatch.setenv(key, value)
+        settings = Settings(_env_file=project)
+        assert settings.embed_api_key.get_secret_value() == "fictional-keyring-value"
+        for field in ("ai_api_key", "ai_judge_api_key", "ai_gen_api_key"):
+            assert getattr(settings, field).get_secret_value() == "fictional-keyring-value"
+        for field in ("embed_api_base", "embed_model", "embed_api_key", "context_shadow_enabled",
+                      "context_recall_threshold", "context_attach_threshold"):
+            monkeypatch.setattr(config, field, getattr(settings, field))
+        replay._validate_worker_config()
+        embedding = AsyncMock(side_effect=AssertionError("回放不得嵌入"))
+        monkeypatch.setattr(ai_ports, "embed_texts", embedding)
+        dataset = tmp_path / "replay.json"
+        dataset.write_text(json.dumps({"feature": "replay", "cases": [{
+            "id": "fiction", "messages": [{"msg_id": "m", "content": "虚构社团活动通知",
+                                               "session_id": "room", "timestamp": 1000}]}]}), encoding="utf-8")
+        result = await replay._run_replay_worker(dataset, ai_provider="stub")
+        assert result["summary"]["error_cases"] == 0
+        assert result["pipeline_settings"]["context_shadow_enabled"] is False
+        assert result["card_evidence"][0]["case_id"] == "fiction"
+        embedding.assert_not_awaited()
+        assert not list(tmp_path.rglob("shadow-*.jsonl"))
+
+    def test_worker_embedding_validation_accepts_keyring_credentials(self, monkeypatch):
+        from pydantic import SecretStr
+
+        from briefdesk.plugins.benchmark import replay
+
+        for key, value in {
+            "ai_pseudonymize_names": "off", "plugins": [], "plugins_required": [],
+            "embed_api_base": "", "embed_model": "", "context_shadow_enabled": False,
+            "context_recall_threshold": -1.0, "context_attach_threshold": -1.0,
+            "embed_api_key": SecretStr("fictional-keyring-value"),
+        }.items():
+            monkeypatch.setattr(config, key, value)
+        replay._validate_worker_config()
+        monkeypatch.setattr(config, "embed_model", "unexpected-model")
+        with pytest.raises(RuntimeError, match="实际配置"):
+            replay._validate_worker_config()
+
+    def test_card_projection_retains_types_text_and_duplicate_digests(self):
+        import hashlib
+
+        from briefdesk.plugins.benchmark.replay import (
+            _CARD_TEXT_COLUMNS,
+            card_projection_digest,
+        )
+
+        row = {k: "" for k in _CARD_TEXT_COLUMNS}
+        row.update(source="fiction", source_msg_id="message", title="虚构标题",
+                   key_info=None, msg_time=0, is_verified=1, image_urls='["图"]', extra_times="[ ]")
+        projected = {k: row[k] if row[k] is not None else "" for k in _CARD_TEXT_COLUMNS}
+        projected.update(msg_time=0, is_verified=1, member_msg_ids=["a", "b"])
+        expected = hashlib.sha256(json.dumps(projected, ensure_ascii=False, sort_keys=True,
+                                            separators=(",", ":")).encode()).hexdigest()[:24]
+        digest = card_projection_digest(row, ["b", "a", "a"])
+        assert digest == expected
+        assert sorted([digest, digest]) == [digest, digest]
+        assert card_projection_digest(row | {"id": "random", "created_at": "random"}, ["a", "b"]) == digest
+        for changed in ({"title": "另一个标题"}, {"msg_time": 7}, {"msg_time": "0"}, {"extra_times": "[]"}):
+            assert card_projection_digest(row | changed, ["a", "b"]) != digest
+        assert card_projection_digest(row, ["a"]) != digest
+
+    async def test_case_finally_resets_context_even_on_failure(self, worker_conn, monkeypatch):
+        from briefdesk.context.runtime import _STATES, get_runtime_state
+        from briefdesk.plugins.benchmark import replay
+
+        await get_runtime_state(worker_conn)
+
+        async def fail(*_args, **_kwargs):
+            raise RuntimeError("fictional failure")
+
+        monkeypatch.setattr(replay, "_run_single_replay_case_inner", fail)
+        with pytest.raises(RuntimeError):
+            await replay._run_single_replay_case(
+                ReplaySessionCase(id="fiction", messages=[{"msg_id": "m", "content": "虚构正文"}], expected_cards=[]),
+                ReplayDatasetFile(), worker_conn=worker_conn)
+        assert id(worker_conn) not in _STATES
+
     def test_stub_replay_cards_with_optional_timestamps(self, tmp_path: Path) -> None:
         from briefdesk.plugins.benchmark import replay
 
@@ -720,6 +863,9 @@ class TestReplayIsolationAndPipeline:
             INSERT INTO enriched_messages VALUES ('bench','seed-msg','虚构正文','2026-01-01');
             INSERT INTO burst_members VALUES ('burst','seed','bench','seed-msg',0,'2026-01-01');
             INSERT INTO item_embeddings VALUES ('seed','stub','[0]','2026-01-01');
+            INSERT INTO message_context_meta VALUES
+                ('bench','seed-msg','seed-session','','[]','burst','seed',100);
+            INSERT INTO session_context_stats VALUES ('bench','seed-session',2,4,0,0,0,100);
         """)
         await conn.commit()
 
@@ -740,6 +886,13 @@ class TestReplayIsolationAndPipeline:
         case = replay.parse_replay_cases(dataset)[0]
         before = await snapshot()
         assert all(before[table] for table in replay._REPLAY_TABLES_TO_CLEAR)
+        from briefdesk import announcements
+        from briefdesk.context.runtime import _STATES, get_runtime_state
+
+        runtime = await get_runtime_state(conn)
+        await announcements.announce_reason(
+            "embedding_dim_mismatch", runtime.owner, "warning", "虚构运行时原因")
+        announcement_snapshot = announcements.get_announcements()
         changes = conn.total_changes, embed.total_changes
         registry = stages._stages
 
@@ -751,6 +904,8 @@ class TestReplayIsolationAndPipeline:
             assert pipeline._processing_paused is True
             assert stages._stages is registry and registry == {stage.slot: [stage]}
             assert stages.get_context() is context
+            assert _STATES.get(id(conn)) is runtime and runtime.active
+            assert announcements.get_announcements() == announcement_snapshot
 
         monkeypatch.delenv("BRIEFDESK_REPLAY_ROOT", raising=False)
         with pytest.raises(RuntimeError, match="worker 连接"):

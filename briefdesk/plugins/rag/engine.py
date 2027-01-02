@@ -813,7 +813,22 @@ class RagEngine:
         clear 丢向量。
         """
         candidates = [m for m in batch.messages if _indexable(m.content)]
+        missing = []
+        reused = False
+        for msg in candidates:
+            cached = (batch.shared_embeddings.lookup(
+                msg.content, ai_ports.embed_model_name(),
+                expected_dim=self._vec.dimension if self._vec.model == ai_ports.embed_model_name() else None,
+            ) if batch.shared_embeddings is not None else None)
+            if cached is None:
+                missing.append(msg)
+            else:
+                batch.preembeddings[(msg.source, msg.msg_id)] = list(cached)
+                reused = True
+        candidates = missing
         if not candidates:
+            if reused:
+                self._kicked_since_embed_ok = False
             return
         try:
             vectors = await ai_ports.embed_texts([m.content for m in candidates])

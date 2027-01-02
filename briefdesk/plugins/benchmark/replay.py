@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import dataclasses
+import hashlib
 import hmac
 import json
 import logging
@@ -29,7 +30,7 @@ import sys
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,7 @@ import aiosqlite
 from briefdesk import ai_ports, ai_roles, paths, stages
 from briefdesk import db as core_db
 from briefdesk.config import config
+from briefdesk.context import reset_context_runtime_state
 from briefdesk.db import (
     _fetchall,
     close_db,
@@ -63,7 +65,30 @@ from briefdesk.types import ClassifyOutcome, InternalMessage
 
 logger = logging.getLogger(__name__)
 
+_REPLAY_FORCED_ENV = {
+    "EMBED_API_BASE": "", "EMBED_MODEL": "", "EMBED_API_KEY": "",
+    "CONTEXT_SHADOW_ENABLED": "false", "CONTEXT_RECALL_THRESHOLD": "-1",
+    "CONTEXT_ATTACH_THRESHOLD": "-1",
+}
+_CARD_TEXT_COLUMNS = (
+    "source", "source_msg_id", "session_id", "category", "title", "key_info",
+    "source_quote", "source_group", "subject", "sender_name", "content_hash",
+    "image_urls", "article_url", "start", "end", "extra_times", "remind_at",
+)
+
+
+def card_projection_digest(row, member_msg_ids) -> str:
+    """card-projection-v1：保留数据库业务类型与 TEXT 字面，只输出摘要。"""
+    payload = {k: row[k] if row[k] is not None else "" for k in _CARD_TEXT_COLUMNS}
+    payload.update({k: row[k] for k in ("msg_time", "is_verified")})
+    payload["member_msg_ids"] = sorted({str(v) for v in member_msg_ids})
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:24]
+
+
 _REPLAY_TABLES_TO_CLEAR: tuple[str, ...] = (
+    "message_context_meta",
+    "session_context_stats",
     "burst_members",
     "item_embeddings",
     "items",
@@ -100,6 +125,7 @@ class _ActualReplayCard:
     start: str
     end: str
     member_msg_ids: frozenset[str]
+    digest: str = field(default="", compare=False)
 
 
 def _card_matches_expected(
@@ -213,10 +239,7 @@ async def _seed_replay_sessions(db: aiosqlite.Connection, messages: list[Interna
 async def _collect_actual_cards(db: aiosqlite.Connection) -> list[_ActualReplayCard]:
     rows = await _fetchall(
         db,
-        "SELECT id, category, title, COALESCE(source_quote, '') AS source_quote, "
-        "COALESCE(source_msg_id, '') AS source_msg_id, "
-        "COALESCE(start, '') AS start, COALESCE(end, '') AS end "
-        "FROM items WHERE is_verified >= 0 ORDER BY msg_time ASC, rowid ASC",
+        "SELECT * FROM items WHERE is_verified >= 0 ORDER BY msg_time ASC, rowid ASC",
     )
     ids = [str(r["id"]) for r in rows]
     members_map = await get_item_member_msg_ids(ids)
@@ -236,6 +259,7 @@ async def _collect_actual_cards(db: aiosqlite.Connection) -> list[_ActualReplayC
                 start=str(r["start"] or ""),
                 end=str(r["end"] or ""),
                 member_msg_ids=frozenset(members),
+                digest=card_projection_digest(r, members),
             )
         )
     return cards
@@ -286,11 +310,12 @@ async def _classify_replay_batch(
     return combined
 
 
-async def _run_single_replay_case(
+async def _run_single_replay_case_inner(
     case: ReplaySessionCase,
     dataset: ReplayDatasetFile,
     *,
     worker_conn: aiosqlite.Connection | None = None,
+    card_evidence: list[dict[str, Any]] | None = None,
 ) -> ReplayCaseEval:
     if worker_conn is None:
         raise RuntimeError("逐例回放必须提供已校验的 worker 连接")
@@ -370,9 +395,29 @@ async def _run_single_replay_case(
             if await core_db.get_oldest_unprocessed_by_session(src):
                 raise RuntimeError("回放不完整：仍有未处理消息，不能按终态卡片计分")
         actual_cards = await _collect_actual_cards(worker_conn)
+        if card_evidence is not None:
+            card_evidence.append({"case_id": case.id,
+                                  "actual_card_digests": sorted(c.digest for c in actual_cards)})
         return evaluate_replay_case(case, actual_cards)
     finally:
+        await dedup_plugin.teardown()
         stages.reset()
+
+
+async def _run_single_replay_case(
+    case: ReplaySessionCase, dataset: ReplayDatasetFile, *,
+    worker_conn: aiosqlite.Connection | None = None,
+    card_evidence: list[dict[str, Any]] | None = None,
+) -> ReplayCaseEval:
+    if worker_conn is None:
+        raise RuntimeError("逐例回放必须提供已校验的 worker 连接")
+    # reset 同样会撤销运行时与公告，必须先确认该连接属于隔离 worker。
+    await _validate_worker_state(Path(config.db_path), worker_conn)
+    try:
+        return await _run_single_replay_case_inner(
+            case, dataset, worker_conn=worker_conn, card_evidence=card_evidence)
+    finally:
+        await reset_context_runtime_state(connection=worker_conn)
 
 
 def _validate_worker_paths(raw_db_path: Path) -> Path:
@@ -426,6 +471,10 @@ def _validate_worker_config() -> None:
     """环境授权不能替代已导入配置；拒绝会访问真实注册表或可选插件的内存配置。"""
     if config.ai_pseudonymize_names != "off" or config.plugins or config.plugins_required:
         raise RuntimeError("replay 实际配置未禁用名称注册表或可选插件")
+    if (config.embed_api_base != "" or config.embed_model != ""
+            or config.context_shadow_enabled is not False
+            or config.context_recall_threshold != -1.0 or config.context_attach_threshold != -1.0):
+        raise RuntimeError("replay 实际配置未禁用嵌入或关联影子")
 
 
 async def _validate_worker_state(raw_db_path: Path, conn: aiosqlite.Connection | None) -> Path:
@@ -471,11 +520,14 @@ async def _run_replay_worker(
         else:
             raise DatasetError(f"未知 ai_provider={ai_provider!r}（仅支持 real/stub）")
 
+        if ai_ports.is_embedding_enabled():
+            raise RuntimeError("replay 嵌入端口仍启用")
         started = time.monotonic()
+        evidence: list[dict[str, Any]] = []
         evals: list[ReplayCaseEval] = []
         for case in cases:
             try:
-                ev = await _run_single_replay_case(case, dataset, worker_conn=conn)
+                ev = await _run_single_replay_case(case, dataset, worker_conn=conn, card_evidence=evidence)
             except Exception as exc:  # noqa: BLE001 — 单会话异常不中断其余会话
                 logger.warning("replay 用例 %s 运行失败: %s", case.id, exc)
                 ev = ReplayCaseEval(
@@ -483,6 +535,8 @@ async def _run_replay_worker(
                     expected_cards=len(case.expected_cards),
                     error=f"{type(exc).__name__}: {exc}",
                 )
+            if len(evidence) < len(evals) + 1:
+                evidence.append({"case_id": case.id, "actual_card_digests": []})
             evals.append(ev)
         elapsed = round(time.monotonic() - started, 3)
         return {
@@ -496,6 +550,7 @@ async def _run_replay_worker(
             "realtime_burst_debounce_seconds": config.realtime_burst_debounce_seconds,
             "pipeline_settings": {
                 "realtime_burst_debounce_seconds": config.realtime_burst_debounce_seconds,
+                "context_shadow_enabled": config.context_shadow_enabled,
                 "ignore_self": config.ignore_self,
                 "merge_window_minutes": config.merge_window_minutes,
                 "merge_max_candidates": config.merge_max_candidates,
@@ -503,6 +558,7 @@ async def _run_replay_worker(
             "elapsed_sec": elapsed,
             "summary": aggregate_replay(evals),
             "cases": [dataclasses.asdict(e) for e in evals],
+            "card_evidence": evidence,
         }
     finally:
         ai_ports.set_ai(previous_ai)
@@ -548,12 +604,14 @@ def run_replay_dataset_isolated(
     """通过独立隔离子进程运行顺序会话流回放，绝不触碰父进程数据库连接或生产数据目录。"""
     files = _resolve_replay_files(target)
     all_case_dicts: list[dict[str, Any]] = []
+    all_card_evidence: list[dict[str, Any]] = []
     per_file_datasets: list[str] = []
     ai_settings: dict[str, Any] = {}
     started = time.monotonic()
 
     debounce_seconds = config.realtime_burst_debounce_seconds
     requested_pipeline_settings = {
+        "context_shadow_enabled": False,
         "realtime_burst_debounce_seconds": debounce_seconds,
         "ignore_self": config.ignore_self,
         "merge_window_minutes": config.merge_window_minutes,
@@ -593,6 +651,7 @@ def run_replay_dataset_isolated(
         env["PLUGINS"] = "[]"
         env["PLUGINS_REQUIRED"] = "[]"
         env["AI_PSEUDONYMIZE_NAMES"] = "off"
+        env.update(_REPLAY_FORCED_ENV)
         env["PYTHONUTF8"] = "1"
         env["BRIEFDESK_REPLAY_ROOT"] = str(tmp_path.resolve())
         env["BRIEFDESK_REPLAY_TOKEN"] = owned_token
@@ -637,9 +696,25 @@ def run_replay_dataset_isolated(
                 raise RuntimeError("各回放数据集的生效 AI 配置不一致，无法合并报告")
             ai_settings = snapshot
             worker_settings = sub_payload.get("pipeline_settings")
-            expected_settings = set(requested_pipeline_settings)
-            if not isinstance(worker_settings, dict) or set(worker_settings) != expected_settings:
-                raise RuntimeError("回放 worker 未回传完整管道设置，无法合并报告")
+            if (worker_settings != requested_pipeline_settings
+                    or any(type(worker_settings[k]) is not type(v)
+                           for k, v in requested_pipeline_settings.items())):
+                raise RuntimeError("回放 worker 的生效管道设置与冻结请求不一致")
+            evidence = sub_payload.get("card_evidence")
+            cases = sub_payload.get("cases")
+            if (not isinstance(evidence, list) or not isinstance(cases, list)
+                    or len(evidence) != len(cases)
+                    or any(not isinstance(c, dict) or not isinstance(e, dict)
+                           or set(e) != {"case_id", "actual_card_digests"}
+                           or e.get("case_id") != c.get("case_id")
+                           or not isinstance(e.get("actual_card_digests"), list)
+                           or any(not isinstance(d, str) or len(d) != 24
+                                  or any(ch not in "0123456789abcdef" for ch in d)
+                                  for d in e["actual_card_digests"])
+                           or e["actual_card_digests"] != sorted(e["actual_card_digests"])
+                           for e, c in zip(evidence, cases))):
+                raise RuntimeError("回放缺少同序终态卡片证据")
+            all_card_evidence.extend(evidence)
             if pipeline_settings is not None and pipeline_settings != worker_settings:
                 raise RuntimeError("各回放数据集的生效管道设置不一致，无法合并报告")
             pipeline_settings = dict(worker_settings)
@@ -661,6 +736,7 @@ def run_replay_dataset_isolated(
         "elapsed_sec": round(time.monotonic() - started, 3),
         "summary": aggregate_replay(eval_objs),
         "cases": all_case_dicts,
+        "card_evidence": all_card_evidence,
     }
     if out_dir is not None:
         out_path = Path(out_dir)
