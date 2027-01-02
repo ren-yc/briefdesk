@@ -128,3 +128,70 @@ async def test_inactive_handle_cannot_install_dimension_or_announcement(monkeypa
     cache, _ = await embed([message()], monkeypatch, stored={3}, dimensions=dimensions, active=lambda: False)
     assert not cache.vectors and dimensions == {}
     assert announcements.get_announcements() == []
+
+
+async def test_pending_embedding_times_out_without_installing_vectors(monkeypatch):
+    cancelled = asyncio.Event()
+
+    async def pending(_texts):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(ai_ports, "is_embedding_enabled", lambda: True)
+    monkeypatch.setattr(ai_ports, "embed_texts", pending)
+    monkeypatch.setattr("briefdesk.context.embedding.PREEMBED_TIMEOUT_SECONDS", 0.01)
+    dimensions = {}
+    cache = await asyncio.wait_for(prepare_embeddings(
+        [message()], SessionContextPolicy(), {}, eligible=True, has_recent=False,
+        dimensions=dimensions, stored_dimensions=set(), owner=object(), active=lambda: True,
+    ), 1)
+    assert cache.status == "unavailable" and not cache.vectors and not dimensions
+    assert cancelled.is_set()
+    assert announcements.get_announcements() == []
+
+
+@pytest.mark.parametrize("mismatch_first", [False, True])
+async def test_inflight_embedding_respects_concurrent_dimension_latch(monkeypatch, mismatch_first):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    key = ("model", "msg-content-v1")
+    dimensions, mismatches = {key: 2}, set()
+
+    async def embedding(texts):
+        if texts == ["挂起的虚构正文"]:
+            entered.set()
+            await release.wait()
+            return [[1., 0.]]
+        return [[1., 0., 0.]]
+
+    monkeypatch.setattr(ai_ports, "is_embedding_enabled", lambda: True)
+    monkeypatch.setattr(ai_ports, "embed_model_name", lambda: "model")
+    monkeypatch.setattr(ai_ports, "embed_texts", embedding)
+
+    async def prepare(text):
+        return await prepare_embeddings(
+            [message(text=text)], SessionContextPolicy(), {}, eligible=True, has_recent=False,
+            dimensions=dimensions, stored_dimensions={2}, owner="concurrent-owner",
+            active=lambda: True, mismatches=mismatches,
+        )
+
+    first = asyncio.create_task(prepare("挂起的虚构正文"))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        if mismatch_first:
+            mismatch = await prepare("发生漂移的正文")
+        release.set()
+        result = await asyncio.wait_for(first, 1)
+        if not mismatch_first:
+            mismatch = await prepare("发生漂移的正文")
+        assert mismatch.status == "dim_mismatch" and not mismatch.vectors
+        assert dimensions == {key: 2} and mismatches == {key}
+        assert result.status == ("dim_mismatch" if mismatch_first else "ok")
+        assert bool(result.vectors) is (not mismatch_first)
+    finally:
+        release.set()
+        if not first.done():
+            first.cancel()
+        await asyncio.gather(first, return_exceptions=True)

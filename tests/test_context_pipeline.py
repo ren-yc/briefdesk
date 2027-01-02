@@ -29,6 +29,7 @@ from briefdesk.context.runtime import (
 )
 from briefdesk.context.shadow import boundary_hash
 from briefdesk.context.stats import SessionStats
+from briefdesk.context.types import SessionContextPolicy
 from briefdesk.types import BatchContext, ClassifyOutcome, ClassifyResult, DedupResult
 from tests._helpers import _pipeline_client
 from tests.test_context_association import message
@@ -37,6 +38,190 @@ from tests.test_context_db import seed_card
 
 def batch(mid="current", ts=1100):
     return BatchContext([message(mid, ts, sender=mid)], _pipeline_client())
+
+
+@pytest.mark.parametrize("stored", [set(), {2}, {2, 3}])
+async def test_stored_dimensions_cached_until_reset_model_or_epoch_change(context_db, monkeypatch, stored):
+    for dim in sorted(stored):
+        iid = await seed_card(context_db, f"dimension-{dim}")
+        await context_db.execute("INSERT INTO item_embeddings VALUES (?,?,?,?)",
+                                 (iid, "model", json.dumps([1.] * dim), "2027-01-01"))
+    await context_db.commit()
+    model = "model"
+    monkeypatch.setattr(ai_ports, "is_embedding_enabled", lambda: True)
+    monkeypatch.setattr(ai_ports, "embed_model_name", lambda: model)
+    monkeypatch.setattr(ai_ports, "embed_texts", AsyncMock(side_effect=lambda texts: [[1., 0.] for _ in texts]))
+    query = AsyncMock(wraps=db.context_embedding_dimensions)
+    monkeypatch.setattr(db, "context_embedding_dimensions", query)
+
+    async def prepare(mid):
+        state = await get_runtime_state(context_db)
+        if not state.stats:
+            stats = SessionStats()
+            for i in range(5):
+                stats.observe(("fiction", f"seed-{i}"), 900 + i, None, 10)
+            state.stats[("fiction", "room")] = stats
+        b = batch(mid)
+        await prepare_context(b)
+        b.context_handle.release()
+        return b
+
+    for mid in ("first", "second"):
+        b = await prepare(mid)
+        assert b.shared_embeddings.status == ("dim_mismatch" if len(stored) > 1 else "ok")
+    state = b.context_handle.state
+    assert query.await_count == 1 and state.stored_dimensions == frozenset(stored)
+    await reset_context_runtime_state(connection=context_db)
+    assert state.stored_dimensions is None
+    await prepare("after-reset")
+    assert query.await_count == 2
+    model = "other-model"
+    b = await prepare("other-model")
+    assert query.await_count == 3 and not b.context_handle.state.stored_dimensions
+    assert b.shared_embeddings.status == "ok"
+    model = "model"
+    await prepare("original-model")
+    assert query.await_count == 4
+    bump_context_cache_epoch()
+    await prepare("after-invalidation")
+    assert query.await_count == 5
+    assert [call.args[1] for call in query.await_args_list] == ["model", "model", "other-model", "model", "model"]
+
+
+async def test_cached_stored_dimensions_still_detect_response_drift(context_db, monkeypatch):
+    monkeypatch.setattr(ai_ports, "is_embedding_enabled", lambda: True)
+    monkeypatch.setattr(ai_ports, "embed_model_name", lambda: "model")
+    embedding = AsyncMock(side_effect=[[[1., 0.]], [[1., 0., 0.]]])
+    monkeypatch.setattr(ai_ports, "embed_texts", embedding)
+    query = AsyncMock(wraps=db.context_embedding_dimensions)
+    monkeypatch.setattr(db, "context_embedding_dimensions", query)
+    await seed_card(context_db)
+    state = await get_runtime_state(context_db)
+    stats = SessionStats()
+    for i in range(5):
+        stats.observe(("fiction", f"seed-{i}"), 900 + i, None, 10)
+    state.stats[("fiction", "room")] = stats
+    for i, status in enumerate(("ok", "dim_mismatch", "dim_mismatch")):
+        b = batch(f"current-{i}")
+        await prepare_context(b)
+        assert b.shared_embeddings.status == status
+        assert bool(b.shared_embeddings.vectors) is (status == "ok")
+        b.context_handle.release()
+    assert query.await_count == 1 and embedding.await_count == 2
+    assert b.context_handle.state.dimensions[("model", "msg-content-v1")] == 2
+
+
+async def test_shadow_off_skips_heads_but_preserves_history_epoch_and_publication(context_db, monkeypatch):
+    from briefdesk.context import runtime
+
+    await seed_card(context_db)
+    candidates = AsyncMock(side_effect=AssertionError("unexpected head candidate query"))
+    heads = AsyncMock(side_effect=AssertionError("unexpected head payload query"))
+    decode = Mock(side_effect=AssertionError("unexpected head decoding"))
+    monkeypatch.setattr(db, "load_context_head_candidates", candidates)
+    monkeypatch.setattr(db, "load_context_heads", heads)
+    monkeypatch.setattr(runtime, "_decode_heads", decode)
+    b = batch()
+    await prepare_context(b)
+    await observe_context(b)
+    state, session = b.context_handle.state, b.context_handle.session
+    assert b.snapshot_epoch == state.cache_epoch == get_context_cache_epoch()
+    assert [n.raw_id for n in state.caches[session].history] == ["head"]
+    assert state.caches[session].heads == ()
+    await db.mark_message_processed("fiction", "current", "虚构正文")
+    await publish_context(b, complete=True)
+    assert [n.raw_id for n in state.caches[session].history] == ["head", "current"]
+    assert session not in state.needs_reload
+    bump_context_cache_epoch()
+    await observe_context(b)
+    assert b.snapshot_epoch == state.cache_epoch == get_context_cache_epoch()
+    assert [n.raw_id for n in state.caches[session].history] == ["head"]
+    await publish_context(b, complete=True)
+    assert [n.raw_id for n in state.caches[session].history] == ["head", "current"]
+    candidates.assert_not_awaited()
+    heads.assert_not_awaited()
+    decode.assert_not_called()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_head_payloads_limited_to_per_anchor_union_before_decoding(context_db, monkeypatch, reverse):
+    from briefdesk.context import runtime
+
+    specifications = ([(f"old-{i:02}", f"early-{i:02}", 900 + i) for i in range(14)]
+                      + [(f"equal-{i:02}", f"middle-{13-i:02}", 1100) for i in range(14)]
+                      + [(f"late-{i:02}", f"late-msg-{i:02}", 19000 + i) for i in range(14)]
+                      + [("linked", "linked-head", 100), ("boundary", "boundary-msg", 9200),
+                         ("future", "future-msg", 25000), ("zero", "zero-msg", 0),
+                         ("verified", "verified-msg", 1199), ("reminder", "reminder-msg", 1199)])
+    raw = [message(mid, timestamp) for _, mid, timestamp in specifications]
+    raw += [message("linked-recent", 1190), message("linked-older", 1150), message("uncommitted", 90000)]
+    await db.bulk_insert_raw_messages([db.RawMsgInput(
+        source=m.source, msg_id=m.msg_id, session_id=m.session_id, group_name=m.group_name,
+        sender_id=m.sender_id, sender_name=m.sender_name, content=m.content, timestamp=m.timestamp) for m in raw])
+    await db.mark_messages_processed([(m.source, m.msg_id, m.content) for m in raw if m.msg_id != "uncommitted"])
+    await context_db.executemany(
+        "INSERT INTO items(id,category,title,source_quote,source_group,source,source_msg_id,session_id,msg_time,created_at) "
+        "VALUES (?,'活动通知','虚构活动','虚构正文','虚构群','fiction',?,'room',?,'2027-01-01')",
+        list(reversed(specifications)) if reverse else specifications)
+    await context_db.executemany(
+        "INSERT INTO item_embeddings VALUES (?,'model','[1,0]','2027-01-01')",
+        [(iid,) for iid, _, _ in specifications])
+    links = [(mid, iid) for iid, mid, _ in specifications]
+    links += [(mid, "linked") for mid in ("linked-recent", "linked-older", "uncommitted")]
+    await context_db.executemany(
+        "INSERT INTO message_context_meta(source,msg_id,session_id,linked_item_id,updated_at) "
+        "VALUES ('fiction',?,'room',?,0)", links)
+    await context_db.execute("UPDATE items SET is_verified=1 WHERE id='verified'")
+    await context_db.execute("UPDATE items SET remind_at='2027-01-01' WHERE id='reminder'")
+    await context_db.commit()
+    monkeypatch.setattr(config, "context_shadow_enabled", True)
+    monkeypatch.setattr(ai_ports, "embed_model_name", lambda: "model")
+    writer = Mock()
+    monkeypatch.setattr(runtime, "append_records", writer)
+    b = BatchContext([message("early", 1000), message("middle", 1200), message("last", 20000)], _pipeline_client())
+    await prepare_context(b)
+    b.context_policy = SessionContextPolicy()
+    candidates = await db.load_context_head_candidates(context_db, "fiction", "room")
+    assert all(set(r.keys()) == {"id", "source_msg_id", "active_time"} for r in candidates)
+    activity = {r["id"]: r["active_time"] for r in candidates}
+    assert activity["linked"] == 1190
+    all_heads, all_links = await db.load_context_heads(context_db, "fiction", "room", sorted(activity))
+    history_rows = await db.load_committed_context(context_db, "fiction", "room")
+    from briefdesk.context.recall import message_node, trim_history
+    history = trim_history([message_node(runtime._message(r), burst_id=r["burst_id"],
+                                        linked_item_id=r["linked_item_id"]) for r in history_rows])
+    reference_heads = runtime._decode_heads([dict(r, active_time=activity[r["id"]]) for r in all_heads], all_links, history)
+    expected = ({f"old-{i:02}" for i in range(2, 14)} | {f"equal-{i:02}" for i in range(11)}
+                | {"linked"} | {f"late-{i:02}" for i in range(2, 14)})
+    loader = AsyncMock(wraps=db.load_context_heads)
+    decode_heads = runtime._decode_heads
+    decoder = Mock(wraps=decode_heads)
+    monkeypatch.setattr(db, "load_context_heads", loader)
+    monkeypatch.setattr(runtime, "_decode_heads", decoder)
+    await observe_context(b)
+    assert loader.await_count == decoder.call_count == 1
+    assert set(loader.await_args.args[3]) == expected
+    decoded_rows, decoded_links, actual_history = decoder.call_args.args
+    assert {r["id"] for r in decoded_rows} == expected
+    assert {r["linked_item_id"] for r in decoded_links} == expected
+    assert "uncommitted" not in {r["msg_id"] for r in decoded_links}
+    # 复用实际选中载荷重建节点，逐锚点比较完整 frame 与采样总体。
+    actual_heads = decode_heads(decoded_rows, decoded_links, actual_history)
+    for anchor in b.context_handle.current:
+        for task in ("recall", "attach"):
+            args = (anchor, history, b.context_handle.current)
+            assert recall_frame(*args, actual_heads, b.context_policy, task=task) == recall_frame(
+                *args, reference_heads, b.context_policy, task=task)
+        frame, _ = recall_frame(anchor, history, b.context_handle.current, actual_heads, b.context_policy, task="attach")
+        assert len(frame) == 12
+    assert [n.raw_id for n in b.context_handle.state.caches[b.context_handle.session].heads] == [
+        f"late-{i:02}" for i in range(13, 1, -1)]
+    from briefdesk.context.shadow import build_records
+    assert writer.call_args.args[0] == build_records(
+        b.context_handle.current, history, reference_heads, b.context_policy,
+        boot_token=b.context_handle.boot_token, batch_seq=b.context_handle.batch_seq,
+        embedding_status=b.shared_embeddings.status, recall_threshold=config.context_recall_threshold,
+        attach_threshold=config.context_attach_threshold)
 
 
 @pytest.mark.parametrize("cache_path", ["warm", "reload", "empty"])
@@ -259,6 +444,7 @@ async def test_partial_prepare_failure_keeps_warm_cache_and_recovers_next_batch(
 async def test_publish_after_lru_eviction_preserves_reload_and_committed_history(context_db, monkeypatch):
     from briefdesk.types import InternalMessage
 
+    monkeypatch.setattr(config, "context_shadow_enabled", True)
     head_id = await seed_card(context_db, "head")
     current = message("current", 1100)
     await db.bulk_insert_raw_messages([db.RawMsgInput(
@@ -362,7 +548,8 @@ async def test_global_epoch_clears_all_sessions_but_not_other_database(context_d
 
 @pytest.mark.parametrize("rollback", [False, True])
 @pytest.mark.parametrize("mutation", ["delete", "keep", "merge"])
-async def test_q_waits_for_storage_transaction_and_sees_only_committed_state(context_db, rollback, mutation):
+async def test_q_waits_for_storage_transaction_and_sees_only_committed_state(context_db, monkeypatch, rollback, mutation):
+    monkeypatch.setattr(config, "context_shadow_enabled", True)
     iid = await seed_card(context_db)
     survivor = await seed_card(context_db, "survivor") if mutation == "merge" else None
     b = batch()
@@ -524,6 +711,7 @@ async def test_scope_gate_skips_metadata_stats_embedding_and_shadow(context_db, 
 async def test_q_reloads_real_state_after_mutation_ack_failure(context_db, monkeypatch, operation, committed):
     from tests.test_context_db import merge_cards
 
+    monkeypatch.setattr(config, "context_shadow_enabled", True)
     absorb = await seed_card(context_db, "absorb")
     survivor = await seed_card(context_db, "survivor")
     if operation == "purge":
@@ -811,7 +999,7 @@ async def test_unknown_commit_diagnostic_does_not_count_confirmed_results(contex
     assert ("fiction", "room") in b.context_handle.state.needs_reload
 
 
-@pytest.mark.parametrize("failure", ["none", "prepare", "observe", "shadow"])
+@pytest.mark.parametrize("failure", ["none", "prepare", "observe", "shadow", "embedding_timeout"])
 @pytest.mark.parametrize("shadow_enabled", [False, True])
 async def test_context_sidepath_does_not_change_cards_or_notifications(context_db, monkeypatch, failure, shadow_enabled):
     from briefdesk.plugins.dedup.plugin import DedupPlugin
@@ -826,6 +1014,13 @@ async def test_context_sidepath_does_not_change_cards_or_notifications(context_d
     monkeypatch.setattr(pipeline, "publish_items_updated", notification)
     writer = Mock(side_effect=OSError("fictional shadow failure") if failure == "shadow" else None)
     monkeypatch.setattr("briefdesk.context.runtime.append_records", writer)
+    if failure == "embedding_timeout":
+        async def pending(_texts):
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(ai_ports, "is_embedding_enabled", lambda: True)
+        monkeypatch.setattr(ai_ports, "embed_texts", pending)
+        monkeypatch.setattr("briefdesk.context.embedding.PREEMBED_TIMEOUT_SECONDS", 0.01)
     if failure in ("prepare", "observe"):
         monkeypatch.setattr(pipeline, f"{failure}_context", AsyncMock(side_effect=RuntimeError("fictional sidepath failure")))
 
@@ -834,6 +1029,8 @@ async def test_context_sidepath_does_not_change_cards_or_notifications(context_d
         priority = 0
 
         async def run(self, b, _ctx):
+            if failure == "embedding_timeout":
+                assert b.shared_embeddings.status == "unavailable" and not b.shared_embeddings.vectors
             b.outcomes = ClassifyOutcome([ClassifyResult(0, category="活动通知", summary="虚构标题", quote="虚构正文")], [])
 
     terminal = DedupPlugin()
@@ -847,7 +1044,7 @@ async def test_context_sidepath_does_not_change_cards_or_notifications(context_d
     client = _pipeline_client()
     client.name = "fiction"
     try:
-        assert await pipeline.process_all_batches([message("current", 1000)], client) is True
+        assert await asyncio.wait_for(pipeline.process_all_batches([message("current", 1000)], client), 5) is True
         row = await db._fetchone(context_db, "SELECT title,category,source_quote,source_msg_id FROM items")
         assert tuple(row) == ("虚构标题", "活动通知", "虚构社团招募志愿者", "current")
         assert await db.are_messages_processed("fiction", ["current"]) == {"current"}
@@ -906,7 +1103,8 @@ async def test_short_or_failed_batch_respects_terminal_metadata(context_db, monk
     ("  ", "甲", "乙", ("name", "乙")),
     ("", "甲", "未知", None), ("", "甲", "", None),
 ])
-async def test_head_sender_evidence_uses_burst_identity_rules(context_db, sender_id, raw_name, item_name, expected):
+async def test_head_sender_evidence_uses_burst_identity_rules(context_db, monkeypatch, sender_id, raw_name, item_name, expected):
+    monkeypatch.setattr(config, "context_shadow_enabled", True)
     iid = await seed_card(context_db)
     await context_db.execute("UPDATE raw_messages SET sender_id=?,sender_name=?", (sender_id, raw_name))
     await context_db.execute("UPDATE items SET sender_name=? WHERE id=?", (item_name, iid))
@@ -927,6 +1125,7 @@ async def test_head_sender_evidence_uses_burst_identity_rules(context_db, sender
 async def test_mutation_anywhere_after_q_forces_reload_before_publication(context_db, monkeypatch, point, operation):
     from tests.test_context_db import merge_cards
 
+    monkeypatch.setattr(config, "context_shadow_enabled", True)
     absorb = await seed_card(context_db, "absorb")
     survivor = await seed_card(context_db, "survivor")
     monkeypatch.setattr(ai_ports, "embed_model_name", lambda: "model")

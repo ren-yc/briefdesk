@@ -7,8 +7,9 @@ import json
 import logging
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field, replace
+from itertools import islice
 from types import MappingProxyType
 
 import aiosqlite
@@ -19,6 +20,7 @@ from briefdesk.config import config
 from briefdesk.context.embedding import prepare_embeddings
 from briefdesk.context.invalidation import get_context_cache_epoch
 from briefdesk.context.recall import (
+    HEAD_CAPACITY,
     SESSION_CAPACITY,
     ContextNode,
     active_heads,
@@ -63,6 +65,9 @@ class RuntimeState:
     stats: dict[tuple[str, str], SessionStats] = field(default_factory=dict)
     dimensions: dict[tuple[str, str], int] = field(default_factory=dict)
     dimension_mismatches: set[tuple[str, str]] = field(default_factory=set)
+    stored_dimensions: frozenset[int] | None = None
+    dimensions_model: str | None = None
+    dimensions_epoch: int = -1
     owner: object = field(default_factory=object)
     flush_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     last_flush_attempt_monotonic: float = float("-inf")
@@ -132,6 +137,9 @@ async def _retire(state: RuntimeState) -> None:
     state.stats.clear()
     state.dimensions.clear()
     state.dimension_mismatches.clear()
+    state.stored_dimensions = None
+    state.dimensions_model = None
+    state.dimensions_epoch = -1
     state.needs_reload.clear()
     state.active_handles = 0
     state.connection = None
@@ -199,9 +207,18 @@ async def prepare_context(batch: BatchContext) -> None:
         else:
             stats = state.stats[session]
         if ai_ports.is_embedding_enabled():
-            stored_dims = await db.context_embedding_dimensions(connection, ai_ports.embed_model_name())
-            if not handle.active:
-                return
+            model = ai_ports.embed_model_name()
+            dimensions_epoch = get_context_cache_epoch()
+            if (state.stored_dimensions is None or state.dimensions_model != model
+                    or state.dimensions_epoch != dimensions_epoch):
+                stored_dims = await db.context_embedding_dimensions(connection, model)
+                if not handle.active:
+                    return
+                state.stored_dimensions = frozenset(stored_dims)
+                state.dimensions_model = model
+                state.dimensions_epoch = dimensions_epoch
+            else:
+                stored_dims = set(state.stored_dimensions)
     for row in seed_rows:
         seed = _message(row)
         stats.observe((seed.source, seed.msg_id), seed.timestamp, burst_sender_key(seed),
@@ -251,6 +268,9 @@ async def prepare_context(batch: BatchContext) -> None:
 def _decode_heads(rows, links, history: tuple[ContextNode, ...]) -> tuple[ContextNode, ...]:
     model = ai_ports.embed_model_name()
     messages = {n.raw_id: n for n in history}
+    linked_messages: dict[str, set[str]] = defaultdict(set)
+    for link in links:
+        linked_messages[link["linked_item_id"]].add(link["msg_id"])
     nodes = []
     for r in rows:
         head = messages.get(r["source_msg_id"])
@@ -276,7 +296,7 @@ def _decode_heads(rows, links, history: tuple[ContextNode, ...]) -> tuple[Contex
         nodes.append(ContextNode(
             r["source"], r["session_id"], r["id"], r["active_time"], sender,
             display_token(name), features(text), source_msg_id=r["source_msg_id"],
-            linked_msg_ids=frozenset(l["msg_id"] for l in links if l["linked_item_id"] == r["id"]),
+            linked_msg_ids=frozenset(linked_messages[r["id"]]),
             vector=vector, model=model, template_ver=template, kind="head",
         ))
     return tuple(nodes)
@@ -289,6 +309,7 @@ async def observe_context(batch: BatchContext) -> None:
             or batch.context_policy is None):
         return
     state = handle.state
+    shadow_enabled = config.context_shadow_enabled
     async with db.storage_lock:
         if not handle.active:
             return
@@ -298,11 +319,29 @@ async def observe_context(batch: BatchContext) -> None:
             state.caches.clear()
         existing = state.caches.get(handle.session)
         anchor = max((n.timestamp for n in handle.current), default=0)
-        sql_messages, sql_heads, sql_links = await db.load_committed_context(handle.connection, *handle.session)
+        sql_messages = await db.load_committed_context(handle.connection, *handle.session)
         if not handle.active:
             return
+        heads, links = [], []
+        if shadow_enabled:
+            candidates = await db.load_context_head_candidates(handle.connection, *handle.session)
+            if not handle.active:
+                return
+            ordered = sorted(candidates, key=lambda r: (r["active_time"], r["source_msg_id"], r["id"]),
+                             reverse=True)
+            head_times: dict[str, int] = {}
+            for timestamp in {n.timestamp for n in handle.current if n.timestamp > 0}:
+                eligible = (r for r in ordered if r["active_time"] > 0
+                            and 0 <= timestamp - r["active_time"] < batch.context_policy.attach_window)
+                head_times.update((r["id"], r["active_time"]) for r in islice(eligible, HEAD_CAPACITY))
+            sql_heads, sql_links = await db.load_context_heads(
+                handle.connection, *handle.session, sorted(head_times))
+            if not handle.active:
+                return
+            heads = [dict(r, active_time=head_times[r["id"]]) for r in sql_heads]
+            links = [dict(r) for r in sql_links]
         # SQL 行只在锁内复制；特征计算与向量解析在释放存储锁之后进行。
-        rows, heads, links = ([dict(r) for r in group] for group in (sql_messages, sql_heads, sql_links))
+        rows = [dict(r) for r in sql_messages]
         batch.snapshot_epoch = epoch
         state.cache_epoch = epoch
     if existing is None or handle.session in state.needs_reload:
@@ -310,7 +349,7 @@ async def observe_context(batch: BatchContext) -> None:
                                             linked_item_id=r["linked_item_id"]) for r in rows])
     else:
         history = existing.history
-    head_nodes = _decode_heads(heads, links, history)
+    head_nodes = _decode_heads(heads, links, history) if shadow_enabled else ()
     if not handle.active:
         return
     state.caches[handle.session] = SessionCache(
@@ -318,7 +357,7 @@ async def observe_context(batch: BatchContext) -> None:
     state.caches.move_to_end(handle.session)
     while len(state.caches) > SESSION_CAPACITY:
         state.caches.popitem(last=False)
-    if config.context_shadow_enabled and batch.context_policy.group_kind != "announcement":
+    if shadow_enabled and batch.context_policy.group_kind != "announcement":
         records = build_records(
             handle.current, history, head_nodes, batch.context_policy, boot_token=handle.boot_token,
             batch_seq=handle.batch_seq,

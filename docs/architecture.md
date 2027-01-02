@@ -1120,7 +1120,9 @@ Q 仅在短 `storage_lock` 内读取世代、核心已提交消息、关联与�
 
 已提交消息按 `(timestamp,msg_id)` 保留最近 64 条，头卡先按严格窗口过滤再按 `(active_time,source_msg_id,item_id)` 降序保留 12 张，会话缓存 LRU 128；当前批消息全部私有保留。发布只追加到 Q 安装且仍在 LRU 中的同一缓存对象；若该会话缓存已被淘汰，则保留重载标记并在下次 Q 从 DB 重建，避免从空缓存确认残缺历史。完整 frame 先打分再截取运行时消息 8、头卡 4，影子从截取前总体采样；并列顺序为 `(-score,delta_seconds,raw_id)`。节点预计算词面、实体、提及与身份特征；回复精确同源同会话匹配，同人复用 `burst_sender_key` 的 id/name 命名空间，提及忽略广播 token，词面采用 NFKC、ASCII 词与中文二元组，词面/实体二进制余弦按 0.6/0.4 融合。头卡发送者只从同会话头消息取证，卡片标题、要点与引文共用消息提取器。回归：`test_capacity_order_heads_and_stable_top_k`、`test_missing_evidence_rule_signals_and_namespace`、`test_publish_after_lru_eviction_preserves_reload_and_committed_history`。
 
-消息冷读只按有效时间戳与相同容量排序取最近历史，方向和时间窗由每个锚点分别筛选；头卡查询同样保留逐锚点过滤所需的超集，不能按整批最大时间裁掉早期锚点的候选。热发布、强制重载与空缓存重建保持相同的有界候选总体和采样结果；非 announcement 窗口即使仅有未终态 raw 输入，也会写出两任务零候选观察。回归：`test_wide_batch_early_anchor_keeps_committed_candidates`、`test_db_capacity_publish_reload_frames_and_samples_are_stable`、`test_normal_window_writes_both_zero_candidate_observations`。
+消息冷读只按有效时间戳与相同容量排序取最近历史，方向和时间窗由每个锚点分别筛选；影子开启时，头卡先查询 ID、头消息 ID 与活跃时间，逐锚点按严格窗口及 `(active_time,source_msg_id,item_id)` 降序选最多 12 张，再仅加载并集的正文、向量与已提交链接。链接按头卡 ID 一次性分组，避免解码时逐卡重扫；不能按整批最大时间裁掉早期锚点的候选。热发布、强制重载与空缓存重建保持相同的有界候选总体和采样结果；非 announcement 窗口即使仅有未终态 raw 输入，也会写出两任务零候选观察。回归：`test_wide_batch_early_anchor_keeps_committed_candidates`、`test_db_capacity_publish_reload_frames_and_samples_are_stable`、`test_head_payloads_limited_to_per_anchor_union_before_decoding`、`test_normal_window_writes_both_zero_candidate_observations`。
+
+影子关闭时 Q 跳过头卡、链接查询及解码，仍读取已提交历史、按失效世代重建会话缓存并记录 `snapshot_epoch`，发布继续核对原快照世代后追加已确认消息。回归：`test_shadow_off_skips_heads_but_preserves_history_epoch_and_publication`。
 
 评分版本 `context-score-v1` 共用 `SCORE_WEIGHTS`，信号顺序为回复、同人衰减、提及、词面实体、余弦、活跃头卡锚点；召回权重为 `0.30/0.10/0.20/0.15/0.20/0.05`，附着为 `0.35/0.10/0.15/0.10/0.20/0.10`。规则缺证据为 0，仅余弦可为 null；向量必须同模型、同维度、有效，头卡优先单条正文向量，缺失才用卡片模板向量并标 `card_fallback`。回归：`test_six_signals_provenance_privacy_and_roundtrip`。
 
@@ -1128,13 +1130,17 @@ Q 仅在短 `storage_lock` 内读取世代、核心已提交消息、关联与�
 
 共享嵌入使用完整单条富化正文与 `msg-content-v1`，按实际送嵌文本 SHA-256、模型、维度和模板构成只读批缓存，同正文批内请求一次。空串、纯占位符与无邻居的孤立短句不送嵌；短句有回复、个人提及或近期 raw 邻居才放行。坏数量、空或非有限向量整批拒用，混维及同名模型漂移不自愈，不删旧索引。RAG 在锁外 `before_run` 复制命中到自己的可弹出映射，缺失按既有路径补嵌；不回写共享缓存，不复用 dedup 的标题引文向量。`RagPlugin.core=True`、恢复维护门与实时 run 既有职责不变，锁序继续为核心存储锁在前。回归：`test_full_text_deduplication_and_immutable_lookup`、`test_dimension_baseline_and_mixed_batch_latch`、`test_shared_cache_keeps_scope_and_pending_realtime_contract`。
 
+预嵌入使用模块常量 `PREEMBED_TIMEOUT_SECONDS` 限定整体等待为 5 秒，超时返回无向量的 `unavailable`，分类与生产终态继续；provider 自身超时及重试契约不变，外部取消继续传播。请求返回后先复核句柄与同模型模板的漂移门闩，其他在途请求已锁存混维时，即使本次返回原维度也只给 `dim_mismatch`。回归：`test_pending_embedding_times_out_without_installing_vectors`、`test_context_sidepath_does_not_change_cards_or_notifications`、`test_inflight_embedding_respects_concurrent_dimension_latch`。
+
+存量向量维度集合在连接运行时首次核验后缓存，空集合与混维集合也复用；reset 清空，模型切换或缓存失效世代变化时重新查询，避免每批持存储锁扫描同模型全部向量。每次嵌入响应仍对照维度基线，查询缓存刷新不会解除漂移门闩，同名模型迁移后仍须显式 reset 或重启。回归：`test_stored_dimensions_cached_until_reset_model_or_epoch_change`、`test_cached_stored_dimensions_still_detect_response_drift`。
+
 运行时以实时主连接对象身份隔离，路径仅作配置来源；状态持强引用、boot token、批序、epoch 与活跃句柄。状态软上限 8，仅淘汰无 dirty、无刷盘且无活跃句柄的状态；无法淘汰时保留在途工作并记告警。显式 reset 等待在飞刷盘、作废旧句柄、清窗口和维度基线并撤销自身公告 owner；旧嵌入或 Q 返回后不得安装状态、写库或写影子。`embedding_dim_mismatch` 按 owner 聚合，legacy API 只控制 legacy 原因，最高严重级与最早登记原因决定展示，切换原因保留首次 since；其他 legacy-only 公告仍在内容变化时刷新 since。回归：`test_connection_identity_and_reset_drops_inflight_embedding`、`test_state_soft_limit_protects_dirty_and_active_work`、`test_reason_owners_preserve_since_and_publish_only_visible_changes`。
 
 普通公告首次进入原因聚合时，旧 legacy 原因与新原因共用严重级归一化，保留首次 since 与同级登记顺序，仅可见快照变化产生 SSE 事件；未提升的普通码继续保留原级别字面与内容更新时刷新 since 的行为。回归：`test_legacy_promotion_normalizes_severity_and_preserves_owner_order_and_sse`、`test_legacy_clock_and_aggregate_clock_are_independent`。
 
 影子文件按采集 UTC 日期追加到用户数据目录 `context_shadow/`，只输出白名单哈希、信号、版本与采样元数据。稳定边界哈希含源、会话、对象类型，事件 `obs_key` 另含随机 boot token、批序、任务与记录序号，文件复制可去重而真实重试仍保留。每任务每批预算 64，优先配额依次为零候选 8、双头卡竞争 16、低余弦互补 12、无锚点 8、门下 12，余量并入 regular；层内稳定哈希抽样并赋 `N/k` 权重。零候选是消息级覆盖，不伪造负对。日志无正文、姓名、原始标识或 URL；写失败只旁路告警。回归：`test_sampling_inverse_probability_budget_and_observation_identity`、`test_six_signals_provenance_privacy_and_roundtrip`。
 
-标定严格验证版本、有限数值、信号融合、倍率和有效门限、向量模板、任务组合及零候选字段，任何坏行或冲突均拒绝全部数值建议。相同 obs_key 一致内容只计一次，不同观察保留权重；充分性按唯一标注对计数，零分母永不给数值。按任务、候选与向量来源、模型、维度、模板、评分和策略版本分 cohort，使用 Fraction 计算加权 TPR，以群倍率/clamp 求基础门限并向下量化四位后复核。分析模式和规则/卡片回退仅有 observed，只有显式预期模型维度唯一匹配且充分的 msg_content 才可给 recommended；脚本只读，不提供输出路径。回归：`tests/test_calibrate_context_thresholds.py` 的 `test_illegal_or_inconsistent_records_fail_closed`、`test_small_sample_uses_unique_pairs_and_preserves_events`、`test_effective_threshold_clamp_fraction_and_conservative_quantization`。
+标定严格验证版本、有限数值、信号融合、倍率和有效门限、向量模板、任务组合及零候选字段，任何坏行或冲突均拒绝全部数值建议。相同 obs_key 一致内容只计一次，不同观察保留权重；充分性按唯一标注对计数，零分母永不给数值。按任务、候选与向量来源、模型、维度、模板、评分和策略版本分 cohort，使用 Fraction 精确累计权重并比较目标 TPR，以群倍率/clamp 求基础门限并向下量化四位；放行复核直接使用运行时浮点 `effective_threshold`，边界不足时下调一个量化步长再评估，报告实际加权及分群 TPR。分析模式和规则/卡片回退仅有 observed，只有显式预期模型维度唯一匹配且充分的 msg_content 才可给 recommended；脚本只读，不提供输出路径。回归：`tests/test_calibrate_context_thresholds.py` 的 `test_illegal_or_inconsistent_records_fail_closed`、`test_small_sample_uses_unique_pairs_and_preserves_events`、`test_effective_threshold_clamp_fraction_and_conservative_quantization`、`test_market_float_boundary_rechecks_runtime_tpr`、`test_runtime_tpr_preserves_exact_weight_target_comparison`。
 
 JSON 解码深度超限会转成不回显原值的输入错误，CLI 输出结构化失败报告并退出 2；API 在字符串操作前验证期望模型类型，错误参数不生成数值建议，取消和退出控制异常继续传播。回归：`test_cli_invalid_json_reports_structured_failure_without_traceback`、`test_invalid_parameters_are_errors`、`test_calibration_does_not_swallow_control_exceptions`。
 

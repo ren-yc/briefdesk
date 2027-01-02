@@ -162,10 +162,12 @@ def solve_threshold(rows: list[tuple[dict, bool]], target_tpr: float) -> tuple[f
         multiplier = Fraction(str(GROUP_MULTIPLIERS[r["group_kind"]][2]))
         candidates.add(min(Fraction(1), score / multiplier) if score < 1 else Fraction(1))
     quantized = {Fraction(int(b * 10000), 10000) for b in candidates}
+    # 浮点倍率可能把有效门限推到分数之上；相邻下界保留四位量化精度。
+    quantized |= {max(Fraction(0), b - Fraction(1, 10000)) for b in quantized}
 
     def passed(r: dict, base: Fraction) -> bool:
-        effective = min(Fraction(1), base * Fraction(str(GROUP_MULTIPLIERS[r["group_kind"]][2])))
-        return Fraction(str(r["score"])) >= effective
+        effective = SessionContextPolicy(r["group_kind"]).effective_threshold(float(base))
+        return r["score"] >= effective
 
     for base in sorted(quantized, reverse=True):
         mass = sum((w for r, w in positives if passed(r, base)), Fraction())

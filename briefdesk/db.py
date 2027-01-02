@@ -2529,10 +2529,10 @@ async def load_context_seed(
 
 async def load_committed_context(
     db: aiosqlite.Connection, source: str, session_id: str,
-) -> tuple[list[aiosqlite.Row], list[aiosqlite.Row], list[aiosqlite.Row]]:
+) -> list[aiosqlite.Row]:
     # 冷热路径共用最近 64 条容量；批最大时间截窗会漏掉早期锚点的合法候选。
     # 方向与时间资格全部留给 recall 的逐锚点过滤。
-    messages = await _fetchall(db,
+    return await _fetchall(db,
         "SELECT r.*,COALESCE(e.content,r.content) AS context_content,"
         "COALESCE(m.reply_to_msg_id,'') AS reply_to_msg_id,"
         "COALESCE(m.burst_id,'') AS burst_id,COALESCE(m.linked_item_id,'') AS linked_item_id "
@@ -2542,25 +2542,41 @@ async def load_committed_context(
         "WHERE r.source=? AND r.session_id=? AND r.timestamp>0 "
         "ORDER BY r.timestamp DESC,r.msg_id DESC LIMIT 64",
         (source, session_id))
-    heads = await _fetchall(db,
+
+
+async def load_context_head_candidates(
+    db: aiosqlite.Connection, source: str, session_id: str,
+) -> list[aiosqlite.Row]:
+    # 先读轻量活动事实，逐锚点限容后再读取正文和向量。
+    return await _fetchall(db,
+        "WITH activity AS (SELECT m.linked_item_id,MAX(r.timestamp) AS last_time "
+        "FROM message_context_meta m JOIN raw_messages r "
+        "ON r.source=m.source AND r.msg_id=m.msg_id "
+        "JOIN processed_messages p ON p.source=r.source AND p.msg_id=r.msg_id "
+        "WHERE m.source=? AND m.session_id=? AND m.linked_item_id!='' GROUP BY m.linked_item_id) "
+        "SELECT i.id,i.source_msg_id,MAX(COALESCE(i.msg_time,0),COALESCE(a.last_time,0)) AS active_time "
+        "FROM items i LEFT JOIN activity a ON a.linked_item_id=i.id "
+        "WHERE i.source=? AND i.session_id=? AND i.is_verified=0 AND i.remind_at IS NULL",
+        (source, session_id, source, session_id))
+
+
+async def load_context_heads(
+    db: aiosqlite.Connection, source: str, session_id: str, head_ids: list[str],
+) -> tuple[list[aiosqlite.Row], list[aiosqlite.Row]]:
+    heads = await _execute_chunked(db,
         "SELECT i.*,r.sender_id AS raw_sender_id,r.sender_name AS raw_sender_name,"
-        "r.msg_id AS raw_head_id, x.model AS vector_model,x.embedding AS vector_json,"
-        "MAX(COALESCE(i.msg_time,0),COALESCE((SELECT MAX(rm.timestamp) "
-        "FROM message_context_meta mm JOIN raw_messages rm "
-        "ON rm.source=mm.source AND rm.msg_id=mm.msg_id "
-        "JOIN processed_messages pm ON pm.source=rm.source AND pm.msg_id=rm.msg_id "
-        "WHERE mm.linked_item_id=i.id AND mm.source=i.source AND mm.session_id=i.session_id),0)) "
-        "AS active_time FROM items i LEFT JOIN raw_messages r "
+        "r.msg_id AS raw_head_id, x.model AS vector_model,x.embedding AS vector_json "
+        "FROM items i LEFT JOIN raw_messages r "
         "ON r.source=i.source AND r.session_id=i.session_id AND r.msg_id=i.source_msg_id "
         "LEFT JOIN item_embeddings x ON x.item_id=i.id "
-        "WHERE i.source=? AND i.session_id=? AND i.is_verified=0 AND i.remind_at IS NULL",
-        (source, session_id))
-    links = await _fetchall(db,
+        "WHERE i.source=? AND i.session_id=? AND i.id IN ({placeholders})",
+        head_ids, chunk_size=_SQL_VARS_CHUNK, extra_params=(source, session_id))
+    links = await _execute_chunked(db,
         "SELECT m.msg_id,m.linked_item_id FROM message_context_meta m "
         "JOIN processed_messages p ON p.source=m.source AND p.msg_id=m.msg_id "
-        "WHERE m.source=? AND m.session_id=? AND m.linked_item_id!=''",
-        (source, session_id))
-    return messages, heads, links
+        "WHERE m.source=? AND m.session_id=? AND m.linked_item_id IN ({placeholders})",
+        head_ids, chunk_size=_SQL_VARS_CHUNK, extra_params=(source, session_id))
+    return heads, links
 
 
 async def context_embedding_dimensions(db: aiosqlite.Connection, model: str) -> set[int]:

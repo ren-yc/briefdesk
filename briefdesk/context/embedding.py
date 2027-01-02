@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable, Mapping
 
@@ -21,6 +22,7 @@ from briefdesk.masking import PLACEHOLDER_ONLY_RE
 from briefdesk.types import InternalMessage
 
 logger = logging.getLogger(__name__)
+PREEMBED_TIMEOUT_SECONDS = 5.0
 
 
 async def prepare_embeddings(
@@ -53,7 +55,9 @@ async def prepare_embeddings(
     if mismatches is not None and key in mismatches:
         return BatchEmbeddingCache(status="dim_mismatch")
     try:
-        vectors = await ai_ports.embed_texts(texts)
+        vectors = await asyncio.wait_for(
+            ai_ports.embed_texts(texts), timeout=PREEMBED_TIMEOUT_SECONDS,
+        )
     except Exception as exc:  # noqa: BLE001 — 旁路失败不得改变分类终态
         if active():
             telemetry.record("context.embedding.unavailable")
@@ -61,6 +65,8 @@ async def prepare_embeddings(
         return BatchEmbeddingCache(status="unavailable")
     if not active():
         return BatchEmbeddingCache()
+    if mismatches is not None and key in mismatches:
+        return BatchEmbeddingCache(status="dim_mismatch")
     try:
         valid = len(vectors) == len(texts) and all(valid_vector(v) for v in vectors)
     except (TypeError, ValueError, OverflowError):

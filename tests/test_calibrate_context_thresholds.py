@@ -167,6 +167,38 @@ def test_effective_threshold_clamp_fraction_and_conservative_quantization():
     assert solve_threshold([(r, True)], 1)[0] == 1
 
 
+@pytest.mark.parametrize("allow_small,minimum,recommended", [(False, 1, True), (True, 2, False)])
+def test_market_float_boundary_rechecks_runtime_tpr(allow_small, minimum, recommended):
+    records, labels = dataset(group="market")
+    positive = records[0]
+    positive["signals"] = dict.fromkeys(SIGNAL_NAMES, 0.0)
+    positive["signals"]["cosine"] = 0.315
+    positive["score"] = fusion_score("recall", positive["signals"])
+    assert positive["score"] == 0.063
+    policy = SessionContextPolicy("market")
+    assert policy.effective_threshold(0.07) > positive["score"]
+    report, code = calibrate(
+        records, labels, task="recall", target_tpr=1, min_positives=minimum, min_negatives=minimum,
+        allow_small_sample=allow_small, expected_embedding_model="model", expected_embedding_dim=2,
+    )
+    assert code == 0
+    cohort = report["cohorts"][0]
+    assert cohort["observed_threshold"] == 0.0699
+    assert cohort["weighted_tpr"] == cohort["group_tpr"]["market"] == 1.0
+    assert positive["score"] >= policy.effective_threshold(cohort["observed_threshold"])
+    assert report["usable_for_production"] is recommended
+    assert report["recommended_recall_threshold"] == (0.0699 if recommended else None)
+
+
+def test_runtime_tpr_preserves_exact_weight_target_comparison():
+    rows = [({"score": 0.063, "group_kind": "market", "sample_weight": 1}, True),
+            ({"score": 0.8, "group_kind": "normal", "sample_weight": 199}, True)]
+    base, tpr, groups = solve_threshold(rows, 0.995)
+    assert base == 0.8 and tpr == 0.995 and groups == {"market": 0.0, "normal": 1.0}
+    base, tpr, groups = solve_threshold(rows, 0.9950000000000001)
+    assert base == 0.0699 and tpr == 1 and set(groups.values()) == {1.0}
+
+
 def test_no_candidate_only_coverage_and_task_specific_reason():
     anchor = message_node(message())
     no_candidates = build_records((anchor,), (), (), SessionContextPolicy(),
